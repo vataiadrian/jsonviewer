@@ -1,0 +1,401 @@
+# jsonviewer — architektúra (1. fázis, jóváhagyásra)
+
+Cél: több tíz GB-os JSON / NDJSON megnyitása <100 ms alatt az első sorokig, 60+ FPS görgetés,
+rezidens memória a fájlméret ~0,1–1 %-a.
+
+## 0. A legfontosabb döntés: NINCS teljes, csomópontonkénti index
+
+Mért adat (serde_json 1.0.154, release, számláló allokátor):
+
+| Reprezentáció | 1 000 000 csomópont (11,8 MB fájl) | Arány a fájlhoz |
+|---|---|---|
+| `serde_json::Value` | **94,9 MB** heap (+ `size_of::<Value>() == 32`) | 8,1× |
+| Sűrű tape, 12 B/csomópont (lásd 3.2) | **12,0 MB** | 1,02× |
+| Globális skeleton + checkpointok (3.1) | **~4 KB** | 0,03 % |
+
+Tanulság: tömör, kis értékekből álló JSON-ban egy csomópont ~12 bájt a fájlban. *Bármilyen* csomópontonkénti
+index ~1:1 arányú lesz — a „messze 1:1 alatt” követelmény csak **kétszintű** indexszel teljesíthető:
+
+1. **Skeleton (globális, háttérben épül):** csak a nagy (≥ `T` = 256 KiB) konténerek + gyerek-checkpointok
+   minden ≥ `C` = 64 KiB-onként. Memória ≤ `fájlméret / C × 16 B` + `fájlméret / T × ~80 B`.
+2. **Ablak-tape (lokális, lusta):** a ténylegesen látható tartomány (≤ 64 KiB + egy < 256 KiB-os gyerek) sűrű,
+   12 B/csomópont tape-je, LRU cache-ben (alapértelmezett plafon: 32 MiB).
+
+> **1. fázis utáni pontosítások (beépítve a 2. fázisban):**
+> 1. Pass A mind a 4 belépő állapotot (`in_string` × `escaped`) kezeli — a chunkhatáron kettévágott
+>    páratlan backslash-futam is helyes (4.).
+> 2. `T` 1 MiB → **256 KiB**: a 64 KiB–1 MiB közti sűrű konténerek sem okoznak nagy ablak-parse-t.
+>    A `u32` ablak-offset túlcsordulása konstrukció szerint kizárt (3.2).
+> 3. A keresési ugrás csak a kiválasztott találat őseit nyitja ki (`RowModel::reveal`, 3.3, 5.).
+
+## 1. Crate-felosztás (workspace)
+
+```
+jsonviewer_rust/
+├─ Cargo.toml                 # workspace, közös lintek
+├─ crates/
+│  ├─ jv-core/                # 0 GUI-függőség: scanner, indexer, ablak-parser, row-modell, kereső
+│  │  ├─ src/scan/            # strukturális osztályozó: skalár referencia + SIMD (SSE2/AVX2/NEON)
+│  │  ├─ src/index/           # skeleton, checkpoint, sorszám-tábla, párhuzamos chunk-összefűzés
+│  │  ├─ src/window.rs        # ablak-parser → Tape (12 B/csomópont)
+│  │  ├─ src/rows.rs          # virtualizált sor-modell (expand-fa), JSON Path
+│  │  ├─ src/search.rs        # párhuzamos memmem / aho-corasick
+│  │  └─ src/source.rs        # Source trait: Mmap (alap) + pread (fallback)
+│  └─ jv-app/                 # eframe UI, bináris neve: jsonviewer
+```
+
+A `jv-core` UI nélkül tesztelhető és benchmarkolható; az egui fordítási ideje nem lassítja a TDD-ciklust.
+
+## 2. Szálmodell és adatáramlás
+
+```
+           ┌──────────────┐  8 MiB blokkok (pool: threads+2)  ┌───────────────────┐
+ Lemez ──▶ │ Reader szál  │ ───────── bounded channel ──────▶ │ rayon pool        │
+           │ szekvenciális│                                   │ Pass A: paritás   │
+           │ read()       │ ◀──────── üres bufferek ───────── │ Pass B: struktúra │
+           └──────────────┘                                   └─────────┬─────────┘
+                                                                        │ ChunkSummary (sorrendben)
+                                                              ┌─────────▼─────────┐
+                                                              │ Stitcher szál     │ globális konténer-stack,
+                                                              │ (sorrendtartó)    │ skeleton-építés
+                                                              └─────────┬─────────┘
+                                                                        │ IndexDelta (crossbeam)
+ ┌─────────────────────────────────────────────────────────────────────▼─────────┐
+ │ UI szál (egui): deltákat alkalmaz a frame elején, csak látható sorokat olvas   │
+ │ mmap-ből, ablak-tape LRU. Soha nem vár zárra, soha nem olvas sokat.           │
+ └───────────────────────────────────────────────────────────────────────────────┘
+```
+
+- **Indexelés `read()`-del, nem mmap-pel.** Ok: a mmap-elt oldalak a folyamat working setjébe számítanak
+  (Task Manager / Activity Monitor GB-okat mutatna), és laphibákon keresztül nem garantált a szekvenciális
+  I/O. Explicit `read()` fix buffer-poollal: korlátos RAM (pl. 10 × 8 MiB = 80 MiB csúcs indexelés alatt),
+  tisztán szekvenciális olvasás HDD-n is. Windowson `FILE_FLAG_SEQUENTIAL_SCAN`
+  (`OpenOptionsExt::custom_flags`, plusz függőség nélkül).
+- **Megjelenítés mmap-pel** (`memmap2`): véletlen elérés, zero-copy, csak a látható ablak lapjai.
+- **Progresszív megnyitás:** az első blokk 4 MiB (nem 8), a stitcher az első `IndexDelta`-t ennek végén
+  azonnal küldi. A root gyerekszáma növekszik, amíg az indexelés fut; a görgetősáv a már ismert részre
+  vonatkozik + egy „indexelés… 37 %” sor.
+- **Pánikizoláció:** minden worker `catch_unwind` alatt fut; a hiba `IndexEvent::Failed`-ként érkezik a UI-hoz.
+- **Megszakítás:** `Arc<AtomicBool>` cancel flag; új fájl megnyitásakor az előző indexelő leáll.
+
+## 3. Adatstruktúrák
+
+### 3.1 Skeleton (globális)
+
+```rust
+/// Csak span ≥ T (1 MiB) konténerek. Számuk ≈ fájlméret / T (patologikus mély láncnál × mélység).
+pub struct BigContainer {
+    pub start: u64,          // '{' / '[' offset (NDJSON-ban a virtuális root: 0)
+    pub end: u64,            // záró zárójel offset + 1 (indexelés közben: u64::MAX)
+    pub child_count: u64,    // NDJSON root: sorok száma
+    pub parent: u32,         // index a BigContainer tömbben, root: u32::MAX
+    pub kind: ContainerKind, // Object | Array | NdjsonRoot
+    pub checkpoints: Vec<Checkpoint>,
+}
+
+#[repr(C)]
+pub struct Checkpoint { pub offset: u64, pub ordinal: u64 } // 16 B
+
+pub struct Skeleton {
+    pub containers: Vec<BigContainer>,
+    pub line_table: Vec<u64>,      // kumulatív '\n' darabszám 16 MiB-onként → offset ↔ sorszám
+    pub errors: Vec<ParseError>,   // offset + ok; sor/oszlop lustán a line_table-ből
+    pub indexed_until: u64,
+}
+```
+
+**Checkpoint-szabály:** a `k`-adik gyerek kap checkpointot, ha `child_start − utolsó_checkpoint ≥ C`.
+Következmény: `k`-adik gyerek megkeresése = bináris keresés ordinalra + előrescannelés < `C` bájton.
+Egy óriási gyerek átugrásához sem kell scannelni, mert az utána következő gyerek garantáltan checkpoint.
+
+NDJSON ugyanez: a root egy virtuális tömb, a gyerek-elválasztó a `\n` (nyers újsor JSON stringben
+érvénytelen, ezért a `\n` mindig rekordhatár) → a chunkolás triviálisan párhuzamos, paritásfázis nélkül.
+
+### 3.2 Ablak-tape (lokális, lusta)
+
+```rust
+/// Egy korlátos bájttartomány teljes tape-je. Pre-order sorrend → minden részfa összefüggő tartomány.
+#[repr(C)]
+pub struct Node {
+    pub off: u32,  // ablak-relatív offset; objektumtagnál a KULCS nyitó idézőjele
+    pub skip: u32, // részfa mérete csomópontban (skalár = 1) → következő testvér = i + skip
+    pub info: u32, // kind:3 | key:1 | partial:1 | big:1 | n:26 — konténer: gyerekszám; skalár: bájthossz (szaturál)
+}
+const _: () = assert!(std::mem::size_of::<Node>() == 12);
+```
+
+**`u32`-túlcsordulás kizárása (2. pontosítás):** minden pozíció `usize`/`u64`; `off` csak a
+`base..=base + budget` tartományban képződik (`u32::try_from`, nem `as`), és `budget: u32`
+(alapból `2 × (T + C)` = 640 KiB). Két korlát van:
+- *puha* (`budget / 2`): új testvért csak ezen belül kezdünk → egy ott induló kicsi (< T) testvér
+  biztosan befér a kemény korlátba;
+- *kemény* (`budget`): ami ezen túllóg — csak egy T-nél nagyobb skalár lehet, pl. egy 5 GiB-os
+  string —, az `partial` jelzést kap, és a parse megáll. A következő testvér a checkpoint-szabály miatt
+  garantáltan checkpoint, így sosem scannelünk át rajta. Teszt: `huge_scalar_does_not_overflow_window`.
+
+Nincs benne: szöveg, kulcs-másolat, szülő-pointer, nyitott/csukott állapot.
+- **Szülő:** a sor-feloldás gyökértől lefelé halad, így a szülőlánc ingyen adódik (JSON Path-hoz is).
+- **Kulcs/érték szöveg:** csak látható sorokhoz, mmap-ből, max. 4 KiB prefix dekódolva
+  (escape-feloldás + `from_utf8_lossy` karakterhatáron vágva). Egy 500 MB-os base64 string sem lassít.
+- **Nyitott/csukott:** külön struktúrában (3.3), offset-kulccsal — nem kell globális csomópont-sorszám.
+
+### 3.3 Virtualizált sor-modell (expand-fa)
+
+Csomópont-azonosító = az érték **kezdő bájt-offsetje** (`u64`, egyedi és stabil, index nélkül is).
+
+```rust
+pub struct Expanded {
+    pub offset: u64,
+    pub child_count: u64,
+    pub children: Vec<(u64 /*ordinal*/, Expanded)>, // ordinal szerint rendezve
+    pub extra_rows: Vec<u64>,                       // prefix-összeg a kinyitott gyerekek sorairól
+}
+// visible_rows(X) = X.child_count + Σ visible_rows(kinyitott gyerek)
+```
+
+`row → (node, mélység, ordinal-lánc)`: szintenként bináris keresés a kinyitott gyerekek között
+→ O(mélység × log E). A memória a *felhasználó által kinyitott* csomópontok számával arányos,
+nem a fájllal. `ScrollArea::show_rows` csak a látható ~50 sort kéri; egymás utáni sorokhoz egyetlen
+ablak-parse elég. Záró zárójel-sorok nincsenek (tree-view stílus: `▸ users  [ 1 204 331 ]`).
+
+„Mindent kinyit”: csak az aktuális csomópont részfájában, plafon 10 000 újonnan kinyitott konténer
+vagy 5 szint — ami előbb jön (`RowModel::expand_all`).
+
+**Keresési ugrás (3. pontosítás):** `Doc::locate(offset)` csak *olvas* és útvonalat ad vissza;
+a kinyitás a `RowModel::reveal(path)` dolga, amely kizárólag a cél őseit nyitja ki, a célt magát
+és más ágakat nem. A 10 000 tárolt találat csak offset (80 KB) — kinyitás csak arra történik,
+amelyikre a felhasználó ugrik. Teszt: `reveal_expands_only_the_target_ancestors`.
+Minden mutáció iteratív (50 000 szint mély lánc tesztelve), a drop is.
+
+### 3.4 Memória, 1 millió csomópontra (mért fájl: 11,8 MB, 1 000 000 csomópont)
+
+| Tétel | Számítás | Bájt |
+|---|---|---|
+| Skeleton: nagy konténerek | 11,8 MB / 256 KiB ≈ 45 × ~80 B | ~3,6 KB |
+| Checkpointok | 11,8 MB / 64 KiB ≈ 180 × 16 B | ~2,9 KB |
+| Line table | 12 × 8 B | 96 B |
+| **Rezidens index összesen** | | **~7 KB** |
+| Ablak-tape, ha *minden* csomópont cache-ben lenne | 1 000 000 × 12 B | 12 000 000 B (11,4 MiB) |
+| Ablak-cache tényleges plafon | LRU | ≤ 32 MiB |
+
+50 GB-os fájlra (becslés ugyanezzel a képlettel): checkpointok ≤ 50 GB / 64 KiB × 16 B ≈ **12,2 MB**,
+nagy konténerek ~200 000 × 80 B ≈ 16 MB (felső becslés, csak ha a fájl sok 256 KiB feletti konténerből áll),
+line table 50 GB / 1 MiB × 8 B ≈ 0,4 MB → **~30 MB index + ≤ 32 MiB cache**.
+A folyamat teljes RSS-cél: < 150 MB (egui+renderer ~40–80 MB — becslés, a 3. fázisban mérjük).
+
+## 4. Párhuzamos indexelés és chunk-határok
+
+Chunkonként (4 MiB, az első 1 MiB) két menet, amíg a chunk forró a cache-ben
+(lemezről egyszer olvasunk, RAM-ból kétszer):
+
+**Pass A — idézőjel-paritás, 4 belépő állapotra (chunk-lokális, párhuzamos):**
+64 bájtos blokkonként bitmaszkok (`"`, `\`), escape-elt idézőjelek kiszűrése a backslash-futamok
+paritásával (simdjson-módszer). Az `in_string` hatása triviális (XOR a paritással), az `escaped`
+hatása pedig csak a chunk eleji backslash-futamon múlik. Legyen `L` a futam hossza:
+- `L < len`: belépő `escaped = true` esetén a `chunk[L]` bájt escape-státusza megfordul, minden más
+  azonos → a paritás pontosan akkor fordul, ha `chunk[L] == '"'`;
+- `L == len` (csupa backslash): idézőjel nincs, a kilépő escape-állapot fordul.
+
+Így egyetlen menet után `quote_odd[2]` és `exit_escaped[2]` írja le mind a 4 állapot átmenetét
+(`ChunkParity::apply`). NDJSON-ban, ha a chunkban van `\n`, a kilépő állapot a belépőtől független
+(az utolsó sorvég utáni szakaszból számolva). Teszt: minden vágási pont × 4 belépő állapot a
+bájtonkénti referenciával összevetve (`all_four_entry_states_match_reference`, `pass_a_four_states`).
+
+**Sorrendi prefix (szekvenciális, O(chunkok száma) ≈ 12 800 db 50 GB-nál):** chunkonként
+`(in_string, escaped)` belépő állapot. Ez egyetlen bitpár chunkonként — nem szűk keresztmetszet.
+
+**Pass B — strukturális scan (párhuzamos, ismert belépő állapottal):** `{ } [ ] , :` és (NDJSON) `\n`
+a stringeken kívül, lokális konténer-stackkel. A chunkon belül nyíló és záruló **kicsi** konténereket
+eldobja, a **nagyokat** teljes rekordként adja át; a chunk-határon átnyúló szinteket részleges
+rekordként (`gyerekszám`, `checkpointok`, `min. relatív mélység`). Ezen felül olcsó nyelvtani
+állapotgép a strukturális tokenekre (pl. `{,` vagy `[:` → hiba offsettel). Skalárok tartalmát a
+lusta ablak-parser validálja.
+
+**Stitcher:** chunk-sorrendben összefűzi a részleges rekordokat a globális stackkel, `IndexDelta`-t küld.
+
+> **Megvalósítva (2. fázis) — egyszerűbb, mint fent:** Pass B csak tokenpozíciókat ad (`u32`
+> chunk-relatív; a fajtát a bájt maga adja), a skeletont egyetlen szekvenciális `Builder`
+> (stage 2) építi a tokenekből — ez a simdjson stage1/stage2 felosztása. A builder token-
+> és nem bájtsebességgel fut. Hogy szűk keresztmetszet-e, azt a benchmark mutatja (9.); a
+> chunk-lokális részleges rekordokra épülő párhuzamos stage 2 (NDJSON-ban soronként) csak
+> akkor kerül be, ha a mérés ezt indokolja. Pipeline-RAM: `in_flight × (chunk + 4 B × token)`;
+> a buffer csak a builder után kerül vissza a poolba.
+
+**Hibás / csonka fájl:** az első N (=1 000) hiba rögzítve offsettel; az indexelés ott újraszinkronizál
+(NDJSON: következő `\n`; JSON: a hibát tartalmazó konténer hibásként jelölve). EOF-nál nyitott
+konténerek: „csonka fájl, 3 lezáratlan konténer” — a fa a beolvasott részig használható.
+
+**SIMD stratégia:** 1) skalár referencia-implementáció (egyben teszt-orákulum), 2) autovektorizálásra
+írt 64 bájtos blokk-osztályozó, mérés, 3) explicit `std::arch` SSE2 (x86_64-en mindig elérhető) /
+AVX2 (runtime detect) / NEON. Minden SIMD-útvonalat differenciális proptest vet össze a skalárral.
+Saját scanner kell: a sonic-rs / simd-json értékfát ad, nem forrás-offseteket; technikákat
+átveszünk, a crate-et nem.
+
+## 5. Keresés
+
+- Háttérszál, ugyanaz a reader + buffer-pool, chunkonként `memchr::memmem::Finder` (rayon),
+  `needle.len() − 1` átfedéssel a határokon. Kis-nagybetű-érzéketlen: `aho-corasick` (ASCII case-fold).
+- A tűt kétféleképpen is keressük, ha JSON-escape-t igényel (`"`, `\`, vezérlőkarakter, nem-ASCII
+  → `\uXXXX` formában is), mert a fájlban bármelyik alakban lehet.
+- Találat = offset → `locate(offset)`: skeletonon lefelé (bináris keresés checkpointokon) → ablak-parse
+  → ordinal-lánc → szülők kinyitása → sorindex → `scroll_to_row`. Kulcs/érték/írásjel besorolás
+  ugyanitt; írásjelbeli „találatot” kihagyjuk.
+- Az első 10 000 találat offsetje tárolva (80 KB), a számláló tovább fut.
+
+## 6. UX-elemek → megvalósítás
+
+| Funkció | Megoldás |
+|---|---|
+| Fa-nézet, számozott tömbelemek | 3.3 sor-modell; ordinal a feloldásból jön |
+| Szintaktikai színezés | `egui::text::LayoutJob`, téma-függő paletta |
+| Kereső (`Ctrl/Cmd+F`) | `egui::Modifiers::COMMAND` (macOS-en Cmd) |
+| JSON Path másolás | ordinal-lánc + kulcsok → `$.users[42].email` (nem-azonosító kulcs: `$['a b']`) |
+| Érték / részfa másolás | `ctx.copy_text` (eframe `clipboard` feature); > 64 MiB → „Mentés fájlba…” |
+| Drag & Drop | `ctx.input(|i| i.raw.dropped_files)` |
+| Állapotsor | fájlméret, gyerekszám/elemszám, index-progress, hibák száma, sor:oszlop |
+| Téma | egui dark/light + `persistence` (téma, ablakméret, legutóbbi fájlok) |
+
+## 7. Cargo.toml (workspace)
+
+Verziók: `cargo search` / `cargo info` a crates.io indexből, 2026-11-26. Toolchain: rustc 1.100.0;
+az eframe 0.37.0 MSRV-je 1.95.
+
+```toml
+# Cargo.toml (workspace gyökér)
+[workspace]
+resolver = "3"
+members = ["crates/jv-core", "crates/jv-app"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"      # a „soha unwrap/expect” szabály fordítóval kikényszerítve
+expect_used = "deny"
+panic = "warn"
+indexing_slicing = "warn" # parser-útvonalon get() / ellenőrzött szeletelés
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "unwind"          # worker-pánik elkapható, a UI életben marad
+strip = true
+
+[profile.bench]
+inherits = "release"
+debug = true              # profilozáshoz
+```
+
+```toml
+# crates/jv-core/Cargo.toml
+[package]
+name = "jv-core"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+memmap2 = "0.9.12"
+memchr = "2.8.3"
+aho-corasick = "1.1.5"
+rayon = "1.12.0"
+crossbeam-channel = "0.5.17"
+thiserror = "2.0.21"
+
+[dev-dependencies]
+proptest = "1.12.0"
+criterion = "0.8.2"
+serde_json = "1.0.154"    # CSAK teszt-orákulum: érvényesség és értékegyezés ellenőrzése
+
+[[bench]]
+name = "index"
+harness = false
+```
+
+```toml
+# crates/jv-app/Cargo.toml
+[package]
+name = "jv-app"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "jsonviewer"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[features]
+default = ["glow"]
+glow = ["eframe/glow"]
+wgpu = ["eframe/wgpu"]
+
+[dependencies]
+jv-core = { path = "../jv-core" }
+eframe = { version = "0.37.0", default-features = false, features = [
+    "accesskit", "clipboard", "default_fonts", "persistence", "wayland", "x11",
+] }
+rfd = "0.18.0"
+crossbeam-channel = "0.5.17"
+```
+
+Szándékosan kimarad: `arboard` (az eframe `clipboard` feature-je már hozza), `parking_lot` (a UI szál
+birtokolja az indexet, csatornán kap deltát — nincs megosztott zár), `serde_json` a release binárisból,
+`simd-json` / `sonic-rs` (lásd 4.).
+
+**Renderer:** `glow` (OpenGL) az alapértelmezett a `wgpu` (eframe 0.37 default) helyett: kisebb bináris,
+gyorsabb indulás, kevesebb RAM — következtetés, a 3. fázisban mérjük. macOS-en az OpenGL deprecated,
+de működik; ha gond lesz, `--no-default-features --features wgpu`.
+
+## 8. Ismert csapdák
+
+- **mmap + külső csonkítás Unixon = SIGBUS.** Ha egy másik folyamat lerövidíti a megnyitott fájlt
+  (logrotate), az olvasás a folyamatot öli meg, nem `Err`-t ad. A `Mmap::map` ezért `unsafe`; a
+  `Source` trait mögött van pread-fallback (beállítás + hálózati meghajtók). Windows a mappelt fájl
+  csonkítását eleve tiltja.
+- **u32 csomópontszám nem elég globálisan** (50 GB ≫ 4,29 milliárd csomópont lehet) — ezért a globális
+  azonosító a `u64` offset, `u32` csak ablakon belül.
+- **Nagyon mély beágyazás** (pl. 10⁶ szint `[[[[…`): minden bejárás iteratív, explicit stackkel; nincs rekurzió.
+
+## 9. Teszt- és benchmark-terv (2. fázis)
+
+- Unit: escape-elt idézőjelek (`"a\\\"b"`, `\\\\"` paritás), páratlan/páros backslash-futam
+  pontosan chunkhatáron, mély beágyazás (10⁵ szint), UTF-8 (több bájtos karakter chunkhatáron
+  kettévágva, BOM), hibás JSON (hiányzó vessző, `]` vs `}` keveredés, csonka EOF), NDJSON (üres sorok,
+  `\r\n`, hibás sor középen).
+- Differenciális proptest: véletlen JSON × véletlen chunkméret (1 B … 64 KiB) → a párhuzamos
+  skeleton ≡ az egyszálú referencia; az ablak-tape értékei ≡ `serde_json` dekódolás.
+- Criterion: Pass A, Pass B GB/s egy magon; teljes index 1 GB szintetikus JSON-on és NDJSON-on;
+  `locate(offset)` és `row → node` késleltetés.
+- Célok (nem mért, terv): Pass A+B ≥ 1,5 GB/s/mag; első sorok < 100 ms; `row → node` < 50 µs.
+
+### Mért eredmények (2. fázis, `cargo bench -p jv-core`, 64 MiB szintetikus adat, fejlesztői gép, Windows)
+
+| Lépés | JSON | NDJSON |
+|---|---|---|
+| Pass A (paritás), 1 szál | 9,9 GiB/s | ~0 (csak az utolsó sorvég utáni szakasz) |
+| Pass B (tokenizálás), 1 szál | 1,98 GiB/s | 2,03 GiB/s |
+| **Stage 2 builder, 1 szál** | **583 MiB/s** | **637 MiB/s** |
+| Teljes index, szekvenciális | 439 MiB/s | 481 MiB/s |
+| Teljes index, párhuzamos pipeline | 496 MiB/s | 546 MiB/s |
+| Skeleton mérete | 16,7 KiB (0,026 %) | 16,6 KiB (0,025 %) |
+
+| Navigáció (64 MiB, 412 000 elemű tömb) | Idő |
+|---|---|
+| 50 gyerek a tömb elejéről | 14,7 µs |
+| 50 gyerek a tömb közepéről (checkpoint + < 64 KiB scan) | 105 µs |
+| `locate` egy fájlközépi találatra | 551 µs |
+| Kis objektum ablak-parse | 0,42 µs |
+
+**Következtetés:** a párhuzamos pipeline **builder-korlátos** (~0,5 GB/s): a stage 1 bőven gyorsabb,
+de a szekvenciális stage 2 nem. NVMe-n (3+ GB/s) ez 50 GB-ra ~100 s indexelést jelent. A következő
+lépés a párhuzamos stage 2: NDJSON-ban soronkénti (chunk-lokális builder + sorrendi összefűzés),
+JSON-ban chunk-lokális részleges konténer-rekordokkal (4. eredeti terve). A UI-t ez nem blokkolja,
+a görgetés az indexelés alatt is működik.

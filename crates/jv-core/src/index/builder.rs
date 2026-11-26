@@ -1,0 +1,512 @@
+//! Stage 2: token-állapotgép → skeleton. Szekvenciális, de bájtok helyett tokeneken fut
+//! (tipikusan 6–10× kevesebb elem), és nyelvtani hibákat is rögzít helyreállítással.
+
+use super::skeleton::{
+    BigContainer, Checkpoint, ContainerKind, ContainerUpdate, OPEN_END, Skeleton, SkeletonDelta,
+};
+use crate::config::{Format, IndexConfig};
+use crate::error::{ErrorKind, ParseError};
+use crate::scan::{ChunkTokens, ScanState, Tok, tok_kind};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Expect {
+    ValueOrClose,
+    Value,
+    CommaOrClose,
+    KeyOrClose,
+    Key,
+    Colon,
+    MemberValue,
+}
+
+#[derive(Debug)]
+struct Frame {
+    start: u64,
+    kind: ContainerKind,
+    expect: Expect,
+    child_count: u64,
+    first_child: Option<u64>,
+    last_ckpt: u64,
+    /// Előléptetés előtti checkpointok (ordinal > 0). Csak > C span-ű konténernél allokál.
+    ckpts: Vec<Checkpoint>,
+    skel: Option<u32>,
+}
+
+impl Frame {
+    fn new(start: u64, kind: ContainerKind) -> Self {
+        let expect = match kind {
+            ContainerKind::Object => Expect::KeyOrClose,
+            ContainerKind::Array => Expect::ValueOrClose,
+            ContainerKind::Root => Expect::Value,
+        };
+        Self {
+            start,
+            kind,
+            expect,
+            child_count: 0,
+            first_child: None,
+            last_ckpt: 0,
+            ckpts: Vec::new(),
+            skel: None,
+        }
+    }
+}
+
+/// Sorszám-tábla adatai egy chunkra: `\n` darabszám a chunk elejétől minden stride-határig.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LineCounts {
+    pub at_boundaries: Vec<u64>,
+    pub total: u64,
+}
+
+impl LineCounts {
+    /// `base`: a chunk abszolút kezdete. Határ: `k * stride`, ahol `base < határ <= base + len`.
+    pub fn compute(chunk: &[u8], base: u64, stride: u64, out: &mut LineCounts) {
+        out.at_boundaries.clear();
+        out.total = 0;
+        if stride == 0 {
+            return;
+        }
+        let end = base + chunk.len() as u64;
+        let mut boundary = (base / stride + 1) * stride;
+        let mut from = 0usize;
+        let mut count = 0u64;
+        while boundary <= end {
+            let to = usize::try_from(boundary - base)
+                .unwrap_or(chunk.len())
+                .min(chunk.len());
+            count += chunk
+                .get(from..to)
+                .map_or(0, |s| memchr::memchr_iter(b'\n', s).count()) as u64;
+            out.at_boundaries.push(count);
+            from = to;
+            boundary += stride;
+        }
+        count += chunk
+            .get(from..)
+            .map_or(0, |s| memchr::memchr_iter(b'\n', s).count()) as u64;
+        out.total = count;
+    }
+}
+
+pub struct Builder {
+    big_threshold: u64,
+    checkpoint_gap: u64,
+    max_errors: usize,
+    ndjson: bool,
+    skel: Skeleton,
+    stack: Vec<Frame>,
+    promoted: usize,
+    last_string_start: Option<u64>,
+    newlines_before: u64,
+    // publikálási vízjelek a deltákhoz
+    pub_containers: usize,
+    pub_ckpts: Vec<usize>,
+    pub_errors: usize,
+    pub_lines: usize,
+    dirty: Vec<u32>,
+}
+
+impl Builder {
+    pub fn new(cfg: &IndexConfig, file_len: u64) -> Self {
+        let mut skel = Skeleton::empty(cfg.format, file_len, cfg.line_stride);
+        skel.line_table.push(0);
+        skel.containers.push(BigContainer {
+            start: 0,
+            end: OPEN_END,
+            child_count: 0,
+            parent: u32::MAX,
+            kind: ContainerKind::Root,
+            depth: 0,
+            truncated: false,
+            checkpoints: Vec::new(),
+        });
+        let mut root = Frame::new(0, ContainerKind::Root);
+        root.skel = Some(0);
+        Self {
+            big_threshold: cfg.big_threshold,
+            checkpoint_gap: cfg.checkpoint_gap,
+            max_errors: cfg.max_errors,
+            ndjson: cfg.format == Format::Ndjson,
+            skel,
+            stack: vec![root],
+            promoted: 1,
+            last_string_start: None,
+            newlines_before: 0,
+            pub_containers: 0,
+            pub_ckpts: Vec::new(),
+            pub_errors: 0,
+            pub_lines: 0,
+            dirty: Vec::new(),
+        }
+    }
+
+    pub fn skeleton(&self) -> &Skeleton {
+        &self.skel
+    }
+
+    pub fn set_file_len(&mut self, len: u64) {
+        self.skel.file_len = len;
+    }
+
+    /// Egy Pass B-n átesett chunk tokenjeinek feldolgozása (sorrendben kell hívni).
+    pub fn feed_chunk(&mut self, bytes: &[u8], base: u64, toks: &ChunkTokens, lines: &LineCounts) {
+        let mut resets = toks.string_resets.iter().peekable();
+        for &p in &toks.positions {
+            let reset = resets.next_if_eq(&&p).is_some();
+            let b = bytes.get(p as usize).copied().unwrap_or(b' ');
+            self.token(base + u64::from(p), b, reset);
+        }
+        self.add_lines(lines);
+        self.skel.indexed_until = base + bytes.len() as u64;
+    }
+
+    pub(crate) fn add_lines(&mut self, lines: &LineCounts) {
+        for &c in &lines.at_boundaries {
+            self.skel.line_table.push(self.newlines_before + c);
+        }
+        self.newlines_before += lines.total;
+    }
+
+    /// Egyetlen token (abszolút pozíció, bájt, NDJSON string-reset jelző).
+    pub(crate) fn token(&mut self, pos: u64, b: u8, string_reset: bool) {
+        self.promote(pos);
+        match tok_kind(b) {
+            Tok::Newline => self.newline(pos, string_reset),
+            Tok::ObjOpen => {
+                self.value_start(pos);
+                self.stack.push(Frame::new(pos, ContainerKind::Object));
+            }
+            Tok::ArrOpen => {
+                self.value_start(pos);
+                self.stack.push(Frame::new(pos, ContainerKind::Array));
+            }
+            Tok::ObjClose => self.close(pos, ContainerKind::Object),
+            Tok::ArrClose => self.close(pos, ContainerKind::Array),
+            Tok::Comma => self.comma(pos),
+            Tok::Colon => self.colon(pos),
+            Tok::Str => {
+                self.last_string_start = Some(pos);
+                let key_expected = self.stack.last().is_some_and(|f| {
+                    f.kind == ContainerKind::Object
+                        && matches!(
+                            f.expect,
+                            Expect::KeyOrClose | Expect::Key | Expect::CommaOrClose
+                        )
+                });
+                if key_expected {
+                    if self.top_expect() == Some(Expect::CommaOrClose) {
+                        self.error(pos, ErrorKind::MissingComma);
+                    }
+                    self.add_child(pos);
+                    self.set_expect(Expect::Colon);
+                } else {
+                    self.value_start(pos);
+                }
+            }
+            Tok::Scalar => self.value_start(pos),
+        }
+    }
+
+    fn top_expect(&self) -> Option<Expect> {
+        self.stack.last().map(|f| f.expect)
+    }
+
+    fn set_expect(&mut self, e: Expect) {
+        if let Some(f) = self.stack.last_mut() {
+            f.expect = e;
+        }
+    }
+
+    fn error(&mut self, offset: u64, kind: ErrorKind) {
+        self.skel.error_count += 1;
+        if self.skel.errors.len() < self.max_errors {
+            self.skel.errors.push(ParseError { offset, kind });
+        }
+    }
+
+    /// A stack alján lévő, T-t már elérő konténerek előléptetése (szülő mindig a gyerek előtt).
+    fn promote(&mut self, pos: u64) {
+        while let Some(f) = self.stack.get(self.promoted) {
+            if pos + 1 - f.start < self.big_threshold {
+                break;
+            }
+            let parent = self
+                .promoted
+                .checked_sub(1)
+                .and_then(|i| self.stack.get(i))
+                .and_then(|p| p.skel)
+                .unwrap_or(u32::MAX);
+            let idx = u32::try_from(self.skel.containers.len()).unwrap_or(u32::MAX);
+            let depth = u32::try_from(self.promoted).unwrap_or(u32::MAX);
+            let Some(f) = self.stack.get_mut(self.promoted) else {
+                break;
+            };
+            let mut checkpoints = Vec::with_capacity(f.ckpts.len() + 1);
+            if let Some(first) = f.first_child {
+                checkpoints.push(Checkpoint {
+                    offset: first,
+                    ordinal: 0,
+                });
+            }
+            checkpoints.append(&mut f.ckpts);
+            f.skel = Some(idx);
+            self.skel.containers.push(BigContainer {
+                start: f.start,
+                end: OPEN_END,
+                child_count: f.child_count,
+                parent,
+                kind: f.kind,
+                depth,
+                truncated: false,
+                checkpoints,
+            });
+            self.promoted += 1;
+        }
+    }
+
+    fn add_child(&mut self, pos: u64) {
+        let gap = self.checkpoint_gap;
+        let Some(f) = self.stack.last_mut() else {
+            return;
+        };
+        let ordinal = f.child_count;
+        f.child_count += 1;
+        let ckpt = if ordinal == 0 {
+            f.first_child = Some(pos);
+            f.last_ckpt = pos;
+            Some(Checkpoint {
+                offset: pos,
+                ordinal,
+            })
+        } else if pos - f.last_ckpt >= gap {
+            f.last_ckpt = pos;
+            Some(Checkpoint {
+                offset: pos,
+                ordinal,
+            })
+        } else {
+            None
+        };
+        match f.skel {
+            Some(idx) => {
+                if let Some(c) = self.skel.containers.get_mut(idx as usize) {
+                    c.child_count = f.child_count;
+                    if let Some(ck) = ckpt {
+                        c.checkpoints.push(ck);
+                    }
+                }
+            }
+            None => {
+                if let Some(ck) = ckpt.filter(|c| c.ordinal > 0) {
+                    f.ckpts.push(ck);
+                }
+            }
+        }
+    }
+
+    fn value_start(&mut self, pos: u64) {
+        let Some(f) = self.stack.last() else { return };
+        let (kind, expect) = (f.kind, f.expect);
+        match (kind, expect) {
+            (ContainerKind::Object, Expect::MemberValue) => {}
+            (ContainerKind::Object, Expect::Colon) => {
+                self.error(pos, ErrorKind::MissingColon);
+            }
+            (ContainerKind::Object, Expect::KeyOrClose | Expect::Key) => {
+                self.error(pos, ErrorKind::ExpectedKey);
+                self.add_child(pos);
+            }
+            (ContainerKind::Root, Expect::CommaOrClose) => {
+                if self.ndjson {
+                    self.error(pos, ErrorKind::MultipleValuesOnLine);
+                }
+                self.add_child(pos);
+            }
+            (_, Expect::CommaOrClose) => {
+                self.error(pos, ErrorKind::MissingComma);
+                self.add_child(pos);
+            }
+            _ => self.add_child(pos),
+        }
+        self.set_expect(Expect::CommaOrClose);
+    }
+
+    fn pop(&mut self, end: u64, truncated: bool) {
+        if self.stack.len() <= 1 {
+            return;
+        }
+        let Some(f) = self.stack.pop() else { return };
+        self.promoted = self.promoted.min(self.stack.len());
+        if let Some(idx) = f.skel {
+            if let Some(c) = self.skel.containers.get_mut(idx as usize) {
+                c.end = end;
+                c.child_count = f.child_count;
+                c.truncated = truncated;
+            }
+            self.dirty.push(idx);
+        }
+    }
+
+    fn close(&mut self, pos: u64, kind: ContainerKind) {
+        let Some(top) = self.stack.last() else { return };
+        if top.kind == kind {
+            match top.expect {
+                Expect::Value | Expect::Key => self.error(pos, ErrorKind::TrailingComma),
+                Expect::Colon | Expect::MemberValue => self.error(pos, ErrorKind::ExpectedValue),
+                _ => {}
+            }
+            self.pop(pos + 1, false);
+            return;
+        }
+        // Nem egyező zárójel: ha mélyebben van illeszkedő, addig zárunk; különben eldobjuk.
+        let matching = self
+            .stack
+            .iter()
+            .rposition(|f| f.kind == kind)
+            .filter(|&i| i > 0);
+        match matching {
+            Some(i) => {
+                self.error(pos, ErrorKind::MismatchedClose);
+                while self.stack.len() > i + 1 {
+                    self.pop(pos, true);
+                }
+                self.pop(pos + 1, false);
+            }
+            None => self.error(pos, ErrorKind::UnexpectedClose),
+        }
+    }
+
+    fn comma(&mut self, pos: u64) {
+        let Some(f) = self.stack.last() else { return };
+        match (f.kind, f.expect) {
+            (ContainerKind::Array, Expect::CommaOrClose) => self.set_expect(Expect::Value),
+            (ContainerKind::Object, Expect::CommaOrClose) => self.set_expect(Expect::Key),
+            (ContainerKind::Object, Expect::MemberValue | Expect::Colon) => {
+                self.error(pos, ErrorKind::ExpectedValue);
+                self.set_expect(Expect::Key);
+            }
+            (ContainerKind::Object, _) => self.error(pos, ErrorKind::ExpectedKey),
+            (ContainerKind::Array, _) => self.error(pos, ErrorKind::ExpectedValue),
+            (ContainerKind::Root, _) => self.error(pos, ErrorKind::UnexpectedChar),
+        }
+    }
+
+    fn colon(&mut self, pos: u64) {
+        match self.stack.last() {
+            Some(f) if f.kind == ContainerKind::Object && f.expect == Expect::Colon => {
+                self.set_expect(Expect::MemberValue);
+            }
+            _ => self.error(pos, ErrorKind::UnexpectedChar),
+        }
+    }
+
+    fn newline(&mut self, pos: u64, string_reset: bool) {
+        if !self.ndjson {
+            return;
+        }
+        if string_reset {
+            let at = self.last_string_start.unwrap_or(pos);
+            self.error(at, ErrorKind::UnterminatedString);
+        }
+        if self.stack.len() > 1 {
+            self.error(pos, ErrorKind::UnterminatedLine);
+            while self.stack.len() > 1 {
+                self.pop(pos, true);
+            }
+        }
+        self.set_expect(Expect::Value);
+    }
+
+    /// Fájlvég: lezáratlan string / konténerek → hiba, a konténerek csonkaként zárulnak.
+    pub fn finish(&mut self, exit: ScanState) {
+        let len = self.skel.file_len;
+        if exit.in_string {
+            let at = self.last_string_start.unwrap_or(len);
+            self.error(at, ErrorKind::UnterminatedString);
+        }
+        if self.stack.len() > 1 {
+            // A fájlvégig nyitott konténer span-je len - start: ha ez >= T, a skeletonba kerül.
+            self.promote(len.saturating_sub(1));
+            self.error(len, ErrorKind::UnexpectedEof);
+            while self.stack.len() > 1 {
+                self.pop(len, true);
+            }
+        }
+        if let Some(root) = self.stack.first() {
+            let count = root.child_count;
+            if let Some(c) = self.skel.containers.first_mut() {
+                c.end = len;
+                c.child_count = count;
+            }
+        }
+        self.dirty.push(0);
+        self.skel.indexed_until = len;
+        self.skel.complete = true;
+    }
+
+    /// Az utolsó hívás óta történt változások.
+    pub fn take_delta(&mut self) -> SkeletonDelta {
+        let published = self.pub_containers;
+        let new_containers = self
+            .skel
+            .containers
+            .get(published..)
+            .unwrap_or(&[])
+            .to_vec();
+        self.pub_ckpts
+            .extend(new_containers.iter().map(|c| c.checkpoints.len()));
+        self.pub_containers = self.skel.containers.len();
+
+        let mut idxs: Vec<u32> = std::mem::take(&mut self.dirty);
+        idxs.extend(self.stack.iter().filter_map(|f| f.skel));
+        idxs.retain(|&i| (i as usize) < published);
+        idxs.sort_unstable();
+        idxs.dedup();
+        let mut updates = Vec::with_capacity(idxs.len());
+        for idx in idxs {
+            let i = idx as usize;
+            let (Some(c), Some(seen)) = (self.skel.containers.get(i), self.pub_ckpts.get_mut(i))
+            else {
+                continue;
+            };
+            updates.push(ContainerUpdate {
+                idx,
+                child_count: c.child_count,
+                end: c.end,
+                truncated: c.truncated,
+                new_checkpoints: c.checkpoints.get(*seen..).unwrap_or(&[]).to_vec(),
+            });
+            *seen = c.checkpoints.len();
+        }
+
+        let new_errors = self
+            .skel
+            .errors
+            .get(self.pub_errors..)
+            .unwrap_or(&[])
+            .to_vec();
+        self.pub_errors = self.skel.errors.len();
+        let new_lines = self
+            .skel
+            .line_table
+            .get(self.pub_lines..)
+            .unwrap_or(&[])
+            .to_vec();
+        self.pub_lines = self.skel.line_table.len();
+
+        SkeletonDelta {
+            new_containers,
+            updates,
+            new_errors,
+            error_count: self.skel.error_count,
+            new_lines,
+            indexed_until: self.skel.indexed_until,
+            complete: self.skel.complete,
+        }
+    }
+
+    pub fn into_skeleton(self) -> Skeleton {
+        self.skel
+    }
+}

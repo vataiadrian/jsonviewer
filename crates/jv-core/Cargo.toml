@@ -1,0 +1,25 @@
+[package]
+name = "jv-core"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+memmap2 = "0.9.12"
+memchr = "2.8.3"
+rayon = "1.12.0"
+crossbeam-channel = "0.5.17"
+thiserror = "2.0.21"
+
+[dev-dependencies]
+proptest = "1.12.0"
+criterion = "0.8.2"
+serde_json = "1.0.154"
+
+[[bench]]
+name = "index"
+harness = false
