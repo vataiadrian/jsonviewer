@@ -350,17 +350,15 @@ pub fn index_stream<R: Read + Send>(
     })
 }
 
-/// Fájl megnyitása szekvenciális olvasásra optimalizálva.
+/// Fájl megnyitása az indexelő / kereső szekvenciális olvasásához.
+///
+/// Szándékosan NINCS `FILE_FLAG_SEQUENTIAL_SCAN` Windowson: mérve (`examples/diskread.rs`,
+/// 7200 rpm HDD, 32 GiB RAM) a flaggel olvasott lapokat a Windows nem tartotta meg a
+/// gyorsítótárban — egy 1 GiB-os fájl második megnyitása is a lemezről jött (199 MiB/s),
+/// flag nélkül a gyorsítótárból (8 GiB/s). A hideg olvasás sebességén a flag nem változtatott
+/// (váltakozó tartományokon 134–197 MiB/s mindkét esetben, a lemezterület szerint szórva).
 pub fn open_sequential(path: &Path) -> std::io::Result<std::fs::File> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
-        opts.custom_flags(FILE_FLAG_SEQUENTIAL_SCAN);
-    }
-    opts.open(path)
+    std::fs::File::open(path)
 }
 
 /// Háttérindexelés kezelője. Drop-kor leállítja az indexelőt.

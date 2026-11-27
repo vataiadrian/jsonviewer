@@ -520,3 +520,14 @@ Megjegyzések:
   JSON (nagyobb a 32 GiB RAM-nál, tehát valódi hideg olvasás):** 360 s, 142 MiB/s, első delta 4,3 ms,
   0 hiba, csúcs RSS 73 MiB (`examples/index_file.rs`, még 1 MiB-os chunkokkal; a sebességet a lemez
   korlátozza, nem a chunk-méret).
+### 11.1 Javítás: `FILE_FLAG_SEQUENTIAL_SCAN` eltávolítva
+
+Tünet (felhasználói jelzés): a release exe-ben ugyanaz az 1 GiB-os fájl minden megnyitáskor ~5,5 s
+alatt indexelődött — vagyis mindig a HDD-ről, sosem a gyorsítótárból. Mérve (`examples/diskread.rs`,
+ugyanazon tartomány kétszeri olvasása): a flaggel a második olvasás is lemezről jött (199 MiB/s),
+flag nélkül a gyorsítótárból (8012 MiB/s). A hideg olvasást a flag nem gyorsította (váltakozó,
+érintetlen tartományokon 134–197 MiB/s mindkét esetben). A kérésméret (512 KiB–16 MiB) sem számít HDD-n.
+
+A flag a 2. fázis óta benne volt; a korábbi gyors mérések azért voltak gyorsak, mert a fájlok a
+generáláskor (írás) normál prioritással kerültek a gyorsítótárba. Javítás után, az appban, ugyanaz
+az 1 GiB-os fájl háromszor egymás után: **5,93 s (hideg HDD) → 0,62 s → 0,65 s**.
