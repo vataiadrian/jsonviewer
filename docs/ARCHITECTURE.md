@@ -19,7 +19,8 @@ index ~1:1 arányú lesz — a „messze 1:1 alatt” követelmény csak **kéts
 1. **Skeleton (globális, háttérben épül):** csak a nagy (≥ `T` = 256 KiB) konténerek + gyerek-checkpointok
    minden ≥ `C` = 64 KiB-onként. Memória ≤ `fájlméret / C × 16 B` + `fájlméret / T × ~80 B`.
 2. **Ablak-tape (lokális, lusta):** a ténylegesen látható tartomány (≤ 64 KiB + egy < 256 KiB-os gyerek) sűrű,
-   12 B/csomópont tape-je, LRU cache-ben (alapértelmezett plafon: 32 MiB).
+   12 B/csomópont tape-je. A tape **nincs cache-elve**: minden `Doc::children` hívás újraparsolja az
+   ablakot (0,4–130 µs, lásd 9.); az app csak a legutóbb kirajzolt sorokat tartja meg (3.4).
 
 > **1. fázis utáni pontosítások (beépítve a 2. fázisban):**
 > 1. Pass A mind a 4 belépő állapotot (`in_string` × `escaped`) kezeli — a chunkhatáron kettévágott
@@ -62,7 +63,7 @@ A `jv-core` UI nélkül tesztelhető és benchmarkolható; az egui fordítási i
                                                                         │ IndexDelta (crossbeam)
  ┌─────────────────────────────────────────────────────────────────────▼─────────┐
  │ UI szál (egui): deltákat alkalmaz a frame elején, csak látható sorokat olvas   │
- │ mmap-ből, ablak-tape LRU. Soha nem vár zárra, soha nem olvas sokat.           │
+ │ mmap-ből, ablak-parse igény szerint. Soha nem vár zárra, nem olvas sokat.     │
  └───────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -83,13 +84,16 @@ A `jv-core` UI nélkül tesztelhető és benchmarkolható; az egui fordítási i
 ### 3.1 Skeleton (globális)
 
 ```rust
-/// Csak span ≥ T (1 MiB) konténerek. Számuk ≈ fájlméret / T (patologikus mély láncnál × mélység).
+/// Csak span ≥ T (256 KiB) konténerek, pre-order sorrendben (start szerint rendezve).
+/// Számuk ≈ fájlméret / T (patologikus mély láncnál × mélység).
 pub struct BigContainer {
-    pub start: u64,          // '{' / '[' offset (NDJSON-ban a virtuális root: 0)
-    pub end: u64,            // záró zárójel offset + 1 (indexelés közben: u64::MAX)
-    pub child_count: u64,    // NDJSON root: sorok száma
-    pub parent: u32,         // index a BigContainer tömbben, root: u32::MAX
-    pub kind: ContainerKind, // Object | Array | NdjsonRoot
+    pub start: u64,          // '{' / '[' offset (a virtuális gyökér: 0)
+    pub end: u64,            // záró zárójel offset + 1 (indexelés közben: OPEN_END = u64::MAX)
+    pub child_count: u64,    // NDJSON-gyökér: sorok száma
+    pub parent: u32,         // index a containers tömbben, gyökér: u32::MAX
+    pub kind: ContainerKind, // Root | Object | Array (a Root virtuális, JSON-ban és NDJSON-ban is a 0. elem)
+    pub depth: u32,
+    pub truncated: bool,     // hiba miatt lett lezárva (csonka fájl, NDJSON-sorvég, nem egyező zárójel)
     pub checkpoints: Vec<Checkpoint>,
 }
 
@@ -97,14 +101,26 @@ pub struct BigContainer {
 pub struct Checkpoint { pub offset: u64, pub ordinal: u64 } // 16 B
 
 pub struct Skeleton {
+    pub format: Format,
+    pub file_len: u64,
     pub containers: Vec<BigContainer>,
-    pub line_table: Vec<u64>,      // kumulatív '\n' darabszám 16 MiB-onként → offset ↔ sorszám
+    pub line_table: Vec<u64>,      // line_table[i] = '\n' darabszám a [0, i × line_stride) tartományban
+    pub line_stride: u64,          // alapértelmezés: 1 MiB (IndexConfig::line_stride)
     pub errors: Vec<ParseError>,   // offset + ok; sor/oszlop lustán a line_table-ből
+    pub error_count: u64,
     pub indexed_until: u64,
+    pub complete: bool,
 }
 ```
 
-**Checkpoint-szabály:** a `k`-adik gyerek kap checkpointot, ha `child_start − utolsó_checkpoint ≥ C`.
+A `line_table` kulcsa implicit: az `i`-edik elem az `i × line_stride` offsethez tartozik, offsetet maga
+nem tárol. `line_of(offset)` = `line_table[offset / line_stride]` + újsorok megszámolása legfeljebb
+`line_stride` bájton.
+
+**Checkpoint-szabály:** az első gyerek mindig checkpoint; utána a `k`-adik gyerek kap checkpointot, ha
+`child_start − utolsó_checkpoint ≥ C`. A checkpoint csak `(offset, ordinal)` párt tárol, parser-állapotot
+nem: a kontextus implicit („a konténer `ordinal`-adik gyereke itt kezdődik”), és a checkpointok
+konténerenként külön vektorban állnak.
 Következmény: `k`-adik gyerek megkeresése = bináris keresés ordinalra + előrescannelés < `C` bájton.
 Egy óriási gyerek átugrásához sem kell scannelni, mert az utána következő gyerek garantáltan checkpoint.
 
@@ -137,23 +153,33 @@ Nincs benne: szöveg, kulcs-másolat, szülő-pointer, nyitott/csukott állapot.
 - **Szülő:** a sor-feloldás gyökértől lefelé halad, így a szülőlánc ingyen adódik (JSON Path-hoz is).
 - **Kulcs/érték szöveg:** csak látható sorokhoz, mmap-ből, max. 4 KiB prefix dekódolva
   (escape-feloldás + `from_utf8_lossy` karakterhatáron vágva). Egy 500 MB-os base64 string sem lassít.
-- **Nyitott/csukott:** külön struktúrában (3.3), offset-kulccsal — nem kell globális csomópont-sorszám.
+- **Nyitott/csukott:** külön struktúrában (3.3), ordinal-útvonallal — nem kell globális csomópont-sorszám.
 
 ### 3.3 Virtualizált sor-modell (expand-fa)
 
-Csomópont-azonosító = az érték **kezdő bájt-offsetje** (`u64`, egyedi és stabil, index nélkül is).
+Csomópont-azonosító = a virtuális gyökértől vezető **ordinal-útvonal** (`Vec<u64>`). A sor-modell
+offsetet nem tárol; a gyerekek eléréséhez az útvonalat a navigáció oldja fel `NodeRef`-re:
 
 ```rust
-pub struct Expanded {
-    pub offset: u64,
-    pub child_count: u64,
-    pub children: Vec<(u64 /*ordinal*/, Expanded)>, // ordinal szerint rendezve
-    pub extra_rows: Vec<u64>,                       // prefix-összeg a kinyitott gyerekek sorairól
+pub enum NodeRef {
+    Big(u32),   // skeleton-beli nagy konténer indexe (a 0. a virtuális gyökér)
+    Small(u64), // kicsi konténer: az érték kezdő bájt-offsetje ('{' / '[')
 }
-// visible_rows(X) = X.child_count + Σ visible_rows(kinyitott gyerek)
+
+// rows.rs — privát, a RowModel belseje
+struct Exp {
+    child_count: u64,
+    kids: Vec<(u64 /*ordinal*/, Exp)>, // kinyitott gyerekek, ordinal szerint rendezve
+    prefix: Vec<u64>,                  // prefix[i] = a kids[..i] részfáinak látható sorai összesen
+    rows: u64,                         // látható sorok e csomópont alatt (önmaga nélkül)
+}
+// rows(X) = X.child_count + Σ rows(kinyitott gyerek)
 ```
 
-`row → (node, mélység, ordinal-lánc)`: szintenként bináris keresés a kinyitott gyerekek között
+Fájl-offset tehát csak két helyen él a skeletonon kívül: a `NodeRef::Small`-ban és az app
+útvonal → `NodeRef` cache-ében (`OpenDoc::refs`).
+
+`row → ordinal-útvonal` (`RowModel::resolve`): szintenként bináris keresés a kinyitott gyerekek között
 → O(mélység × log E). A memória a *felhasználó által kinyitott* csomópontok számával arányos,
 nem a fájllal. `ScrollArea::show_rows` csak a látható ~50 sort kéri; egymás utáni sorokhoz egyetlen
 ablak-parse elég. Záró zárójel-sorok nincsenek (tree-view stílus: `▸ users  [ 1 204 331 ]`).
@@ -175,12 +201,14 @@ Minden mutáció iteratív (50 000 szint mély lánc tesztelve), a drop is.
 | Checkpointok | 11,8 MB / 64 KiB ≈ 180 × 16 B | ~2,9 KB |
 | Line table | 12 × 8 B | 96 B |
 | **Rezidens index összesen** | | **~7 KB** |
-| Ablak-tape, ha *minden* csomópont cache-ben lenne | 1 000 000 × 12 B | 12 000 000 B (11,4 MiB) |
-| Ablak-cache tényleges plafon | LRU | ≤ 32 MiB |
+| Ablak-tape, ha *minden* csomópont egyszerre tape-ben lenne | 1 000 000 × 12 B | 12 000 000 B (11,4 MiB) |
+| Ablak-tape ténylegesen | nincs cache: hívásonként egy ablak (budget 640 KiB), a hívás végén eldobva | átmeneti |
+| Látható sorok cache-e (`OpenDoc::cache`) | a legutóbbi `(top, n, version)` kérés sorai | ~50 sor |
 
 50 GB-os fájlra (becslés ugyanezzel a képlettel): checkpointok ≤ 50 GB / 64 KiB × 16 B ≈ **12,2 MB**,
 nagy konténerek ~200 000 × 80 B ≈ 16 MB (felső becslés, csak ha a fájl sok 256 KiB feletti konténerből áll),
-line table 50 GB / 1 MiB × 8 B ≈ 0,4 MB → **~30 MB index + ≤ 32 MiB cache**.
+line table 50 GB / 1 MiB × 8 B ≈ 0,4 MB → **~30 MB index**; tape-cache nincs. pread módban ehhez
+jön a 4 MiB-os lapcache (64 × 64 KiB, 13. F11).
 A folyamat teljes RSS-cél: < 150 MB (egui+renderer ~40–80 MB — becslés, a 3. fázisban mérjük).
 
 ## 4. Párhuzamos indexelés és chunk-határok
@@ -363,7 +391,8 @@ de működik; ha gond lesz, `--no-default-features --features wgpu`.
   pread mód: `Source::Pread` (13. fejezet, F11) — automatikus fallback, `--no-mmap`, UI-opció. Windows a mappelt fájl
   csonkítását eleve tiltja.
 - **u32 csomópontszám nem elég globálisan** (50 GB ≫ 4,29 milliárd csomópont lehet) — ezért a globális
-  azonosító a `u64` offset, `u32` csak ablakon belül.
+  azonosító az ordinal-útvonal (`u64` elemekkel), a kis konténer hivatkozása `u64` offset; `u32` csak
+  ablakon belül és a nagy konténerek indexeként van.
 - **Nagyon mély beágyazás** (pl. 10⁶ szint `[[[[…`): minden bejárás iteratív, explicit stackkel; nincs rekurzió.
 
 ## 9. Teszt- és benchmark-terv (2. fázis)
