@@ -113,6 +113,12 @@ impl Measure {
                     self.put("process_to_first_rows_ms", app.t0.elapsed().as_millis());
                     self.put_mem(app, "first_rows");
                     self.go(Phase::WaitIndex);
+                } else if !d.indexing() && self.frames > 30 {
+                    // Az index kész, de egyetlen sor sem jeleníthető meg (pl. bináris / BOM-os fájl):
+                    // ezt is rögzítjük, és megyünk tovább a képernyőképig.
+                    self.put("file_bytes", d.src.len());
+                    self.put_str("first_rows", "nincs megjeleníthető sor");
+                    self.go(Phase::WaitIndex);
                 }
             }
             Phase::WaitIndex => {

@@ -454,7 +454,9 @@ impl<'a, L: BigLookup> Parser<'a, L> {
                 match self.scan_string() {
                     Ok(complete) => {
                         if let Some(n) = self.nodes.get_mut(i) {
-                            n.set_n((self.pos - value_start) as u64);
+                            // Ha a string az ablakhatáron túl kezdődik, a scan a határra áll vissza:
+                            // telített kivonás (korábban debugban pánik, release-ben túlcsordulás).
+                            n.set_n(self.pos.saturating_sub(value_start) as u64);
                             if !complete {
                                 n.set_flag(PARTIAL_BIT);
                             }

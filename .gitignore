@@ -13,6 +13,7 @@ flamegraph.svg
 /testdata/*
 !/testdata/measure.ps1
 !/testdata/tiny.json
+!/testdata/torture_ui.ps1
 *.big.json
 *.big.jsonl
 

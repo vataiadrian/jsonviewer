@@ -40,7 +40,7 @@ jsonviewer_rust/
 │  │  ├─ src/window.rs        # ablak-parser → Tape (12 B/csomópont)
 │  │  ├─ src/rows.rs          # virtualizált sor-modell (expand-fa), JSON Path
 │  │  ├─ src/search.rs        # párhuzamos memmem / aho-corasick
-│  │  └─ src/source.rs        # Source trait: Mmap (alap) + pread (fallback)
+│  │  └─ src/source.rs        # Source: Mmap (a pread-fallback NINCS megvalósítva, lásd 12. F11)
 │  └─ jv-app/                 # eframe UI, bináris neve: jsonviewer
 ```
 
@@ -360,7 +360,7 @@ de működik; ha gond lesz, `--no-default-features --features wgpu`.
 
 - **mmap + külső csonkítás Unixon = SIGBUS.** Ha egy másik folyamat lerövidíti a megnyitott fájlt
   (logrotate), az olvasás a folyamatot öli meg, nem `Err`-t ad. A `Mmap::map` ezért `unsafe`; a
-  `Source` trait mögött van pread-fallback (beállítás + hálózati meghajtók). Windows a mappelt fájl
+  `Source` mögé tervezett pread-fallback **nincs megvalósítva** (12. fejezet, F11). Windows a mappelt fájl
   csonkítását eleve tiltja.
 - **u32 csomópontszám nem elég globálisan** (50 GB ≫ 4,29 milliárd csomópont lehet) — ezért a globális
   azonosító a `u64` offset, `u32` csak ablakon belül.
@@ -531,3 +531,33 @@ flag nélkül a gyorsítótárból (8012 MiB/s). A hideg olvasást a flag nem gy
 A flag a 2. fázis óta benne volt; a korábbi gyors mérések azért voltak gyorsak, mert a fájlok a
 generáláskor (írás) normál prioritással kerültek a gyorsítótárba. Javítás után, az appban, ugyanaz
 az 1 GiB-os fájl háromszor egymás után: **5,93 s (hideg HDD) → 0,62 s → 0,65 s**.
+## 12. Torture-tesztek (szerkezet- és tartalom-alapú szélsőségek)
+
+Eszközök: `tests/common/torture.rs` (esetek), `tests/torture.rs` (automatikus; az ismert hibák
+`#[ignore = "ismert hiba ..."]`-ral, futtatás: `--include-ignored`), `examples/gen_torture.rs`
+(fájlok), `examples/torture_report.rs` (diagnosztika), `testdata/torture_ui.ps1` (valódi app,
+mérőmód + képernyőkép).
+
+**Ami átment:** egyik eset sem fagyott le (a folyamat minden esetben válaszolt, tétlen CPU-val), az
+index minden bemeneten — a bináris fájlokon is — bitre egyezik a referenciával. A 500 szint mély
+`locate` (0,18 ms, 501 elemű útvonal), az `é` → `é` keresés, a surrogate-párok és a magányos
+surrogate (U+FFFD) dekódolása, a csonkolt fájl hibajelzése és az NDJSON üres sorok rendben vannak.
+Futás közben: hozzáírás OK (a megnyitáskori hossz marad); csonkítást és törlést a Windows megtagadja,
+amíg a fájl mappelve van.
+
+**Talált hibák:**
+
+| # | Eset | Tünet | Javaslat |
+|---|---|---|---|
+| F0 ✅ | ws_1_5mib | Ablakon túl kezdődő stringnél a hossz-kivonás alulcsordult: debugban **pánik**, release-ben hibás érték | javítva (telített kivonás) |
+| F1 | UTF-8 BOM | Valid JSON **üres nézet**, 0 hiba | BOM átugrása (tokenizer, felismerés) |
+| F2 | bináris / UTF-16 | Üres nézet, 200 000+ értelmetlen hiba | tartalom-szimat megnyitáskor, egyértelmű üzenet |
+| F3 | hibás skalár / nyers vezérlőkarakter | A lokális parser megáll, a konténer további elemei **eltűnnek**, „csonka/hibás” jelzés, miközben az index 0 hibát mutat | toleráns ablak-parser: `Invalid` csomópont és továbblépés |
+| F4 | 1 MiB kulcs, 50 MiB string, 1,5 MiB ws | Ablakon (640 KiB) túlnyúló kulcsnál a tag és az utána következők eltűnnek; valid érték „csonka/hibás” | string-szkennelés a string saját kezdetétől korlátozva; `children()` checkpointra ugrik, ha a tape nem folytatható |
+| F5 | 64 MiB ws, 50 MiB string | Első sorok 477 ms, ugrás 236 ms; a `decode_string` minden képkockán végigkeresi a string hátralévő 25–50 MB-ját (3 ms/képkocka, +50 MiB WS) | SIMD whitespace-átugrás, korlátos `decode_string`, checkpoint-ugrás |
+| F6 | 500 szint | 16 px/szint behúzás → ~60 szint felett a szöveg kilóg, a sorok üresnek látszanak | behúzás-plafon + mélységjelző |
+| F7 | spec. kulcsok | JSON Path nem escape-eli a vezérlőkaraktereket; `$` kulcs → `$.$` | `key_segment` javítása |
+| F8 | héber, arab, emoji, Zalgo | Tofu (□) — az alap egui-fontokban nincsenek ilyen glifek; Zalgo-jelek átfolynak a szomszéd sorokra; nincs bidi | eframe `system_fonts` feature (rendszerfontok fallbacknek), soronkénti clip; bidi: egui-korlát |
+| F9 | 400 KiB kulcs | A kulcs kitölti a sort, az érték nem látszik | kulcs-megjelenítés rövidebb plafonnal |
+| F10 | találat 25 MB-tal egy string belsejében | Az ugrás jó, de a sorban nem látszik, hol a találat | a találat környezete (±60 B) a keresősávban |
+| F11 | pread-fallback | Nincs megvalósítva (a terv állította). Windowson a mmap blokkolja a fájl csonkítását/törlését más folyamatoknak; Unixon külső csonkítás = SIGBUS | `Source::Pread` (pozicionált olvasás + kis lapcache), hálózati meghajtókra / opcióként |
