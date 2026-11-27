@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc e186525f93d272d4ab6acc70878dd33dc269dc837e792267cd1aa747bde78a74 # shrinks to v = Array [Null], pretty = false
+cc 71c3e3ba22555cab161f0c3eb2bd2b872ce592acb31102266a3d584907fe8d8f # shrinks to v = Array [Array [Null, String(""), Number(-10000000000000), Number(10000000000), Null, Null]], pretty = true

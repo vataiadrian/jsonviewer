@@ -1,42 +1,316 @@
-//! Fájlforrás a megjelenítéshez (mmap) és formátum-felismerés.
+//! Fájlforrás a megjelenítéshez és formátum-/tartalom-felismerés.
+//!
+//! Két mód (F11):
+//! - **mmap** (alapértelmezett): zero-copy, a navigáció a teljes fájl nézetén dolgozik.
+//! - **pread**: pozicionált olvasás kis LRU lapcache-sel (64 × 64 KiB = 4 MiB). Nem tartja
+//!   mappelve a fájlt, így más folyamat csonkíthatja / törölheti (Windowson a mmap ezt tiltja,
+//!   Unixon a csonkítás SIGBUS-t okozna), és hálózati meghajtón is megbízható. Automatikus
+//!   fallback, ha a map nem sikerül; kézzel: `--no-mmap` / UI-opció.
 
+use crate::bytes::{ByteSource, Bytes, Win};
 use crate::config::Format;
 use crate::error::CoreError;
 use crate::window::{NoBig, Stop, parse_value};
 use memmap2::Mmap;
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::fs::File;
+use std::io::Write;
 use std::path::Path;
+use std::rc::Rc;
 
-/// Memóriába mappelt, csak olvasható fájl. Üres fájlnál nincs map (több platformon hibát adna).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Mmap,
+    Pread,
+}
+
+/// pread-lap mérete és a cache-ben tartott lapok száma.
+pub const PAGE: usize = 64 * 1024;
+pub const CACHE_PAGES: usize = 64;
+
+struct PageCache {
+    pages: Vec<(u64, Rc<[u8]>, u64)>,
+    clock: u64,
+    hits: u64,
+    misses: u64,
+}
+
+struct PreadFile {
+    file: File,
+    len: u64,
+    cache: RefCell<PageCache>,
+}
+
+enum Inner {
+    Mapped(Mmap),
+    Pread(PreadFile),
+    Empty,
+}
+
 pub struct Source {
-    map: Option<Mmap>,
+    inner: Inner,
+    len: u64,
+    fallback_reason: Option<String>,
+}
+
+fn read_at(file: &File, buf: &mut [u8], off: u64) -> std::io::Result<usize> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::FileExt::read_at(file, buf, off)
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::FileExt::seek_read(file, buf, off)
+    }
+}
+
+/// `buf` feltöltése az `off` pozíciótól; visszaadja a ténylegesen olvasott bájtok számát.
+fn read_full_at(file: &File, buf: &mut [u8], off: u64) -> usize {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let Some(dst) = buf.get_mut(filled..) else {
+            break;
+        };
+        match read_at(file, dst, off + filled as u64) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => filled += n,
+        }
+    }
+    filled
+}
+
+impl PreadFile {
+    fn page(&self, no: u64) -> Rc<[u8]> {
+        let mut c = self.cache.borrow_mut();
+        c.clock += 1;
+        let clock = c.clock;
+        if let Some(e) = c.pages.iter_mut().find(|e| e.0 == no) {
+            e.2 = clock;
+            let page = Rc::clone(&e.1);
+            c.hits += 1;
+            return page;
+        }
+        c.misses += 1;
+        let off = no * PAGE as u64;
+        let want = usize::try_from(self.len.saturating_sub(off))
+            .unwrap_or(PAGE)
+            .min(PAGE);
+        let mut buf = vec![0u8; want];
+        let got = read_full_at(&self.file, &mut buf, off);
+        buf.truncate(got);
+        let page: Rc<[u8]> = Rc::from(buf);
+        if c.pages.len() >= CACHE_PAGES
+            && let Some(oldest) = c
+                .pages
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.2)
+                .map(|(i, _)| i)
+        {
+            c.pages.swap_remove(oldest);
+        }
+        c.pages.push((no, Rc::clone(&page), clock));
+        page
+    }
+
+    fn window(&self, start: u64, len: usize) -> Vec<u8> {
+        let end = start.saturating_add(len as u64).min(self.len);
+        let mut out = Vec::with_capacity(usize::try_from(end.saturating_sub(start)).unwrap_or(0));
+        let mut pos = start;
+        while pos < end {
+            let no = pos / PAGE as u64;
+            let page = self.page(no);
+            let in_page = usize::try_from(pos - no * PAGE as u64).unwrap_or(0);
+            let take = usize::try_from(end - pos)
+                .unwrap_or(usize::MAX)
+                .min(page.len().saturating_sub(in_page));
+            if take == 0 {
+                break; // rövidebb olvasás (pl. a fájl közben rövidült): csonka ablak, nem pánik
+            }
+            out.extend_from_slice(page.get(in_page..in_page + take).unwrap_or(&[]));
+            pos += take as u64;
+        }
+        out
+    }
 }
 
 impl Source {
-    pub fn open(path: &Path) -> Result<Self, CoreError> {
-        let file = std::fs::File::open(path)?;
-        if file.metadata()?.len() == 0 {
-            return Ok(Self { map: None });
+    /// Megnyitás a kért módban. mmap-hiba esetén automatikusan pread (lásd [`Self::fallback_reason`]).
+    pub fn open(path: &Path, mode: Mode) -> Result<Self, CoreError> {
+        let file = File::open(path)?;
+        let len = file.metadata()?.len();
+        if len == 0 {
+            return Ok(Self {
+                inner: Inner::Empty,
+                len: 0,
+                fallback_reason: None,
+            });
         }
-        // SAFETY: a map csak olvasható. Ismert korlát: ha egy MÁSIK folyamat csonkítja a fájlt,
-        // Unixon a levágott lapok olvasása SIGBUS-t okoz (Windows a csonkítást tiltja, amíg
-        // mappelve van). Ez a crate egyetlen ilyen `unsafe`-je; lásd ARCHITECTURE.md 8. fejezet.
-        let map = unsafe { Mmap::map(&file)? };
-        Ok(Self { map: Some(map) })
-    }
-
-    pub fn bytes(&self) -> &[u8] {
-        self.map.as_deref().unwrap_or(&[])
+        let pread = |file: File, reason: Option<String>| Self {
+            inner: Inner::Pread(PreadFile {
+                file,
+                len,
+                cache: RefCell::new(PageCache {
+                    pages: Vec::new(),
+                    clock: 0,
+                    hits: 0,
+                    misses: 0,
+                }),
+            }),
+            len,
+            fallback_reason: reason,
+        };
+        match mode {
+            Mode::Pread => Ok(pread(file, None)),
+            // SAFETY: a map csak olvasható. Ismert korlát: ha egy MÁSIK folyamat csonkítja a fájlt,
+            // Unixon a levágott lapok olvasása SIGBUS-t okoz (Windows a csonkítást tiltja, amíg
+            // mappelve van) — ezért van a pread mód. Ez a crate egyetlen ilyen `unsafe`-je.
+            Mode::Mmap => match unsafe { Mmap::map(&file) } {
+                Ok(map) => Ok(Self {
+                    inner: Inner::Mapped(map),
+                    len,
+                    fallback_reason: None,
+                }),
+                Err(e) => Ok(pread(
+                    file,
+                    Some(format!("a mmap nem sikerült ({e}), pread módra váltva")),
+                )),
+            },
+        }
     }
 
     pub fn len(&self) -> u64 {
-        self.bytes().len() as u64
+        self.len
     }
 
     pub fn is_empty(&self) -> bool {
-        self.bytes().is_empty()
+        self.len == 0
+    }
+
+    pub fn mode(&self) -> Mode {
+        match self.inner {
+            Inner::Pread(_) => Mode::Pread,
+            _ => Mode::Mmap,
+        }
+    }
+
+    pub fn fallback_reason(&self) -> Option<&str> {
+        self.fallback_reason.as_deref()
+    }
+
+    /// A teljes fájl szelete, ha mmap-elt (pread módban `None`).
+    pub fn mapped_bytes(&self) -> Option<&[u8]> {
+        match &self.inner {
+            Inner::Mapped(m) => Some(m),
+            Inner::Empty => Some(&[]),
+            Inner::Pread(_) => None,
+        }
+    }
+
+    /// `[a, b)` bájtjai (mmap: kölcsönzött, pread: olvasott).
+    pub fn read_range(&self, a: u64, b: u64) -> Cow<'_, [u8]> {
+        let b = b.min(self.len);
+        let (Ok(s), Ok(e)) = (usize::try_from(a), usize::try_from(b)) else {
+            return Cow::Borrowed(&[]);
+        };
+        match &self.inner {
+            Inner::Mapped(m) => Cow::Borrowed(m.get(s..e.max(s)).unwrap_or(&[])),
+            Inner::Empty => Cow::Borrowed(&[]),
+            Inner::Pread(p) => {
+                let mut buf = vec![0u8; e.saturating_sub(s)];
+                let got = read_full_at(&p.file, &mut buf, a);
+                buf.truncate(got);
+                Cow::Owned(buf)
+            }
+        }
+    }
+
+    /// `[a, b)` kiírása darabonként (nagy részfa mentése pread módban sem tölti be egyben).
+    pub fn copy_range_to(&self, a: u64, b: u64, w: &mut impl Write) -> std::io::Result<()> {
+        const STEP: u64 = 8 * 1024 * 1024;
+        let mut pos = a;
+        while pos < b.min(self.len) {
+            let next = (pos + STEP).min(b).min(self.len);
+            w.write_all(&self.read_range(pos, next))?;
+            pos = next;
+        }
+        Ok(())
+    }
+
+    /// pread-cache találatok / hiányok (diagnosztika).
+    pub fn cache_stats(&self) -> Option<(u64, u64)> {
+        match &self.inner {
+            Inner::Pread(p) => {
+                let c = p.cache.borrow();
+                Some((c.hits, c.misses))
+            }
+            _ => None,
+        }
     }
 }
 
+impl ByteSource for Source {
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn window(&self, start: u64, len: usize) -> Win<'_> {
+        match &self.inner {
+            Inner::Mapped(m) => Win::Borrowed(Bytes::whole(m)),
+            Inner::Empty => Win::Borrowed(Bytes::whole(&[])),
+            Inner::Pread(p) => Win::Owned {
+                data: p.window(start, len),
+                base: start,
+                file_len: self.len,
+            },
+        }
+    }
+}
+
+/// A fájl tartalma az első bájtok alapján (F2). Csak a megadott előtagot nézi (≤ 8 KiB).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Content {
+    /// UTF-8 / ASCII szöveg (UTF-8 BOM-mal vagy anélkül).
+    Text,
+    Utf16Le,
+    Utf16Be,
+    /// NUL-bájtok vagy sok vezérlőkarakter: nem szöveg.
+    Binary,
+}
+
+pub fn sniff_content(prefix: &[u8]) -> Content {
+    let p = prefix.get(..prefix.len().min(8192)).unwrap_or(prefix);
+    if p.starts_with(&[0xFF, 0xFE]) {
+        return Content::Utf16Le;
+    }
+    if p.starts_with(&[0xFE, 0xFF]) {
+        return Content::Utf16Be;
+    }
+    let nul = p.iter().filter(|&&b| b == 0).count();
+    if nul == 0 {
+        let ctrl = p
+            .iter()
+            .filter(|&&b| b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r' | 0x0C))
+            .count();
+        return if p.len() >= 64 && ctrl * 10 > p.len() {
+            Content::Binary
+        } else {
+            Content::Text
+        };
+    }
+    // BOM nélküli UTF-16: a NUL-ok szinte mind páros vagy páratlan pozíción vannak.
+    let even = p.iter().step_by(2).filter(|&&b| b == 0).count();
+    let odd = nul - even;
+    let half = p.len() / 2;
+    if half > 0 && odd * 10 >= half * 4 && even * 20 < half {
+        Content::Utf16Le
+    } else if half > 0 && even * 10 >= half * 4 && odd * 20 < half {
+        Content::Utf16Be
+    } else {
+        Content::Binary
+    }
+}
 /// NDJSON-felismerés: kiterjesztés, különben az első érték után sorvég + újabb érték.
 pub fn detect_format(prefix: &[u8], extension: Option<&str>) -> Format {
     if let Some(ext) = extension {
@@ -45,6 +319,10 @@ pub fn detect_format(prefix: &[u8], extension: Option<&str>) -> Format {
             return Format::Ndjson;
         }
     }
+    // UTF-8 BOM átugrása (F1).
+    let prefix = prefix
+        .strip_prefix(&crate::index::BOM[..])
+        .unwrap_or(prefix);
     let start = prefix
         .iter()
         .position(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
@@ -90,16 +368,127 @@ mod tests {
         assert_eq!(detect_format(b"{\"a\":\"cut", None), Format::Json);
     }
 
-    #[test]
-    fn maps_file_and_empty_file() {
+    fn tmp(name: &str, bytes: &[u8]) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("jv-core-src-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join("a.json");
-        std::fs::write(&p, b"[1]").unwrap();
-        assert_eq!(Source::open(&p).unwrap().bytes(), b"[1]");
-        let e = dir.join("e.json");
-        std::fs::write(&e, b"").unwrap();
-        assert!(Source::open(&e).unwrap().is_empty());
-        std::fs::remove_dir_all(&dir).unwrap();
+        let p = dir.join(name);
+        std::fs::write(&p, bytes).unwrap();
+        p
+    }
+
+    #[test]
+    fn maps_file_and_empty_file() {
+        let p = tmp("a.json", b"[1]");
+        assert_eq!(
+            Source::open(&p, Mode::Mmap).unwrap().mapped_bytes(),
+            Some(&b"[1]"[..])
+        );
+        let e = tmp("e.json", b"");
+        assert!(Source::open(&e, Mode::Mmap).unwrap().is_empty());
+        assert!(Source::open(&e, Mode::Pread).unwrap().is_empty());
+    }
+
+    #[test]
+    fn pread_windows_match_file_across_pages_and_cache_evicts() {
+        let data: Vec<u8> = (0..(PAGE * 70 + 123)).map(|i| (i % 251) as u8).collect();
+        let p = tmp("pages.bin", &data);
+        let src = Source::open(&p, Mode::Pread).unwrap();
+        assert_eq!(src.mode(), Mode::Pread);
+        assert!(src.mapped_bytes().is_none());
+        for (start, len) in [
+            (0usize, 10usize),
+            (PAGE - 3, 7),
+            (PAGE * 5 + 1, PAGE * 3),
+            (data.len() - 5, 100),
+            (data.len() + 10, 5),
+        ] {
+            let w = src.window(start as u64, len);
+            let b = w.bytes();
+            let expect = data
+                .get(start.min(data.len())..(start + len).min(data.len()))
+                .unwrap();
+            assert_eq!(
+                b.range(start..start + len).unwrap_or(&[]),
+                expect,
+                "ablak {start}+{len}"
+            );
+            assert_eq!(b.file_len(), data.len() as u64);
+        }
+        // 70+ lap végigolvasása: a cache nem nő 64 lap fölé, a második olvasás találat.
+        let _ = src.window(0, data.len());
+        let (h0, m0) = src.cache_stats().unwrap();
+        let _ = src.window((data.len() - PAGE) as u64, 16);
+        let (h1, m1) = src.cache_stats().unwrap();
+        assert_eq!((h1 - h0, m1 - m0), (1, 0));
+        assert_eq!(
+            &*src.read_range(PAGE as u64 - 2, PAGE as u64 + 2),
+            &data[PAGE - 2..PAGE + 2]
+        );
+        let mut out = Vec::new();
+        src.copy_range_to(10, 20, &mut out).unwrap();
+        assert_eq!(out, &data[10..20]);
+    }
+
+    #[test]
+    fn sniffs_content() {
+        assert_eq!(sniff_content(b"{\"a\": 1}\n"), Content::Text);
+        assert_eq!(
+            sniff_content(&[0xEF, 0xBB, 0xBF, b'{', b'}']),
+            Content::Text
+        );
+        assert_eq!(
+            sniff_content(&[0xFF, 0xFE, b'{', 0, b'}', 0]),
+            Content::Utf16Le
+        );
+        let le: Vec<u8> = "{\"név\": 1}"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(sniff_content(&le), Content::Utf16Le);
+        let be: Vec<u8> = "{\"név\": 1}"
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        assert_eq!(sniff_content(&be), Content::Utf16Be);
+        let bin: Vec<u8> = (0..4096u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        assert_eq!(sniff_content(&bin), Content::Binary);
+    }
+
+    #[test]
+    fn navigation_on_pread_equals_mmap() {
+        use crate::index::index_slice;
+        use crate::nav::Doc;
+        let mut s = String::from("{\"meta\":{\"v\":1},\"items\":[");
+        for i in 0..40_000 {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push_str(&format!("{{\"id\":{i},\"s\":\"x{}\"}}", "y".repeat(i % 50)));
+        }
+        s.push_str("]}");
+        let p = tmp("nav.json", s.as_bytes());
+        let cfg = crate::IndexConfig::new(Format::Json);
+        let skel = index_slice(s.as_bytes(), &cfg).unwrap();
+        let mm = Source::open(&p, Mode::Mmap).unwrap();
+        let pr = Source::open(&p, Mode::Pread).unwrap();
+        let (dm, dp) = (Doc::new(&mm, &skel, &cfg), Doc::new(&pr, &skel, &cfg));
+        let top_m = dm.child(dm.root(), 0).unwrap().node_ref().unwrap();
+        let top_p = dp.child(dp.root(), 0).unwrap().node_ref().unwrap();
+        assert_eq!(top_m, top_p);
+        let items = dm.child(top_m, 1).unwrap().node_ref().unwrap();
+        for from in [0u64, 17, 20_000, 39_990] {
+            assert_eq!(
+                dm.children(items, from, 10),
+                dp.children(items, from, 10),
+                "from={from}"
+            );
+        }
+        for off in [5u64, 1000, s.len() as u64 / 2, s.len() as u64 - 10] {
+            let (a, b) = (dm.locate(off), dp.locate(off));
+            assert_eq!(a, b, "locate({off})");
+            assert_eq!(dm.json_path(&a), dp.json_path(&b));
+        }
     }
 }

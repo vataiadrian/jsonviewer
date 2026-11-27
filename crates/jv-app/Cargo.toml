@@ -23,6 +23,8 @@ eframe = { version = "0.37.0", default-features = false, features = [
     "accesskit",
     "clipboard",
     "default_fonts",
+    # F8: rendszerfontok IGÉNY SZERINT (csak hiányzó glifnél) — héber, arab, emoji, CJK.
+    "system_fonts",
     "persistence",
     "wayland",
     "x11",

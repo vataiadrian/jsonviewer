@@ -62,17 +62,25 @@ fn node_is_12_bytes_and_flags_roundtrip() {
 
 #[test]
 fn huge_scalar_does_not_overflow_window() {
-    // 5 MB-os string 1 MB-os budgettel: partial, a tape-offsetek a budgeten belül maradnak.
+    // A STRING_SCAN_CAP-nél (16 MiB) hosszabb string 1 MB-os budgettel: partial, a parse a
+    // string saját kezdetétől számított korlátnál megáll, a csomópont-offset a budgeten belül.
     let mut doc = b"[\"".to_vec();
-    doc.extend(std::iter::repeat_n(b'x', 5 << 20));
+    doc.extend(std::iter::repeat_n(b'x', STRING_SCAN_CAP + (1 << 20)));
     doc.extend(b"\",1,2]");
     let budget = 1u32 << 20;
     let tape = parse_siblings(&doc, 1, Context::Array, 10, budget, &NoBig);
     assert_eq!(tape.stop, Stop::Budget);
     assert_eq!(tape.nodes.len(), 1);
     assert!(tape.nodes[0].partial());
-    assert!(tape.end <= tape.base + u64::from(budget));
+    assert!(tape.end <= tape.base + 1 + STRING_SCAN_CAP as u64);
     assert!(tape.nodes.iter().all(|n| n.off <= budget));
+    // Egy 5 MB-os string viszont (F4) teljes, és a parse a testvérekkel folytatódik.
+    let mut doc5 = b"[\"".to_vec();
+    doc5.extend(std::iter::repeat_n(b'x', 5 << 20));
+    doc5.extend(b"\",1,2]");
+    let t5 = parse_siblings(&doc5, 1, Context::Array, 10, budget, &NoBig);
+    assert!(!t5.nodes[0].partial());
+    assert_eq!(t5.nodes[0].n() as usize, (5 << 20) + 2);
     // A parse sosem olvas a budgeten túl: a 2. elemet a hívó checkpointból éri el.
     let after = doc.len() as u64 - 4;
     let tape2 = parse_siblings(&doc, after, Context::Array, 10, budget, &NoBig);
@@ -131,18 +139,19 @@ fn big_children_become_stubs() {
 
 #[test]
 fn errors_have_offsets() {
-    let cases: [(&[u8], ErrorKind, u64); 7] = [
-        (b"[1,]", ErrorKind::TrailingComma, 3),
-        (b"[01]", ErrorKind::InvalidNumber, 1),
-        (b"[tru]", ErrorKind::InvalidLiteral, 1),
-        (b"{\"a\" 1}", ErrorKind::MissingColon, 5),
-        (b"[\"a\\x\"]", ErrorKind::InvalidEscape, 3),
-        (b"[\"a\x01\"]", ErrorKind::ControlCharInString, 3),
-        (b"{\"a\":[1,2", ErrorKind::UnexpectedEof, 9),
+    // Toleráns parser (F3): a hiba rögzítve van, de a parse folytatódik (csak a fájlvég végzetes).
+    let cases: [(&[u8], ErrorKind, u64, Stop, usize); 6] = [
+        (b"[1,]", ErrorKind::TrailingComma, 3, Stop::Complete, 2),
+        (b"[01]", ErrorKind::InvalidNumber, 1, Stop::Complete, 2),
+        (b"[tru]", ErrorKind::InvalidLiteral, 1, Stop::Complete, 2),
+        (b"{\"a\" 1}", ErrorKind::MissingColon, 5, Stop::Complete, 2),
+        (b"[1 2]", ErrorKind::MissingComma, 3, Stop::Complete, 3),
+        (b"{\"a\":[1,2", ErrorKind::UnexpectedEof, 9, Stop::Error, 4),
     ];
-    for (doc, kind, at) in cases {
+    for (doc, kind, at, stop, nodes) in cases {
         let tape = parse_value(doc, 0, BIG_BUDGET, &NoBig);
-        assert_eq!(tape.stop, Stop::Error, "{}", String::from_utf8_lossy(doc));
+        assert_eq!(tape.stop, stop, "{}", String::from_utf8_lossy(doc));
+        assert_eq!(tape.nodes.len(), nodes, "{}", String::from_utf8_lossy(doc));
         assert_eq!(
             tape.error,
             Some(ParseError { offset: at, kind }),
@@ -150,6 +159,14 @@ fn errors_have_offsets() {
             String::from_utf8_lossy(doc)
         );
         assert!(tape.nodes.iter().all(|n| n.skip >= 1));
+    }
+    // Vezérlőkarakter és ismeretlen escape stringben: elfogadva, hiba nélkül.
+    for doc in [&b"[\"a\\x\"]"[..], &b"[\"a\x01\"]"[..]] {
+        let tape = parse_value(doc, 0, BIG_BUDGET, &NoBig);
+        assert_eq!(
+            (tape.stop, tape.error, tape.nodes.len()),
+            (Stop::Complete, None, 2)
+        );
     }
 }
 
@@ -195,7 +212,8 @@ proptest! {
     fn garbage_never_panics(bytes in prop::collection::vec(prop::sample::select(b"{}[],:\"\\ \nab1-.etrufnl".to_vec()), 0..200),
                             budget in 1u32..64, nd in any::<bool>()) {
         let t = parse_value(&bytes, 0, budget, &NoBig);
-        prop_assert!(t.nodes.iter().all(|n| n.off <= budget && n.skip >= 1));
+        // pre-order: a csomópontok kezdete nem csökken, és a forráson belül van
+        prop_assert!(t.nodes.windows(2).all(|w| w[0].off <= w[1].off) && t.nodes.iter().all(|n| n.skip >= 1 && (n.off as usize) <= bytes.len()));
         let t = parse_siblings(&bytes, 0, Context::Root { ndjson: nd }, 50, budget, &NoBig);
         prop_assert!(t.nodes.iter().all(|n| n.skip >= 1));
     }

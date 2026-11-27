@@ -8,7 +8,7 @@
 use jv_core::index::{index_reference, index_slice_staged, index_stream, open_sequential};
 use jv_core::nav::{Doc, NodeRef};
 use jv_core::search::{SearchEvent, SearchQuery, search_reader_with};
-use jv_core::source::{Source, detect_format};
+use jv_core::source::{Mode, Source, detect_format};
 use jv_core::text::{decode_string, raw_slice};
 use jv_core::window::Kind;
 use jv_core::{Format, IndexConfig};
@@ -50,8 +50,8 @@ fn main() {
     for path in files {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         println!("\n=== {name}");
-        let src = Source::open(&path).unwrap();
-        let bytes = src.bytes();
+        let src = Source::open(&path, Mode::Mmap).unwrap();
+        let bytes = src.mapped_bytes().unwrap();
         let ext = path.extension().and_then(|e| e.to_str());
         let format = detect_format(&bytes[..bytes.len().min(1 << 20)], ext);
         let cfg = IndexConfig::new(format);

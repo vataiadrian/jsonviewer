@@ -82,6 +82,25 @@ pub fn patterns_for(text: &str) -> Vec<Vec<u8>> {
     v
 }
 
+/// A találat helyén (a `bytes` elején) illeszkedő leghosszabb minta hossza — a találat
+/// környezetének kiemeléséhez (F10). 0, ha egyik sem illeszkedik.
+pub fn match_len_at(bytes: &[u8], query: &SearchQuery) -> usize {
+    patterns_for(&query.text)
+        .iter()
+        .filter(|p| {
+            bytes.get(..p.len()).is_some_and(|b| {
+                if query.case_insensitive {
+                    b.eq_ignore_ascii_case(p)
+                } else {
+                    b == p.as_slice()
+                }
+            })
+        })
+        .map(Vec::len)
+        .max()
+        .unwrap_or(0)
+}
+
 fn build(query: &SearchQuery) -> Result<(AhoCorasick, usize), CoreError> {
     let pats = patterns_for(&query.text);
     let max_len = pats.iter().map(Vec::len).max().unwrap_or(0);

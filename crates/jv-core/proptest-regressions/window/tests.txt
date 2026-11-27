@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 2b45c11f25cae8406bfd2a109aec65fe131b1e9ddee8e0e9422a57234110a40d # shrinks to v = Object {"": Number(224490.07188273146)}, pretty = false
+cc c5eabf1b81aad49ddfef8229b82059fd496bfa966984927969348ce67e3c9f8e # shrinks to bytes = [93, 123, 92, 91, 91, 91, 91, 91, 91, 123, 91, 91, 92, 123, 123, 92, 123, 34], budget = 2, nd = false

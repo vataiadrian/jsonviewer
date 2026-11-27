@@ -110,20 +110,25 @@ impl Skeleton {
     }
 
     /// 0-alapú sorszám egy offsethez (a sorszám-táblából + legfeljebb `line_stride` bájt számolásával).
-    pub fn line_of(&self, src: &[u8], offset: u64) -> Option<u64> {
+    pub fn line_of<S: crate::bytes::ByteSource + ?Sized>(
+        &self,
+        src: &S,
+        offset: u64,
+    ) -> Option<u64> {
         if self.line_stride == 0 {
             return None;
         }
         let block = offset / self.line_stride;
         let base_count = *self.line_table.get(usize::try_from(block).ok()?)?;
-        let from = usize::try_from(block * self.line_stride).ok()?;
-        let to = usize::try_from(offset).ok()?.min(src.len());
-        let extra = src
-            .get(from..to)
-            .map_or(0, |s| memchr::memchr_iter(b'\n', s).count());
-        Some(base_count + extra as u64)
+        let from = block * self.line_stride;
+        let to = offset.min(src.len());
+        let w = src.window(from, usize::try_from(to.saturating_sub(from)).ok()?);
+        let bytes = w.bytes();
+        let span = bytes
+            .range(usize::try_from(from).ok()?..usize::try_from(to).ok()?)
+            .unwrap_or(&[]);
+        Some(base_count + memchr::memchr_iter(b'\n', span).count() as u64)
     }
-
     pub fn apply(&mut self, delta: SkeletonDelta) {
         self.containers.extend(delta.new_containers);
         for u in delta.updates {

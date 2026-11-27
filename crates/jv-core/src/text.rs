@@ -1,8 +1,18 @@
 //! Szöveg kiolvasása a forrásból — csak a látható sorokhoz, korlátos hosszon.
 
+use crate::bytes::Bytes;
+
 /// Egy JSON string dekódolása a nyitó idézőjeltől, legfeljebb `max_out` bájt kimenetig.
 /// Visszaad: (szöveg, csonkolva-e). Hibás escape / UTF-8 → U+FFFD, nem pánik.
-pub fn decode_string(src: &[u8], quote_pos: u64, max_out: usize) -> (String, bool) {
+///
+/// Korlátos (F5): legfeljebb ~`max_out` bájtot olvas akkor is, ha a string 50 MB-os — korábban
+/// a záró idézőjelet a string teljes hátralévő részében kereste, minden képkockán.
+pub fn decode_string<'a>(
+    src: impl Into<Bytes<'a>>,
+    quote_pos: u64,
+    max_out: usize,
+) -> (String, bool) {
+    let src = src.into();
     let Some(start) = usize::try_from(quote_pos).ok().map(|p| p + 1) else {
         return (String::new(), false);
     };
@@ -13,7 +23,9 @@ pub fn decode_string(src: &[u8], quote_pos: u64, max_out: usize) -> (String, boo
             return (lossy_truncated(raw, max_out), true);
         }
         let Some(&b) = src.get(i) else {
-            return (lossy_truncated(raw, max_out), false);
+            // A nézet vége (pread-ablak) csonkolásnak számít, a fájl vége nem.
+            let cut = (i as u64) < src.file_len();
+            return (lossy_truncated(raw, max_out), cut);
         };
         match b {
             b'"' => return (lossy_truncated(raw, max_out), false),
@@ -39,28 +51,31 @@ pub fn decode_string(src: &[u8], quote_pos: u64, max_out: usize) -> (String, boo
                 }
             }
             _ => {
-                // Escape nélküli futam másolása egyben.
-                let rest = src.get(i..).unwrap_or(&[]);
-                let run = memchr::memchr2(b'"', b'\\', rest).unwrap_or(rest.len());
-                let take = run.min(max_out.saturating_sub(raw.len()).max(1));
-                raw.extend_from_slice(rest.get(..take).unwrap_or(&[]));
-                i += take;
+                // Escape nélküli futam másolása egyben — csak a még szükséges hosszon keresve.
+                let want = max_out.saturating_sub(raw.len()).max(1);
+                let rest = src.range(i..i.saturating_add(want)).unwrap_or(&[]);
+                // `b` itt nem idézőjel / backslash, így a futam legalább 1 bájt.
+                let run = memchr::memchr2(b'"', b'\\', rest)
+                    .unwrap_or(rest.len())
+                    .max(1);
+                raw.extend_from_slice(rest.get(..run).unwrap_or(rest));
+                i += run;
             }
         }
     }
 }
 
 /// `\uXXXX` (és surrogate-pár) a `\u` utáni 4 hex-jegytől. Visszaad: (karakter, felhasznált bájtok).
-fn decode_unicode_escape(src: &[u8], at: usize) -> (char, usize) {
+fn decode_unicode_escape(src: Bytes<'_>, at: usize) -> (char, usize) {
     let hex4 = |p: usize| -> Option<u32> {
-        let s = std::str::from_utf8(src.get(p..p + 4)?).ok()?;
-        u32::from_str_radix(s, 16).ok()
+        let h = src.range(p..p + 4).filter(|h| h.len() == 4)?;
+        u32::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok()
     };
     let Some(hi) = hex4(at) else {
         return ('\u{FFFD}', 0);
     };
     if (0xD800..0xDC00).contains(&hi)
-        && src.get(at + 4..at + 6) == Some(b"\\u")
+        && src.range(at + 4..at + 6) == Some(b"\\u")
         && let Some(lo) = hex4(at + 6).filter(|lo| (0xDC00..0xE000).contains(lo))
     {
         let c = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
@@ -85,10 +100,12 @@ fn lossy_truncated(mut raw: Vec<u8>, max_out: usize) -> String {
 }
 
 /// Kulcs utáni érték eleje: kulcs-string vége, whitespace, `:`, whitespace.
-pub fn value_after_key(src: &[u8], key_start: u64) -> Option<u64> {
+/// Hiányzó kettőspontnál (hibás bemenet) a kulcs utáni első nem-whitespace.
+pub fn value_after_key<'a>(src: impl Into<Bytes<'a>>, key_start: u64) -> Option<u64> {
+    let src = src.into();
     let mut i = usize::try_from(key_start).ok()? + 1;
     loop {
-        let rest = src.get(i..)?;
+        let rest = src.range(i..)?;
         let rel = memchr::memchr2(b'"', b'\\', rest)?;
         i += rel;
         if src.get(i) == Some(&b'"') {
@@ -97,45 +114,52 @@ pub fn value_after_key(src: &[u8], key_start: u64) -> Option<u64> {
         }
         i += 2;
     }
-    let skip_ws = |mut i: usize| {
-        while src
-            .get(i)
-            .is_some_and(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-        {
-            i += 1;
-        }
-        i
-    };
+    let skip_ws = |i: usize| i + crate::scan::skip_whitespace(src.range(i..).unwrap_or(&[])).0;
     i = skip_ws(i);
-    if src.get(i) != Some(&b':') {
-        return None;
+    if src.get(i) == Some(&b':') {
+        i = skip_ws(i + 1);
     }
-    Some(skip_ws(i + 1) as u64)
+    Some(i as u64)
 }
 
-/// JSON Path kulcs-szegmens: `.name` azonosítónál, egyébként `['...']`.
+/// JSON Path kulcs-szegmens: `.name` ASCII-azonosítónál, egyébként `['...']` escape-elve (F7).
 pub fn key_segment(key: &str) -> String {
     let mut chars = key.chars();
     let ident = chars
         .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
     if ident {
-        format!(".{key}")
-    } else {
-        let escaped = key.replace('\\', "\\\\").replace('\'', "\\'");
-        format!("['{escaped}']")
+        return format!(".{key}");
     }
+    let mut out = String::with_capacity(key.len() + 4);
+    out.push_str("['");
+    for c in key.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 || c == '\u{7f}' => {
+                out.push_str(&format!("\\u{:04x}", c as u32))
+            }
+            c => out.push(c),
+        }
+    }
+    out.push_str("']");
+    out
 }
 
 /// Skalár nyers szövege (szám/literál) legfeljebb `max` bájton.
-pub fn raw_slice(src: &[u8], start: u64, len: u64, max: usize) -> String {
+pub fn raw_slice<'a>(src: impl Into<Bytes<'a>>, start: u64, len: u64, max: usize) -> String {
+    let src = src.into();
     let s = usize::try_from(start).unwrap_or(usize::MAX);
     let l = usize::try_from(len).unwrap_or(usize::MAX).min(max);
-    let e = s.saturating_add(l).min(src.len());
-    String::from_utf8_lossy(src.get(s..e).unwrap_or(&[])).into_owned()
+    String::from_utf8_lossy(src.range(s..s.saturating_add(l)).unwrap_or(&[])).into_owned()
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

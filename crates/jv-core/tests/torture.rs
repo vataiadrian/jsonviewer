@@ -1,8 +1,6 @@
 //! Torture-tesztek: szerkezet- és tartalom-alapú szélsőséges esetek.
 //!
-//! A `#[ignore = "ismert hiba: ..."]` tesztek az ELVÁRT viselkedést írják le a torture-futás
-//! során talált hibákra (lásd ARCHITECTURE.md 12.); javítás után az `ignore` kikerül.
-//! Futtatás az ismert hibákkal együtt: `cargo test --test torture -- --include-ignored`.
+//! Az F1–F11 hibák (ARCHITECTURE.md 12.) javítva; az egykor `#[ignore]`-olt tesztek most aktívak.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -62,7 +60,9 @@ fn case(name: &str) -> Case {
 }
 
 /// A top-level érték gyerekei (a JSON-gyökér egyetlen értéke alatt).
-fn top_children(doc: &Doc<'_>) -> (NodeRef, u64, Vec<ChildInfo>) {
+fn top_children<S: jv_core::bytes::ByteSource + ?Sized>(
+    doc: &Doc<'_, S>,
+) -> (NodeRef, u64, Vec<ChildInfo>) {
     let top = doc
         .child(doc.root(), 0)
         .and_then(|c| c.node_ref())
@@ -206,7 +206,6 @@ fn ndjson_blank_lines_between_records() {
 // ------------------------------------------------------------------ ismert hibák (elvárt viselkedés)
 
 #[test]
-#[ignore = "ismert hiba F1: UTF-8 BOM → a valid JSON nem jelenik meg"]
 fn utf8_bom_is_ignored() {
     let c = case("utf8bom");
     let cfg = cfg_for(&c);
@@ -218,7 +217,6 @@ fn utf8_bom_is_ignored() {
 }
 
 #[test]
-#[ignore = "ismert hiba F3: a lokális parser egy hibás skalárnál megáll, a további testvérek eltűnnek"]
 fn invalid_scalar_does_not_hide_siblings() {
     let bytes = br#"{"a":[1, 01, tru, 4, {"b": 2}], "c": 3}"#;
     let cfg = IndexConfig::new(Format::Json);
@@ -233,7 +231,6 @@ fn invalid_scalar_does_not_hide_siblings() {
 }
 
 #[test]
-#[ignore = "ismert hiba F3: nyers vezérlőkarakter stringben elrejti a további tagokat"]
 fn control_char_in_string_does_not_hide_siblings() {
     let bytes = b"{\"a\tb\": 1, \"c\": \"x\ty\", \"d\": 4}";
     let cfg = IndexConfig::new(Format::Json);
@@ -244,7 +241,6 @@ fn control_char_in_string_does_not_hide_siblings() {
 }
 
 #[test]
-#[ignore = "ismert hiba F4: az ablakon (640 KiB) túl kezdődő / túlnyúló kulcs és érték eltűnik vagy hibásnak látszik"]
 fn values_beyond_window_are_complete() {
     for name in ["ws_1_5mib", "longkey_1mib", "longkey_bigstr"] {
         let c = case(name);
@@ -262,9 +258,77 @@ fn values_beyond_window_are_complete() {
 }
 
 #[test]
-#[ignore = "ismert hiba F7: a JSON Path nem escape-eli a vezérlőkaraktereket, a `$` kulcs kétértelmű"]
 fn json_path_escapes_control_chars() {
     assert_eq!(key_segment("a\"b\nc[0]"), "['a\"b\\nc[0]']");
     assert_eq!(key_segment("x\u{0}y"), "['x\\u0000y']");
     assert_eq!(key_segment("$"), "['$']");
+}
+
+#[test]
+fn utf8_bom_equivalence_with_tiny_chunks() {
+    let mut bytes = torture::utf8_bom();
+    bytes.extend_from_slice(b"\n");
+    for chunk in 1..12 {
+        let mut cfg = IndexConfig::new(Format::Json);
+        cfg.chunk_size = chunk;
+        cfg.first_chunk_size = (chunk / 2).max(1);
+        let reference = index_reference(&bytes, &cfg);
+        assert_eq!(index(&bytes, &cfg), reference, "staged, chunk={chunk}");
+        let par = index_stream(
+            std::io::Cursor::new(bytes.clone()),
+            bytes.len() as u64,
+            &cfg,
+            &AtomicBool::new(false),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(par, reference, "stream, chunk={chunk}");
+        assert_eq!(reference.containers[0].child_count, 1);
+    }
+}
+
+#[test]
+fn every_case_navigates_identically_on_pread() {
+    use jv_core::source::{Mode, Source};
+    let dir = std::env::temp_dir().join(format!("jv-torture-pread-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for c in torture::cases(false) {
+        let path = dir.join(format!("{}.{}", c.name, c.ext));
+        std::fs::write(&path, &c.bytes).unwrap();
+        let cfg = cfg_for(&c);
+        let skel = index(&c.bytes, &cfg);
+        let mm = Source::open(&path, Mode::Mmap).unwrap();
+        let pr = Source::open(&path, Mode::Pread).unwrap();
+        let (dm, dp) = (Doc::new(&mm, &skel, &cfg), Doc::new(&pr, &skel, &cfg));
+        let n = dm.child_count(dm.root()).min(200) as usize;
+        let (km, kp) = (dm.children(dm.root(), 0, n), dp.children(dp.root(), 0, n));
+        // A 16 MiB-os string-korlát pread-ben az ablakhoz igazodik: hosszú string ott „partial”.
+        let strip = |v: Vec<ChildInfo>| {
+            v.into_iter()
+                .map(|k| (k.ordinal, k.start, k.kind))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            strip(km.clone()),
+            strip(kp.clone()),
+            "{}: gyökér-gyerekek",
+            c.name
+        );
+        if let Some(top) = km.first().and_then(|k| k.node_ref()) {
+            let m = dm.children(top, 0, 50);
+            let p = dp.children(top, 0, 50);
+            assert_eq!(strip(m), strip(p), "{}: top-level tagok", c.name);
+        }
+        if let Some(needle) = &c.needle {
+            for h in search(&c.bytes, needle).into_iter().take(3) {
+                assert_eq!(
+                    dm.json_path(&dm.locate(h)),
+                    dp.json_path(&dp.locate(h)),
+                    "{}: locate({h})",
+                    c.name
+                );
+            }
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }

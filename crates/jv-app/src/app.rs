@@ -4,7 +4,9 @@ use crate::tree::{TreeAction, palette};
 use crate::util::{group, human_bytes, memory};
 use eframe::egui::{self, Key, Modifiers, RichText, ThemePreference};
 use jv_core::search::{SearchEvent, SearchHandle, SearchQuery, spawn_search};
+use jv_core::source::{Content, Mode};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub struct Args {
@@ -12,6 +14,8 @@ pub struct Args {
     pub measure_out: Option<PathBuf>,
     pub measure_search: Option<String>,
     pub screenshot: Option<PathBuf>,
+    /// `--no-mmap`: pread mód (F11) erre a futásra.
+    pub no_mmap: bool,
 }
 
 /// Ennyi találat offsetjét tároljuk (80 KB); a darabszám tovább számolódik.
@@ -35,6 +39,8 @@ pub struct SearchUi {
     pub focus: bool,
     pub has_focus: bool,
     pub message: Option<String>,
+    /// Az aktuális találat környezete (előtte, találat, utána) — F10.
+    pub context: Option<(String, String, String)>,
 }
 
 pub struct App {
@@ -45,6 +51,9 @@ pub struct App {
     pub error: Option<String>,
     pub status: Option<(String, Instant)>,
     pub dark: bool,
+    /// Felhasználói beállítás: pread mód mmap helyett (perzisztálva). A `--no-mmap` felülírja.
+    pub prefer_pread: bool,
+    force_pread: bool,
     pub search: SearchUi,
     pub measure: Option<Measure>,
     mem: Option<(u64, u64)>,
@@ -72,6 +81,11 @@ impl App {
             error: None,
             status: None,
             dark,
+            prefer_pread: cc
+                .storage
+                .and_then(|s| eframe::get_value::<bool>(s, "pread"))
+                .unwrap_or(false),
+            force_pread: args.no_mmap,
             search: SearchUi {
                 case_insensitive: true,
                 ..Default::default()
@@ -97,7 +111,12 @@ impl App {
         };
         self.doc = None; // a régi indexelő a handle drop-jával leáll
         let ctx = self.ctx.clone();
-        match OpenDoc::open(&path, move || ctx.request_repaint()) {
+        let mode = if self.force_pread || self.prefer_pread {
+            Mode::Pread
+        } else {
+            Mode::Mmap
+        };
+        match OpenDoc::open(&path, mode, Arc::new(move || ctx.request_repaint())) {
             Ok(d) => {
                 self.doc = Some(d);
                 self.error = None;
@@ -146,6 +165,7 @@ impl App {
         s.done = false;
         s.current = None;
         s.message = None;
+        s.context = None;
         s.first_hit_after = None;
         s.elapsed = None;
         s.started = Some(Instant::now());
@@ -204,6 +224,12 @@ impl App {
         self.search.current = Some(i);
         if let Some(d) = &mut self.doc {
             self.search.message = d.jump_to_offset(off).err();
+            // F10: a találat környezete — egy 50 MB-os string belsejében is látszik, mi talált.
+            let len = self.search.query.as_ref().map_or(0, |q| {
+                let probe = d.src.read_range(off, off + 64 * 1024);
+                jv_core::search::match_len_at(&probe, q) as u64
+            });
+            self.search.context = Some(d.context_at(off, len, 40));
         }
     }
 
@@ -264,18 +290,19 @@ impl App {
         else {
             return;
         };
-        let bytes = usize::try_from(a)
-            .ok()
-            .zip(usize::try_from(b).ok())
-            .and_then(|(a, b)| d.src.bytes().get(a..b));
-        let msg = match bytes.map(|s| std::fs::write(&target, s)) {
-            Some(Ok(())) => format!(
+        // Darabonként írjuk (pread módban sem tölt be több GB-ot egyben).
+        let res = std::fs::File::create(&target).and_then(|f| {
+            let mut w = std::io::BufWriter::new(f);
+            d.src.copy_range_to(a, b, &mut w)?;
+            std::io::Write::flush(&mut w)
+        });
+        let msg = match res {
+            Ok(()) => format!(
                 "Részfa mentve: {} ({})",
                 target.display(),
                 human_bytes(b - a)
             ),
-            Some(Err(e)) => format!("Mentési hiba: {e}"),
-            None => "A részfa tartománya érvénytelen".into(),
+            Err(e) => format!("Mentési hiba: {e}"),
         };
         self.flash(msg);
     }
@@ -334,6 +361,17 @@ impl App {
                     } else {
                         ThemePreference::Light
                     });
+                }
+                // F11: pread mód (mmap nélkül) — a következő megnyitástól érvényes.
+                let resp = ui
+                    .add_enabled(!self.force_pread, egui::Checkbox::new(&mut self.prefer_pread, "mmap nélkül"))
+                    .on_hover_text(
+                        "Pozicionált olvasás kis lapcache-sel. A fájlt nem tartja mappelve: más program \
+                         csonkíthatja / törölheti, hálózati meghajtón is megbízható. Kicsit lassabb navigáció. \
+                         A következő megnyitástól érvényes (parancssorból: --no-mmap).",
+                    );
+                if resp.changed() {
+                    self.flash("A beállítás a következő megnyitástól érvényes");
                 }
             });
         });
@@ -417,6 +455,40 @@ impl App {
                 }
             });
         });
+        // F10: a találat környezete saját sorban (keskeny ablakban se vágódjon le a találat).
+        ui.horizontal(|ui| {
+            if let Some((pre, hit, post)) = &self.search.context {
+                let mono = egui::FontId::monospace(12.0);
+                let dim = ui.visuals().weak_text_color();
+                let mut job = egui::text::LayoutJob::default();
+                let fmt = |color, bg| egui::TextFormat {
+                    font_id: mono.clone(),
+                    color,
+                    background: bg,
+                    ..Default::default()
+                };
+                job.append(
+                    &format!("…{pre}"),
+                    0.0,
+                    fmt(dim, egui::Color32::TRANSPARENT),
+                );
+                job.append(
+                    hit,
+                    0.0,
+                    fmt(
+                        ui.visuals().strong_text_color(),
+                        ui.visuals().selection.bg_fill,
+                    ),
+                );
+                job.append(
+                    &format!("{post}…"),
+                    0.0,
+                    fmt(dim, egui::Color32::TRANSPARENT),
+                );
+                ui.label(job)
+                    .on_hover_text("A találat környezete a fájlban");
+            }
+        });
         if start {
             self.start_search();
         }
@@ -442,6 +514,12 @@ impl App {
                     jv_core::Format::Json => "JSON",
                     jv_core::Format::Ndjson => "NDJSON",
                 });
+                let (mode, tip) = match (d.src.mode(), d.src.fallback_reason()) {
+                    (Mode::Mmap, _) => ("mmap", "Memóriába mappelt fájl (alapértelmezett)".to_owned()),
+                    (Mode::Pread, Some(r)) => ("pread (fallback)", r.to_owned()),
+                    (Mode::Pread, None) => ("pread", "Pozicionált olvasás 4 MiB-os lapcache-sel (mmap nélkül)".to_owned()),
+                };
+                ui.label(RichText::new(mode).weak()).on_hover_text(tip);
                 ui.separator();
                 let root_n = d.skel.root().map_or(0, |r| r.child_count);
                 let elems = if d.skel.format == jv_core::Format::Ndjson {
@@ -468,7 +546,7 @@ impl App {
                     let first = d.skel.errors.first().copied();
                     let label = format!("(!) {} hiba", group(d.skel.error_count));
                     let hover = first.map_or(String::new(), |e| {
-                        let line = d.skel.line_of(d.src.bytes(), e.offset).map_or(String::new(), |l| format!("{}. sor, ", l + 1));
+                        let line = d.skel.line_of(&d.src, e.offset).map_or(String::new(), |l| format!("{}. sor, ", l + 1));
                         format!("Első: {}{} — kattints az ugráshoz", line, e)
                     });
                     if ui.add(egui::Button::new(RichText::new(label).color(ui.visuals().error_fg_color))).on_hover_text(hover).clicked() {
@@ -566,6 +644,28 @@ impl eframe::App for App {
                     ui.colored_label(ui.visuals().error_fg_color, err);
                 }
                 match &mut self.doc {
+                    // F2: nem szöveges (bináris / UTF-16) fájl — egyértelmű üzenet a 200 000 hiba helyett.
+                    Some(d) if d.content != Content::Text && !d.indexing() && d.indexed_after.is_none() => {
+                        let what = match d.content {
+                            Content::Utf16Le => "UTF-16LE kódolású szöveg",
+                            Content::Utf16Be => "UTF-16BE kódolású szöveg",
+                            _ => "bináris tartalom (NUL-bájtok / vezérlőkarakterek)",
+                        };
+                        let mut start = false;
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(ui.available_height() / 3.0);
+                            ui.heading("Ez a fájl nem UTF-8 JSON");
+                            ui.label(format!("Az első 8 KiB alapján: {what}."));
+                            if matches!(d.content, Content::Utf16Le | Content::Utf16Be) {
+                                ui.label("Konvertáld UTF-8-ra (pl. PowerShell: Get-Content x.json | Set-Content -Encoding utf8 y.json).");
+                            }
+                            ui.add_space(8.0);
+                            start = ui.button("Megnyitás mégis (szövegként)").clicked();
+                        });
+                        if start && let Err(e) = d.start_index() {
+                            self.error = Some(e.to_string());
+                        }
+                    }
                     Some(d) => actions = d.show_tree(ui, &pal, keyboard),
                     None => {
                         ui.centered_and_justified(|ui| {
@@ -595,6 +695,7 @@ impl eframe::App for App {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, "dark", &self.dark);
+        eframe::set_value(storage, "pread", &self.prefer_pread);
     }
 
     /// Az ablak törlőszíne kövesse a témát (alapból fix sötét).

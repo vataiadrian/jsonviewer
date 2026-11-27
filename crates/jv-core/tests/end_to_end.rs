@@ -9,7 +9,7 @@
 use jv_core::index::{IndexEvent, Skeleton, index_slice, spawn_index_file};
 use jv_core::nav::Doc;
 use jv_core::rows::RowModel;
-use jv_core::source::{Source, detect_format};
+use jv_core::source::{Mode, Source, detect_format};
 use jv_core::{Format, IndexConfig};
 
 fn temp_file(name: &str, bytes: &[u8]) -> std::path::PathBuf {
@@ -54,8 +54,9 @@ fn json_file_end_to_end() {
     }
     s.push_str("]}");
     let path = temp_file("users.json", s.as_bytes());
-    let src = Source::open(&path).unwrap();
-    let format = detect_format(&src.bytes()[..src.bytes().len().min(1 << 20)], Some("json"));
+    let src = Source::open(&path, Mode::Mmap).unwrap();
+    let bytes = src.mapped_bytes().unwrap();
+    let format = detect_format(&bytes[..bytes.len().min(1 << 20)], Some("json"));
     assert_eq!(format, Format::Json);
 
     let mut cfg = IndexConfig::new(format);
@@ -63,12 +64,12 @@ fn json_file_end_to_end() {
     cfg.chunk_size = 256 * 1024;
     cfg.delta_bytes = 512 * 1024;
     let skel = collect(&path, src.len(), &cfg);
-    assert_eq!(skel, index_slice(src.bytes(), &cfg).unwrap());
+    assert_eq!(skel, index_slice(bytes, &cfg).unwrap());
     assert_eq!(skel.error_count, 0);
 
-    let doc = Doc::new(src.bytes(), &skel, &cfg);
+    let doc = Doc::new(bytes, &skel, &cfg);
     // Keresési találat → útvonal → csak az ősök nyílnak ki → sor → vissza ugyanaz az útvonal.
-    let hit = memchr::memmem::find(src.bytes(), b"user42424@").unwrap() as u64;
+    let hit = memchr::memmem::find(bytes, b"user42424@").unwrap() as u64;
     let located = doc.locate(hit);
     assert_eq!(doc.json_path(&located), "$.users[42424].email");
     let path_ords: Vec<u64> = located.iter().map(|c| c.ordinal).collect();
@@ -83,7 +84,7 @@ fn json_file_end_to_end() {
     assert_eq!(rows.resolve(row).unwrap(), path_ords);
     // A sor tartalma visszaolvasható a mmap-ből.
     let info = *doc.resolve(&path_ords).unwrap().last().unwrap();
-    let (text, _) = jv_core::text::decode_string(src.bytes(), info.value, 100);
+    let (text, _) = jv_core::text::decode_string(bytes, info.value, 100);
     assert_eq!(text, "user42424@pelda.hu");
 }
 
@@ -98,8 +99,9 @@ fn ndjson_file_end_to_end() {
         s.push_str(&format!("{{\"line\":{i},\"msg\":\"esemény #{i}\"}}\n"));
     }
     let path = temp_file("log.jsonl", s.as_bytes());
-    let src = Source::open(&path).unwrap();
-    assert_eq!(detect_format(src.bytes(), None), Format::Ndjson);
+    let src = Source::open(&path, Mode::Mmap).unwrap();
+    let bytes = src.mapped_bytes().unwrap();
+    assert_eq!(detect_format(bytes, None), Format::Ndjson);
     let mut cfg = IndexConfig::new(Format::Ndjson);
     cfg.first_chunk_size = 32 * 1024;
     cfg.chunk_size = 128 * 1024;
@@ -108,13 +110,13 @@ fn ndjson_file_end_to_end() {
     assert_eq!(skel.containers[0].child_count, 40_000);
     assert_eq!(skel.error_count, 1);
     let err = skel.errors[0];
-    assert_eq!(skel.line_of(src.bytes(), err.offset), Some(777));
+    assert_eq!(skel.line_of(bytes, err.offset), Some(777));
 
-    let doc = Doc::new(src.bytes(), &skel, &cfg);
+    let doc = Doc::new(bytes, &skel, &cfg);
     let line = doc.child(doc.root(), 39_999).unwrap();
     let first = doc.children(line.node_ref().unwrap(), 0, 1)[0];
     assert_eq!(
-        jv_core::text::raw_slice(src.bytes(), first.value, first.n, 16),
+        jv_core::text::raw_slice(bytes, first.value, first.n, 16),
         "39999"
     );
     let broken = doc.child(doc.root(), 777).unwrap();

@@ -40,7 +40,7 @@ jsonviewer_rust/
 │  │  ├─ src/window.rs        # ablak-parser → Tape (12 B/csomópont)
 │  │  ├─ src/rows.rs          # virtualizált sor-modell (expand-fa), JSON Path
 │  │  ├─ src/search.rs        # párhuzamos memmem / aho-corasick
-│  │  └─ src/source.rs        # Source: Mmap (a pread-fallback NINCS megvalósítva, lásd 12. F11)
+│  │  └─ src/source.rs        # Source: mmap (alap) + pread kis LRU lapcache-sel (12./13. F11)
 │  └─ jv-app/                 # eframe UI, bináris neve: jsonviewer
 ```
 
@@ -360,7 +360,7 @@ de működik; ha gond lesz, `--no-default-features --features wgpu`.
 
 - **mmap + külső csonkítás Unixon = SIGBUS.** Ha egy másik folyamat lerövidíti a megnyitott fájlt
   (logrotate), az olvasás a folyamatot öli meg, nem `Err`-t ad. A `Mmap::map` ezért `unsafe`; a
-  `Source` mögé tervezett pread-fallback **nincs megvalósítva** (12. fejezet, F11). Windows a mappelt fájl
+  pread mód: `Source::Pread` (13. fejezet, F11) — automatikus fallback, `--no-mmap`, UI-opció. Windows a mappelt fájl
   csonkítását eleve tiltja.
 - **u32 csomópontszám nem elég globálisan** (50 GB ≫ 4,29 milliárd csomópont lehet) — ezért a globális
   azonosító a `u64` offset, `u32` csak ablakon belül.
@@ -550,14 +550,59 @@ amíg a fájl mappelve van.
 | # | Eset | Tünet | Javaslat |
 |---|---|---|---|
 | F0 ✅ | ws_1_5mib | Ablakon túl kezdődő stringnél a hossz-kivonás alulcsordult: debugban **pánik**, release-ben hibás érték | javítva (telített kivonás) |
-| F1 | UTF-8 BOM | Valid JSON **üres nézet**, 0 hiba | BOM átugrása (tokenizer, felismerés) |
-| F2 | bináris / UTF-16 | Üres nézet, 200 000+ értelmetlen hiba | tartalom-szimat megnyitáskor, egyértelmű üzenet |
-| F3 | hibás skalár / nyers vezérlőkarakter | A lokális parser megáll, a konténer további elemei **eltűnnek**, „csonka/hibás” jelzés, miközben az index 0 hibát mutat | toleráns ablak-parser: `Invalid` csomópont és továbblépés |
-| F4 | 1 MiB kulcs, 50 MiB string, 1,5 MiB ws | Ablakon (640 KiB) túlnyúló kulcsnál a tag és az utána következők eltűnnek; valid érték „csonka/hibás” | string-szkennelés a string saját kezdetétől korlátozva; `children()` checkpointra ugrik, ha a tape nem folytatható |
-| F5 | 64 MiB ws, 50 MiB string | Első sorok 477 ms, ugrás 236 ms; a `decode_string` minden képkockán végigkeresi a string hátralévő 25–50 MB-ját (3 ms/képkocka, +50 MiB WS) | SIMD whitespace-átugrás, korlátos `decode_string`, checkpoint-ugrás |
-| F6 | 500 szint | 16 px/szint behúzás → ~60 szint felett a szöveg kilóg, a sorok üresnek látszanak | behúzás-plafon + mélységjelző |
-| F7 | spec. kulcsok | JSON Path nem escape-eli a vezérlőkaraktereket; `$` kulcs → `$.$` | `key_segment` javítása |
-| F8 | héber, arab, emoji, Zalgo | Tofu (□) — az alap egui-fontokban nincsenek ilyen glifek; Zalgo-jelek átfolynak a szomszéd sorokra; nincs bidi | eframe `system_fonts` feature (rendszerfontok fallbacknek), soronkénti clip; bidi: egui-korlát |
-| F9 | 400 KiB kulcs | A kulcs kitölti a sort, az érték nem látszik | kulcs-megjelenítés rövidebb plafonnal |
-| F10 | találat 25 MB-tal egy string belsejében | Az ugrás jó, de a sorban nem látszik, hol a találat | a találat környezete (±60 B) a keresősávban |
-| F11 | pread-fallback | Nincs megvalósítva (a terv állította). Windowson a mmap blokkolja a fájl csonkítását/törlését más folyamatoknak; Unixon külső csonkítás = SIGBUS | `Source::Pread` (pozicionált olvasás + kis lapcache), hálózati meghajtókra / opcióként |
+| F1 ✅ | UTF-8 BOM | Valid JSON **üres nézet**, 0 hiba | BOM átugrása (tokenizer, felismerés) |
+| F2 ✅ | bináris / UTF-16 | Üres nézet, 200 000+ értelmetlen hiba | tartalom-szimat megnyitáskor, egyértelmű üzenet |
+| F3 ✅ | hibás skalár / nyers vezérlőkarakter | A lokális parser megáll, a konténer további elemei **eltűnnek**, „csonka/hibás” jelzés, miközben az index 0 hibát mutat | toleráns ablak-parser: `Invalid` csomópont és továbblépés |
+| F4 ✅ | 1 MiB kulcs, 50 MiB string, 1,5 MiB ws | Ablakon (640 KiB) túlnyúló kulcsnál a tag és az utána következők eltűnnek; valid érték „csonka/hibás” | string-szkennelés a string saját kezdetétől korlátozva; `children()` checkpointra ugrik, ha a tape nem folytatható |
+| F5 ✅ | 64 MiB ws, 50 MiB string | Első sorok 477 ms, ugrás 236 ms; a `decode_string` minden képkockán végigkeresi a string hátralévő 25–50 MB-ját (3 ms/képkocka, +50 MiB WS) | SIMD whitespace-átugrás, korlátos `decode_string`, checkpoint-ugrás |
+| F6 ✅ | 500 szint | 16 px/szint behúzás → ~60 szint felett a szöveg kilóg, a sorok üresnek látszanak | behúzás-plafon + mélységjelző |
+| F7 ✅ | spec. kulcsok | JSON Path nem escape-eli a vezérlőkaraktereket; `$` kulcs → `$.$` | `key_segment` javítása |
+| F8 ✅ | héber, arab, emoji, Zalgo | Tofu (□) — az alap egui-fontokban nincsenek ilyen glifek; Zalgo-jelek átfolynak a szomszéd sorokra; nincs bidi | eframe `system_fonts` feature (rendszerfontok fallbacknek), soronkénti clip; bidi: egui-korlát |
+| F9 ✅ | 400 KiB kulcs | A kulcs kitölti a sort, az érték nem látszik | kulcs-megjelenítés rövidebb plafonnal |
+| F10 ✅ | találat 25 MB-tal egy string belsejében | Az ugrás jó, de a sorban nem látszik, hol a találat | a találat környezete (±60 B) a keresősávban |
+| F11 ✅ | pread-fallback | Nincs megvalósítva (a terv állította). Windowson a mmap blokkolja a fájl csonkítását/törlését más folyamatoknak; Unixon külső csonkítás = SIGBUS | `Source::Pread` (pozicionált olvasás + kis lapcache), hálózati meghajtókra / opcióként |
+## 13. F1–F11 javítások és visszamérés
+
+| # | Megoldás |
+|---|---|
+| F1 | A fájl eleji UTF-8 BOM-ot az indexelő **szóköznek** látja (a pozíciók nem tolódnak, az ekvivalencia chunkhatártól független — teszt 1–11 bájtos chunkokkal); `detect_format` átugorja. |
+| F2 | `sniff_content`: csak az első 8 KiB (UTF-16 BOM, NUL-bájtok aránya / páros-páratlan eloszlása, vezérlőkarakterek). Nem szövegnél az indexelő nem indul el; tájékoztató sáv „Megnyitás mégis” gombbal. |
+| F3 | Toleráns ablak-parser: hibás skalár → `Invalid` csomópont és továbblépés; vezérlőkarakter / ismeretlen escape stringben elfogadva; hiányzó vessző/kettőspont/kulcs/érték, felesleges vessző, nem egyező zárójel → a builderével azonos helyreállítás, a hiba rögzítve, a parse nem áll le. Végzetes csak a fájlvég és (NDJSON-ban) a sorvég maradt. |
+| F4 | String- és kulcsszkennelés a string SAJÁT kezdetétől `STRING_SCAN_CAP` = 16 MiB-ig; egy 0. szintű érték saját budgetet kap. A `Doc` a következő ordinal checkpointjára ugrik, ha a szalag nem folytatható. A `u32` offset-biztonságot a `rel()` ellenőrzött konverziója adja. |
+| F5 | SIMD whitespace-átugrás (`scan::skip_whitespace`, rövid futamnál bájtonként), 0. szinten a whitespace-futam hossza korlátos (→ checkpoint-ugrás); `decode_string` csak a szükséges hosszon keres. |
+| F6 | Behúzás 24 szintnél megáll, felette `»mélység` jelző. |
+| F7 | `key_segment`: vezérlőkarakterek escape-elve (`\n`, `\u0000`), `$` kulcs → `['$']`, csak ASCII-azonosító megy pont-jelöléssel. |
+| F8 | eframe `system_fonts` (igény szerinti rendszerfont-fallback, csak hiányzó glifnél tölt), soronkénti clip. Héber és arab (összekötve), emoji és Zalgo helyesen. |
+| F9 | Kulcs-megjelenítés 60 karakterig, az érték mindig látszik. |
+| F10 | A találat környezete (±40 B, a találat kiemelve) a keresősáv alatti sorban; a mintahossz a ténylegesen illeszkedő (pl. `é`-s) változatból. |
+| F11 | `Source` két móddal: **mmap** (alap, zero-copy) és **pread** (pozicionált olvasás, 64 × 64 KiB LRU). A navigáció egy `ByteSource` absztrakción fut (`Bytes`-nézet abszolút offsetekkel); pread-ben a `Doc` ablakot kér, és ha az a fájl vége előtt elfogy, négyszeres ablakkal újrapróbál (max. 64 MiB). Automatikus fallback, ha a map nem sikerül; `--no-mmap`; „mmap nélkül” UI-opció (perzisztálva); az állapotsor mutatja a módot. |
+
+Tesztek: 81 (jv-core 61 unit + 2 integrációs + **12 torture, 0 `#[ignore]`**, jv-app 6). Új: pread ≡ mmap
+navigáció minden torture-esetre és egy 40 000 elemű dokumentumon, BOM-ekvivalencia apró chunkokkal,
+toleráns hibakezelés, tartalom-szimat, LRU-kilakoltatás. Stage 2 ekvivalencia: 5000 eset/proptest, 0 eltérés.
+
+**Visszamérés (`testdata/measure.ps1`, meleg cache; 4. fázis → most, két futás tartománya):**
+
+| | tiny | JSON 1 GiB | NDJSON 1 GiB | JSON 5 GiB |
+|---|---|---|---|---|
+| Folyamatindítás → első képkocka | 122 → 117–119 ms | 123 → 123 ms | 119 → 121–128 ms | 125 → 133–145 ms |
+| Megnyitás → első sorok | 3 → 3 ms | 11 → 11–15 ms | 9 → 9–10 ms | 10 → 12–13 ms |
+| Teljes index | — | 0,59 → 0,61–0,63 s | 0,48 → 0,51–0,52 s | 2,56 → 2,60–2,62 s |
+| Görgetés p95 (CPU/képkocka) | 0,22 → 0,28 ms | 0,76 → 0,74 ms | 0,90 → 0,69 ms | 0,62 → 0,83 ms |
+| WS index után | 82,9 → **84,2 MiB** | 93,0 → 93,0 MiB | 92,9 → 93,6 MiB | 96,8 → 97,7 MiB |
+| WS csúcs | 92,4 → 93,4 MiB | 128,3 → **120,1 MiB** | 127,7 → **118,4 MiB** | 133,7 → **125,9 MiB** |
+
+- **F8 (`system_fonts`):** az indulás és az alap-RAM érdemben nem változott (első képkocka ±10 ms, a
+  szórás határán; alap WS +1,3 MiB). A fontok igény szerint töltődnek — csak ha egy karakterhez nincs
+  glif (a speciális kulcsos fájlon: első sorok 3 ms, WS 96 MiB). A bináris 7,19 → 7,79 MiB.
+- Az index ±5%-a mérési zaj: a `cargo bench` szerint a pipeline 1,66–1,67 GiB/s (4. fázis: 1,66–1,69).
+- **Navigációs mikrobench:** 50 gyerek 110 → 126–130 µs, `locate` 0,58 → 0,70 ms, kis objektum
+  0,44 → 0,50–0,65 µs (+15–45%) — a toleráns állapotgép és a nézet-absztrakció ára. A felületen nem
+  látszik (görgetés p95 < 1 ms a 16,7 ms-os keretből).
+- **pread mód** (`--no-mmap`): 1 GiB / 5 GiB — első sorok 13 / 15 ms, görgetés p95 1,21 / 1,09 ms,
+  ugrás 0,9 / 1,2 ms, memória azonos az mmap-pel.
+- **Torture a UI-ban:** ws_64mib első sorok 477 → **63 ms**, ugrás 236 → **7,3 ms**; longkey_bigstr görgetés
+  p95 2,98 → **0,24 ms**, WS-csúcs 161 → **126 MiB**; BOM-os JSON megjelenik; bináris / UTF-16 / exe →
+  tájékoztató sáv. Maradék: a ws_64mib WS-csúcsa 233 MiB — ezek a 64 MiB-os whitespace-futamok mmap-elt,
+  megosztott (visszavehető) lapjai, amelyeket egy kulcs és értéke közti whitespace átugrása érint; a
+  privát memória ~100 MiB marad.

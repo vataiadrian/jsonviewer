@@ -16,7 +16,7 @@ use eframe::egui;
 use std::path::PathBuf;
 use std::time::Instant;
 
-const USAGE: &str = "Használat: jsonviewer [FÁJL] [--measure KIMENET.json] [--search SZÖVEG] [--screenshot KÉP.png]";
+const USAGE: &str = "Használat: jsonviewer [FÁJL] [--no-mmap] [--measure KIMENET.json] [--search SZÖVEG] [--screenshot KÉP.png]";
 
 fn parse_args() -> Result<Args, String> {
     let mut args = Args {
@@ -24,6 +24,7 @@ fn parse_args() -> Result<Args, String> {
         measure_out: None,
         measure_search: None,
         screenshot: None,
+        no_mmap: false,
     };
     let mut it = std::env::args_os().skip(1);
     while let Some(a) = it.next() {
@@ -38,6 +39,7 @@ fn parse_args() -> Result<Args, String> {
             Some("--screenshot") => {
                 args.screenshot = Some(it.next().map(PathBuf::from).ok_or(USAGE)?)
             }
+            Some("--no-mmap") => args.no_mmap = true,
             Some("-h" | "--help") => return Err(USAGE.into()),
             _ if args.file.is_none() => args.file = Some(PathBuf::from(a)),
             _ => return Err(USAGE.into()),

@@ -94,6 +94,58 @@ mod sse2 {
     }
 }
 
+/// Whitespace-futam hossza a szelet elejétől, és az első `\n` relatív pozíciója benne.
+/// 64 bájtos blokkokban a [`classify`]-jal (SSE2): ~10 GB/s, szemben a bájtonkénti ciklussal (F5).
+pub fn skip_whitespace(s: &[u8]) -> (usize, Option<usize>) {
+    let mut i = 0usize;
+    let mut newline = None;
+    // A tipikus futam 0–2 bájt: az első 16 bájtot bájtonként nézzük, SIMD csak hosszú futamra.
+    while i < 16 {
+        match s.get(i) {
+            Some(&b @ (b' ' | b'\t' | b'\r' | b'\n')) => {
+                if b == b'\n' && newline.is_none() {
+                    newline = Some(i);
+                }
+                i += 1;
+            }
+            _ => return (i, newline),
+        }
+    }
+    while let Some(block) = s
+        .get(i..i + BLOCK)
+        .and_then(|b| <&[u8; BLOCK]>::try_from(b).ok())
+    {
+        let m = classify(block);
+        let non_ws = !m.ws;
+        let n = if non_ws == 0 {
+            BLOCK
+        } else {
+            non_ws.trailing_zeros() as usize
+        };
+        if newline.is_none() {
+            let mask = if n == BLOCK { !0u64 } else { (1u64 << n) - 1 };
+            let nl = m.newline & mask;
+            if nl != 0 {
+                newline = Some(i + nl.trailing_zeros() as usize);
+            }
+        }
+        i += n;
+        if n < BLOCK {
+            return (i, newline);
+        }
+    }
+    while let Some(&b) = s.get(i) {
+        if !matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            break;
+        }
+        if b == b'\n' && newline.is_none() {
+            newline = Some(i);
+        }
+        i += 1;
+    }
+    (i, newline)
+}
+
 /// Prefix-XOR: bit `i` = bitek XOR-ja 0..=i között. Hordozható 6 lépéses változat.
 #[inline]
 pub fn prefix_xor(mut x: u64) -> u64 {

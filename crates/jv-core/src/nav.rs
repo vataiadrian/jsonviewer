@@ -3,8 +3,9 @@
 //! Csomópont-azonosító a virtuális gyökértől vezető ordinal-útvonal; a nagy konténereket a
 //! skeleton indexe, a kicsiket az érték kezdő offsetje azonosítja ([`NodeRef`]).
 
+use crate::bytes::{ByteSource, Bytes};
 use crate::config::{Format, IndexConfig};
-use crate::index::{ContainerKind, Skeleton};
+use crate::index::{BigContainer, ContainerKind, Skeleton};
 use crate::text::{decode_string, key_segment, value_after_key};
 use crate::window::{Context, Kind, NoBig, Stop, Tape, parse_siblings, parse_value};
 
@@ -47,14 +48,25 @@ impl ChildInfo {
 /// Ennyi testvért parsolunk egy menetben checkpointtól való előrehaladáskor.
 const SCAN_BATCH: u64 = 4096;
 
-pub struct Doc<'a> {
-    pub src: &'a [u8],
+/// Navigáció egy bájtforrás fölött. `S`: `[u8]` / `Vec<u8>` (memória, mmap-szelet) vagy
+/// [`crate::source::Source`] (mmap vagy pread). Minden művelet csak a szükséges ablakot kéri le.
+pub struct Doc<'a, S: ByteSource + ?Sized = [u8]> {
+    pub src: &'a S,
     pub skel: &'a Skeleton,
     pub budget: u32,
 }
 
-impl<'a> Doc<'a> {
-    pub fn new(src: &'a [u8], skel: &'a Skeleton, cfg: &IndexConfig) -> Self {
+/// A `ordinal`-adik gyerek checkpointja, ha van, és a `pos` után esik (előrehaladás garantált).
+fn checkpoint_exactly(c: &BigContainer, ordinal: u64, pos: u64) -> Option<u64> {
+    let i = c
+        .checkpoints
+        .binary_search_by_key(&ordinal, |k| k.ordinal)
+        .ok()?;
+    c.checkpoints.get(i).map(|k| k.offset).filter(|&o| o > pos)
+}
+
+impl<'a, S: ByteSource + ?Sized> Doc<'a, S> {
+    pub fn new(src: &'a S, skel: &'a Skeleton, cfg: &IndexConfig) -> Self {
         Self {
             src,
             skel,
@@ -62,8 +74,41 @@ impl<'a> Doc<'a> {
         }
     }
 
+    /// Ablakméret egy parse-hoz: a budget + tartalék a kulcs utáni érték-pozícióhoz.
+    fn win_len(&self) -> usize {
+        self.budget as usize + 64 * 1024
+    }
+
     pub fn root(&self) -> NodeRef {
         NodeRef::Big(0)
+    }
+
+    /// Testvérek parse-a egy ablakon; ha az ablak (pread) a fájl vége előtt elfogyott, és nem volt
+    /// előrehaladás vagy az utolsó elem csonka, négyszeres ablakkal újrapróbálja (max. 64 MiB).
+    /// mmap-en az ablak a teljes fájl, így ez sosem ismétel.
+    fn siblings_adaptive(
+        &self,
+        pos: u64,
+        ctx: Context,
+        want: u64,
+    ) -> (crate::bytes::Win<'a>, Tape) {
+        const MAX_WINDOW: usize = 64 * 1024 * 1024;
+        let mut len = self.win_len();
+        loop {
+            let w = self.src.window(pos, len);
+            let tape = parse_siblings(w.bytes(), pos, ctx, want, self.budget, self.skel);
+            let short = !w.bytes().reaches_eof()
+                && tape.stop == Stop::Budget
+                && tape.resume.is_none()
+                && tape
+                    .top_level()
+                    .last()
+                    .is_none_or(|i| tape.node(i).is_some_and(|n| n.partial()));
+            if !short || len >= MAX_WINDOW {
+                return (w, tape);
+            }
+            len = (len * 4).min(MAX_WINDOW);
+        }
     }
 
     fn context(&self, kind: ContainerKind) -> Context {
@@ -76,8 +121,10 @@ impl<'a> Doc<'a> {
         }
     }
 
-    fn small_tape(&self, start: u64) -> Tape {
-        parse_value(self.src, start, self.budget, &NoBig)
+    fn small_tape(&self, start: u64) -> (crate::bytes::Win<'a>, Tape) {
+        let w = self.src.window(start, self.win_len());
+        let tape = parse_value(w.bytes(), start, self.budget, &NoBig);
+        (w, tape)
     }
 
     pub fn child_count(&self, node: NodeRef) -> u64 {
@@ -85,18 +132,25 @@ impl<'a> Doc<'a> {
             NodeRef::Big(i) => self.skel.container(i).map_or(0, |c| c.child_count),
             NodeRef::Small(s) => self
                 .small_tape(s)
+                .1
                 .nodes
                 .first()
                 .map_or(0, |n| u64::from(n.n())),
         }
     }
 
-    fn info(&self, tape: &Tape, i: usize, ordinal: u64) -> Option<ChildInfo> {
+    fn info(&self, src: Bytes<'_>, tape: &Tape, i: usize, ordinal: u64) -> Option<ChildInfo> {
         let node = tape.node(i)?;
         let start = tape.start(i)?;
         let key = node.has_key().then_some(start);
         let value = match key {
-            Some(k) => value_after_key(self.src, k)?,
+            Some(k) => match value_after_key(src, k) {
+                Some(v) => v,
+                // A kulcs utáni érték az ablakon túl van (pread): kérünk egy ablakot a kulcstól.
+                None => {
+                    value_after_key(self.src.window(k, self.win_len()).bytes(), k).unwrap_or(start)
+                }
+            },
             None => start,
         };
         let big = node.big().then(|| self.skel.big_at(value)).flatten();
@@ -121,14 +175,14 @@ impl<'a> Doc<'a> {
         let mut out = Vec::with_capacity(count.min(1024));
         match node {
             NodeRef::Small(s) => {
-                let tape = self.small_tape(s);
+                let (w, tape) = self.small_tape(s);
                 for (ord, i) in tape
                     .children(0)
                     .enumerate()
                     .skip(usize::try_from(from).unwrap_or(usize::MAX))
                     .take(count)
                 {
-                    if let Some(info) = self.info(&tape, i, ord as u64) {
+                    if let Some(info) = self.info(w.bytes(), &tape, i, ord as u64) {
                         out.push(info);
                     }
                 }
@@ -142,13 +196,13 @@ impl<'a> Doc<'a> {
                 };
                 let ctx = self.context(c.kind);
                 let (mut pos, mut ord) = (ck.offset, ck.ordinal);
-                while out.len() < count {
+                while out.len() < count && ord < c.child_count {
                     let want = (from.saturating_sub(ord)) + (count - out.len()) as u64;
-                    let tape = parse_siblings(self.src, pos, ctx, want, self.budget, self.skel);
+                    let (w, tape) = self.siblings_adaptive(pos, ctx, want);
                     for i in tape.top_level() {
                         if ord >= from
                             && out.len() < count
-                            && let Some(info) = self.info(&tape, i, ord)
+                            && let Some(info) = self.info(w.bytes(), &tape, i, ord)
                         {
                             out.push(info);
                         }
@@ -156,7 +210,13 @@ impl<'a> Doc<'a> {
                     }
                     match (tape.stop, tape.resume) {
                         (Stop::Count | Stop::Budget, Some(r)) if r > pos => pos = r,
-                        _ => break,
+                        (Stop::Complete, _) => break,
+                        // Nem folytatható szalag (túl hosszú elem, korlátos whitespace, ablakvég):
+                        // a következő ordinal checkpointjára ugrunk (F4/F5) — a C-szabály szerint van.
+                        _ => match checkpoint_exactly(c, ord, pos) {
+                            Some(o) => pos = o,
+                            None => break,
+                        },
                     }
                 }
             }
@@ -218,21 +278,27 @@ impl<'a> Doc<'a> {
         let (mut pos, mut ord) = (ck.offset, ck.ordinal);
         let mut best: Option<ChildInfo> = None;
         loop {
-            let tape = parse_siblings(self.src, pos, ctx, SCAN_BATCH, self.budget, self.skel);
+            let (w, tape) = self.siblings_adaptive(pos, ctx, SCAN_BATCH);
             for i in tape.top_level() {
                 let start = tape.start(i)?;
                 if start > offset {
                     return best.filter(|b| self.contains(b, offset, Some(start)));
                 }
-                best = self.info(&tape, i, ord);
+                best = self.info(w.bytes(), &tape, i, ord);
                 ord += 1;
             }
+            let end = (c.kind != ContainerKind::Root).then_some(c.end);
             match (tape.stop, tape.resume) {
                 (Stop::Count | Stop::Budget, Some(r)) if r > pos => pos = r,
-                _ => {
-                    let end = (c.kind != ContainerKind::Root).then_some(c.end);
-                    return best.filter(|b| self.contains(b, offset, end));
-                }
+                (Stop::Complete, _) => return best.filter(|b| self.contains(b, offset, end)),
+                _ => match checkpoint_exactly(c, ord, pos) {
+                    // A következő gyerek a cél után kezdődik: a cél az előzőben van.
+                    Some(o) if o > offset => {
+                        return best.filter(|b| self.contains(b, offset, Some(o)));
+                    }
+                    Some(o) => pos = o,
+                    None => return best.filter(|b| self.contains(b, offset, end)),
+                },
             }
         }
     }
@@ -247,7 +313,7 @@ impl<'a> Doc<'a> {
     }
 
     fn locate_in_small(&self, start: u64, offset: u64, path: &mut Vec<ChildInfo>) {
-        let tape = self.small_tape(start);
+        let (w, tape) = self.small_tape(start);
         let mut node = 0usize;
         loop {
             let mut hit = None;
@@ -261,7 +327,7 @@ impl<'a> Doc<'a> {
                 }
             }
             let Some((ord, i)) = hit else { return };
-            let Some(info) = self.info(&tape, i, ord as u64) else {
+            let Some(info) = self.info(w.bytes(), &tape, i, ord as u64) else {
                 return;
             };
             path.push(info);
@@ -270,6 +336,17 @@ impl<'a> Doc<'a> {
             }
             node = i;
         }
+    }
+
+    /// Egy érték (részfa) vége: nagy konténernél a skeletonból, kicsinél parse-olva, skalárnál a hossz.
+    pub fn value_end(&self, info: &ChildInfo) -> u64 {
+        if let Some(c) = info.big.and_then(|b| self.skel.container(b)) {
+            return c.end.min(self.src.len());
+        }
+        if info.kind.is_container() {
+            return self.small_tape(info.value).1.end;
+        }
+        info.value + info.n
     }
 
     /// JSON Path (`$.users[42].email`). JSON-ban egyetlen top-level értéknél a gyökér `$`,
@@ -286,13 +363,15 @@ impl<'a> Doc<'a> {
                 continue;
             }
             match step.key {
-                Some(k) => s.push_str(&key_segment(&decode_string(self.src, k, 4096).0)),
+                Some(k) => {
+                    let w = self.src.window(k, 4096 * 4);
+                    s.push_str(&key_segment(&decode_string(w.bytes(), k, 4096).0));
+                }
                 None => s.push_str(&format!("[{}]", step.ordinal)),
             }
         }
         s
     }
 }
-
 #[cfg(test)]
 mod tests;

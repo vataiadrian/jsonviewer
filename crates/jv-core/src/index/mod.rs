@@ -28,10 +28,31 @@ pub enum IndexEvent {
     Failed(String),
 }
 
+/// UTF-8 BOM.
+pub const BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
+
+pub fn has_bom(bytes: &[u8]) -> bool {
+    bytes.starts_with(&BOM)
+}
+
+/// A fájl eleji UTF-8 BOM-ot az indexelő szóköznek látja (F1): így a valid, BOM-mal mentett
+/// JSON is megjelenik, és a pozíciók nem tolódnak. Csak az első 3 bájtot érintő chunkot másolja.
+fn mask_bom(start: usize, chunk: &[u8], file_bom: bool) -> std::borrow::Cow<'_, [u8]> {
+    if !file_bom || start >= BOM.len() {
+        return std::borrow::Cow::Borrowed(chunk);
+    }
+    let mut v = chunk.to_vec();
+    for b in v.iter_mut().take(BOM.len() - start) {
+        *b = b' ';
+    }
+    std::borrow::Cow::Owned(v)
+}
+
 /// Referencia-index: bájtonkénti tokenizálás, egyetlen menet. Tesztekhez (orákulum).
 pub fn index_reference(bytes: &[u8], cfg: &IndexConfig) -> Skeleton {
     let ndjson = cfg.format == Format::Ndjson;
-    let toks = scan::reference::tokenize_reference(bytes, ScanState::default(), ndjson);
+    let masked = mask_bom(0, bytes, has_bom(bytes));
+    let toks = scan::reference::tokenize_reference(&masked, ScanState::default(), ndjson);
     let mut b = Builder::new(cfg, bytes.len() as u64);
     let mut resets = toks.string_resets.iter().peekable();
     for &p in &toks.positions {
@@ -66,6 +87,7 @@ fn chunk_bounds(len: usize, cfg: &IndexConfig) -> Vec<(usize, usize)> {
 /// Szekvenciális, blokkos index memóriában lévő adatra (kis fájlok, tesztek).
 pub fn index_slice(bytes: &[u8], cfg: &IndexConfig) -> Result<Skeleton, CoreError> {
     cfg.validate()?;
+    let file_bom = has_bom(bytes);
     let ndjson = cfg.format == Format::Ndjson;
     let mut b = Builder::new(cfg, bytes.len() as u64);
     let mut state = ScanState::default();
@@ -73,6 +95,7 @@ pub fn index_slice(bytes: &[u8], cfg: &IndexConfig) -> Result<Skeleton, CoreErro
     let mut lines = LineCounts::default();
     for (s, e) in chunk_bounds(bytes.len(), cfg) {
         let chunk = bytes.get(s..e).unwrap_or(&[]);
+        let chunk = &*mask_bom(s, chunk, file_bom);
         toks.clear();
         state = scan::tokenize(chunk, state, ndjson, &mut toks);
         LineCounts::compute(chunk, s as u64, cfg.line_stride, &mut lines);
@@ -86,6 +109,7 @@ pub fn index_slice(bytes: &[u8], cfg: &IndexConfig) -> Result<Skeleton, CoreErro
 /// determinisztikusan — a differenciális tesztekhez és a benchmarkhoz.
 pub fn index_slice_staged(bytes: &[u8], cfg: &IndexConfig) -> Result<Skeleton, CoreError> {
     cfg.validate()?;
+    let file_bom = has_bom(bytes);
     let ndjson = cfg.format == Format::Ndjson;
     let mut b = Builder::new(cfg, bytes.len() as u64);
     let mut state = ScanState::default();
@@ -93,6 +117,7 @@ pub fn index_slice_staged(bytes: &[u8], cfg: &IndexConfig) -> Result<Skeleton, C
     let mut lines = LineCounts::default();
     for (s, e) in chunk_bounds(bytes.len(), cfg) {
         let chunk = bytes.get(s..e).unwrap_or(&[]);
+        let chunk = &*mask_bom(s, chunk, file_bom);
         toks.clear();
         state = scan::tokenize(chunk, state, ndjson, &mut toks);
         LineCounts::compute(chunk, s as u64, cfg.line_stride, &mut lines);
@@ -165,7 +190,8 @@ fn reader_loop<R: Read>(
     let ndjson = cfg.format == Format::Ndjson;
     let mut k = 0usize;
     let mut offset = 0u64;
-    let mut size = cfg.first_chunk_size;
+    // Az első chunk legalább 3 bájt, hogy a BOM-ot egyben lássuk (a chunkhatár az eredményt nem érinti).
+    let mut size = cfg.first_chunk_size.max(BOM.len());
     loop {
         if cancel.load(Ordering::Relaxed) {
             return;
@@ -180,6 +206,12 @@ fn reader_loop<R: Read>(
             }
         };
         work.buf.truncate(n);
+        if k == 0 && has_bom(&work.buf) {
+            // UTF-8 BOM → szóköz (F1): a pozíciók nem tolódnak, a tokenizáló whitespace-nek látja.
+            if let Some(head) = work.buf.get_mut(..BOM.len()) {
+                head.fill(b' ');
+            }
+        }
         if n == 0 {
             let _ = msgs.send(Msg::ReaderDone {
                 chunks: k,

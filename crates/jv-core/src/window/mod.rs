@@ -5,6 +5,7 @@
 //! (pl. egy 5 GiB-os string), azt `partial` jelzéssel zárjuk le és a parse megáll — a következő
 //! testvért a hívó checkpointból éri el (a checkpoint-szabály garantálja, hogy ott van egy).
 
+use crate::bytes::Bytes;
 use crate::error::{ErrorKind, ParseError};
 use crate::index::{ContainerKind, OPEN_END, Skeleton};
 
@@ -235,13 +236,20 @@ struct Open {
     state: St,
 }
 
+/// Egy string / kulcs szkennelésének felső korlátja a string SAJÁT kezdetétől (F4): ennél
+/// hosszabb string `partial` lesz, de az ablakhatáron túl kezdődő vagy túlnyúló, ennél rövidebb
+/// stringek teljesek. A `u32` offsetet ez nem érinti: csomópont csak a `limit`-en belül kezdődhet.
+pub const STRING_SCAN_CAP: usize = 16 * 1024 * 1024;
+
 struct Parser<'a, L: BigLookup> {
-    src: &'a [u8],
+    src: Bytes<'a>,
     pos: usize,
     base: usize,
     budget: usize,
-    /// Abszolút korlát skalárok szkenneléséhez: min(src.len(), base + budget).
+    /// Új beágyazott elem kezdésének kemény korlátja; egy 0. szintű érték kezdetekor eltolódik
+    /// (`érték eleje + budget`), így egy hosszú whitespace / kulcs utáni kis konténer is teljes.
     limit: usize,
+    ndjson: bool,
     nodes: Vec<Node>,
     lookup: &'a L,
     error: Option<ParseError>,
@@ -265,26 +273,33 @@ fn is_delim(b: u8) -> bool {
 }
 
 impl<'a, L: BigLookup> Parser<'a, L> {
+    #[inline(always)]
     fn peek(&self) -> Option<u8> {
         self.src.get(self.pos).copied()
     }
 
-    /// Whitespace átugrása; visszaadja az első átlépett `\n` pozícióját.
-    fn skip_ws(&mut self) -> Option<usize> {
-        let mut newline = None;
-        while let Some(b) = self.peek() {
-            if !is_ws(b) {
-                break;
-            }
-            if b == b'\n' && newline.is_none() {
-                newline = Some(self.pos);
-            }
-            self.pos += 1;
+    /// A pozíció a nézet végén van, de a fájlnak még nincs vége (pread-ablak).
+    fn at_window_end(&self) -> bool {
+        self.peek().is_none() && (self.pos as u64) < self.src.file_len()
+    }
+
+    /// Whitespace átugrása `max`-ig (SIMD blokkokban); visszaadja az első átlépett `\n` pozícióját.
+    #[inline]
+    fn skip_ws(&mut self, max: usize) -> Option<usize> {
+        // Gyors út: nincs whitespace (a leggyakoribb eset).
+        if !self.peek().is_some_and(is_ws) {
+            return None;
         }
+        let end = max.min(self.src.end());
+        let rest = self.src.range(self.pos..end).unwrap_or(&[]);
+        let (n, nl) = crate::scan::skip_whitespace(rest);
+        let newline = nl.map(|r| self.pos + r);
+        self.pos += n;
         newline
     }
 
-    fn fail(&mut self, offset: usize, kind: ErrorKind) -> Step {
+    /// Nem végzetes hiba: rögzítjük (az elsőt), és megyünk tovább.
+    fn note(&mut self, offset: usize, kind: ErrorKind) {
         self.last_error_at = offset;
         if self.error.is_none() {
             self.error = Some(ParseError {
@@ -292,6 +307,10 @@ impl<'a, L: BigLookup> Parser<'a, L> {
                 kind,
             });
         }
+    }
+
+    fn fail(&mut self, offset: usize, kind: ErrorKind) -> Step {
+        self.note(offset, kind);
         Step::Stop(Stop::Error)
     }
 
@@ -306,56 +325,98 @@ impl<'a, L: BigLookup> Parser<'a, L> {
         Some(self.nodes.len() - 1)
     }
 
-    /// String a `self.pos`-on (nyitó idézőjel). Ok(true): teljes; Ok(false): túllóg a limiten.
+    /// Skalár-csomópont a mért hosszal.
+    fn push_sized(
+        &mut self,
+        elem_start: usize,
+        kind: Kind,
+        has_key: bool,
+        value_start: usize,
+    ) -> Step {
+        let Some(i) = self.push_node(elem_start, kind, has_key) else {
+            return Step::Stop(Stop::Budget);
+        };
+        if let Some(n) = self.nodes.get_mut(i) {
+            n.set_n(self.pos.saturating_sub(value_start) as u64);
+        }
+        Step::Continue
+    }
+
+    /// Hibás tag / érték helyén `Invalid` csomópont, hogy a darabszám a builderével egyezzen.
+    fn push_invalid(&mut self, elem_start: usize, has_key: bool) -> Step {
+        let vs = self.pos;
+        self.push_sized(elem_start, Kind::Invalid, has_key, vs)
+    }
+
+    fn skip_scalar_run(&mut self) {
+        let start = self.pos;
+        while self
+            .src
+            .get(self.pos)
+            .is_some_and(|&b| crate::scan::is_scalar_byte(b))
+        {
+            self.pos += 1;
+        }
+        if self.pos == start {
+            self.pos += 1;
+        }
+    }
+
+    /// String a `self.pos`-on (nyitó idézőjel). Ok(true): teljes; Ok(false): túllóg a
+    /// szkennelési korláton vagy a nézeten (partial). Err: a fájl véget ért előtte.
+    /// Toleráns (F3): vezérlőkaraktert és ismeretlen escape-et elfogad; NDJSON-ban viszont a
+    /// nyers sorvég lezárja (a builder is így tesz).
     fn scan_string(&mut self) -> Result<bool, (usize, ErrorKind)> {
-        let mut i = self.pos + 1;
+        let start = self.pos;
+        let cap = self
+            .limit
+            .max(start.saturating_add(STRING_SCAN_CAP))
+            .min(self.src.end());
+        let mut i = start + 1;
         loop {
-            let hay = self.src.get(i..self.limit).unwrap_or(&[]);
-            let Some(rel) = memchr::memchr2(b'"', b'\\', hay) else {
-                if let Some(&bad) = hay.iter().find(|&&b| b < 0x20) {
-                    let at = i + hay.iter().position(|&b| b == bad).unwrap_or(0);
-                    return Err((at, ErrorKind::ControlCharInString));
-                }
-                if self.limit >= self.src.len() {
-                    return Err((self.pos, ErrorKind::UnterminatedString));
-                }
-                self.pos = self.limit;
-                return Ok(false);
+            let hay = self.src.range(i..cap).unwrap_or(&[]);
+            let found = if self.ndjson {
+                memchr::memchr3(b'"', b'\\', b'\n', hay)
+            } else {
+                memchr::memchr2(b'"', b'\\', hay)
             };
-            let seg = hay.get(..rel).unwrap_or(&[]);
-            if let Some(p) = seg.iter().position(|&b| b < 0x20) {
-                return Err((i + p, ErrorKind::ControlCharInString));
-            }
+            let Some(rel) = found else {
+                return self.string_cut(start, cap);
+            };
             let at = i + rel;
-            if self.src.get(at) == Some(&b'"') {
-                self.pos = at + 1;
-                return Ok(true);
-            }
-            // backslash
-            match self.src.get(at + 1) {
-                Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => i = at + 2,
-                Some(b'u') => {
-                    let hex = self.src.get(at + 2..at + 6);
-                    if !hex.is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit)) {
-                        return Err((at, ErrorKind::InvalidEscape));
+            match self.src.get(at) {
+                Some(b'"') => {
+                    self.pos = at + 1;
+                    return Ok(true);
+                }
+                Some(b'\n') => return Err((at, ErrorKind::UnterminatedString)),
+                _ => {
+                    let unicode = self.src.get(at + 1) == Some(&b'u')
+                        && self
+                            .src
+                            .range(at + 2..at + 6)
+                            .is_some_and(|h| h.len() == 4 && h.iter().all(u8::is_ascii_hexdigit));
+                    i = if unicode { at + 6 } else { at + 2 };
+                    if i >= cap {
+                        return self.string_cut(start, cap);
                     }
-                    i = at + 6;
                 }
-                None if at + 1 >= self.src.len() => {
-                    return Err((self.pos, ErrorKind::UnterminatedString));
-                }
-                _ => return Err((at, ErrorKind::InvalidEscape)),
-            }
-            if i >= self.limit && self.limit < self.src.len() {
-                self.pos = self.limit;
-                return Ok(false);
             }
         }
     }
 
+    fn string_cut(&mut self, start: usize, cap: usize) -> Result<bool, (usize, ErrorKind)> {
+        if cap as u64 >= self.src.file_len() {
+            return Err((start, ErrorKind::UnterminatedString));
+        }
+        self.pos = cap.max(start + 1);
+        Ok(false)
+    }
+
     fn scan_number(&mut self) -> Result<(), (usize, ErrorKind)> {
         let start = self.pos;
-        let digits = |p: &mut usize, src: &[u8]| -> usize {
+        let src = self.src;
+        let digits = |p: &mut usize| -> usize {
             let s = *p;
             while src.get(*p).is_some_and(u8::is_ascii_digit) {
                 *p += 1;
@@ -363,32 +424,32 @@ impl<'a, L: BigLookup> Parser<'a, L> {
             *p - s
         };
         let mut p = self.pos;
-        if self.src.get(p) == Some(&b'-') {
+        if src.get(p) == Some(&b'-') {
             p += 1;
         }
-        match self.src.get(p) {
+        match src.get(p) {
             Some(b'0') => p += 1,
             Some(b'1'..=b'9') => {
-                digits(&mut p, self.src);
+                digits(&mut p);
             }
             _ => return Err((start, ErrorKind::InvalidNumber)),
         }
-        if self.src.get(p) == Some(&b'.') {
+        if src.get(p) == Some(&b'.') {
             p += 1;
-            if digits(&mut p, self.src) == 0 {
+            if digits(&mut p) == 0 {
                 return Err((start, ErrorKind::InvalidNumber));
             }
         }
-        if matches!(self.src.get(p), Some(b'e' | b'E')) {
+        if matches!(src.get(p), Some(b'e' | b'E')) {
             p += 1;
-            if matches!(self.src.get(p), Some(b'+' | b'-')) {
+            if matches!(src.get(p), Some(b'+' | b'-')) {
                 p += 1;
             }
-            if digits(&mut p, self.src) == 0 {
+            if digits(&mut p) == 0 {
                 return Err((start, ErrorKind::InvalidNumber));
             }
         }
-        if self.src.get(p).is_some_and(|&b| !is_delim(b)) {
+        if src.get(p).is_some_and(|&b| !is_delim(b)) {
             return Err((start, ErrorKind::InvalidNumber));
         }
         self.pos = p;
@@ -397,7 +458,7 @@ impl<'a, L: BigLookup> Parser<'a, L> {
 
     fn scan_literal(&mut self, lit: &[u8]) -> Result<(), (usize, ErrorKind)> {
         let end = self.pos + lit.len();
-        if self.src.get(self.pos..end) != Some(lit)
+        if self.src.range(self.pos..end) != Some(lit)
             || self.src.get(end).is_some_and(|&b| !is_delim(b))
         {
             return Err((self.pos, ErrorKind::InvalidLiteral));
@@ -414,7 +475,16 @@ impl<'a, L: BigLookup> Parser<'a, L> {
         depth0: bool,
         stack: &mut Vec<Open>,
     ) -> Step {
+        if depth0 {
+            // A 0. szintű érték saját budgetet kap a kezdetétől (F4).
+            self.limit = self
+                .limit
+                .max(self.pos.saturating_add(self.budget).min(self.src.end()));
+        }
         let Some(b) = self.peek() else {
+            if self.at_window_end() {
+                return Step::Stop(Stop::Budget);
+            }
             return self.fail(self.pos, ErrorKind::UnexpectedEof);
         };
         match b {
@@ -431,7 +501,7 @@ impl<'a, L: BigLookup> Parser<'a, L> {
                     if big.end == OPEN_END {
                         return Step::Stop(Stop::OpenBigChild);
                     }
-                    self.pos = usize::try_from(big.end).unwrap_or(self.src.len());
+                    self.pos = usize::try_from(big.end).unwrap_or(usize::MAX);
                     return Step::Continue;
                 }
                 let Some(i) = self.push_node(elem_start, kind, has_key) else {
@@ -454,8 +524,6 @@ impl<'a, L: BigLookup> Parser<'a, L> {
                 match self.scan_string() {
                     Ok(complete) => {
                         if let Some(n) = self.nodes.get_mut(i) {
-                            // Ha a string az ablakhatáron túl kezdődik, a scan a határra áll vissza:
-                            // telített kivonás (korábban debugban pánik, release-ben túlcsordulás).
                             n.set_n(self.pos.saturating_sub(value_start) as u64);
                             if !complete {
                                 n.set_flag(PARTIAL_BIT);
@@ -467,14 +535,25 @@ impl<'a, L: BigLookup> Parser<'a, L> {
                             Step::Stop(Stop::Budget)
                         }
                     }
-                    Err((at, kind)) => self.fail(at, kind),
+                    Err((at, kind)) => {
+                        if let Some(n) = self.nodes.get_mut(i) {
+                            n.set_flag(PARTIAL_BIT);
+                        }
+                        self.fail(at, kind)
+                    }
                 }
             }
             b'-' | b'0'..=b'9' => self.scalar(elem_start, has_key, Kind::Number, None),
             b't' => self.scalar(elem_start, has_key, Kind::True, Some(b"true")),
             b'f' => self.scalar(elem_start, has_key, Kind::False, Some(b"false")),
             b'n' => self.scalar(elem_start, has_key, Kind::Null, Some(b"null")),
-            _ => self.fail(self.pos, ErrorKind::UnexpectedChar),
+            _ => {
+                // Ismeretlen skalár-futam: a builder is egy gyereknek számolja.
+                self.note(self.pos, ErrorKind::UnexpectedChar);
+                let vs = self.pos;
+                self.skip_scalar_run();
+                self.push_sized(elem_start, Kind::Invalid, has_key, vs)
+            }
         }
     }
 
@@ -485,32 +564,41 @@ impl<'a, L: BigLookup> Parser<'a, L> {
             None => self.scan_number(),
         };
         if let Err((at, k)) = r {
-            // Hibás skalár: Invalid csomópontként rögzítjük, hogy NDJSON-ban a sor látszódjon.
-            if let Some(i) = self.push_node(elem_start, Kind::Invalid, has_key)
-                && let Some(n) = self.nodes.get_mut(i)
-            {
-                n.set_flag(PARTIAL_BIT);
-            }
-            return self.fail(at, k);
+            // Toleráns (F3): Invalid csomópont, a futam átugrása, és megyünk tovább.
+            self.note(at, k);
+            self.skip_scalar_run();
+            return self.push_sized(elem_start, Kind::Invalid, has_key, value_start);
         }
-        let Some(i) = self.push_node(elem_start, kind, has_key) else {
-            return Step::Stop(Stop::Budget);
-        };
-        if let Some(n) = self.nodes.get_mut(i) {
-            n.set_n((self.pos - value_start) as u64);
-        }
-        Step::Continue
+        self.push_sized(elem_start, kind, has_key, value_start)
     }
 
     fn close_frame(&mut self, stack: &mut Vec<Open>) {
         if let Some(f) = stack.pop() {
             let len = self.nodes.len();
-            if let Some(n) = f.node.and_then(|i| self.nodes.get_mut(i).map(|n| (i, n))) {
-                let (i, node) = n;
+            if let Some(i) = f.node
+                && let Some(node) = self.nodes.get_mut(i)
+            {
                 node.skip = u32::try_from(len - i).unwrap_or(u32::MAX);
                 node.set_n(f.count);
             }
             self.pos += 1;
+            if let Some(parent) = stack.last_mut() {
+                parent.state = St::After;
+            }
+        }
+    }
+
+    /// A legfelső keret csonka lezárása (nem egyező záró zárójelnél), pozícióléptetés nélkül.
+    fn close_truncated(&mut self, stack: &mut Vec<Open>) {
+        if let Some(f) = stack.pop() {
+            let len = self.nodes.len();
+            if let Some(i) = f.node
+                && let Some(node) = self.nodes.get_mut(i)
+            {
+                node.skip = u32::try_from(len - i).unwrap_or(u32::MAX);
+                node.set_n(f.count);
+                node.set_flag(PARTIAL_BIT);
+            }
             if let Some(parent) = stack.last_mut() {
                 parent.state = St::After;
             }
@@ -532,9 +620,38 @@ impl<'a, L: BigLookup> Parser<'a, L> {
         }
     }
 
+    /// Nem egyező záró zárójel: a builderhez hasonlóan a legközelebbi illeszkedő keretig zárunk;
+    /// ha nincs ilyen az ablakban, a zárójelet eldobjuk.
+    fn mismatched_close(&mut self, c: u8, outer_can_close: bool, stack: &mut Vec<Open>) -> Step {
+        let want_obj = c == b'}';
+        let found = stack
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(j, f)| f.is_obj == want_obj && (*j > 0 || outer_can_close))
+            .map(|(j, _)| j);
+        match found {
+            Some(j) => {
+                self.note(self.pos, ErrorKind::MismatchedClose);
+                while stack.len() > j + 1 {
+                    self.close_truncated(stack);
+                }
+                if j == 0 {
+                    return Step::Stop(Stop::Complete);
+                }
+                self.close_frame(stack);
+                Step::Continue
+            }
+            None => {
+                self.note(self.pos, ErrorKind::UnexpectedClose);
+                self.pos += 1;
+                Step::Continue
+            }
+        }
+    }
+
     fn run(&mut self, ctx: Context, max_count: u64) -> Stop {
         let root_ctx = matches!(ctx, Context::Root { .. });
-        let ndjson = matches!(ctx, Context::Root { ndjson: true });
         let mut stack = vec![Open {
             node: None,
             is_obj: ctx == Context::Object,
@@ -543,17 +660,16 @@ impl<'a, L: BigLookup> Parser<'a, L> {
         }];
         let mut prev_recovery = 0usize;
         loop {
-            let stop = match self.step(ctx, root_ctx, ndjson, max_count, &mut stack) {
+            let stop = match self.step(ctx, root_ctx, max_count, &mut stack) {
                 Step::Continue => continue,
                 Step::Stop(s) => s,
             };
             // NDJSON helyreállítás: hibás sor után a következő sortól folytatjuk.
-            if stop == Stop::Error && ndjson {
-                // Mindig a LEGUTÓBBI hibától keressük a sorvéget (az első hiba offsetje
-                // visszaugrást és végtelen ciklust okozna), és legalább egy bájtot haladunk.
+            if stop == Stop::Error && self.ndjson {
+                // Mindig a LEGUTÓBBI hibától keressük a sorvéget, és legalább egy bájtot haladunk.
                 let err_at = self.last_error_at.max(prev_recovery);
                 self.finalize(&mut stack, 1);
-                let tail = self.src.get(err_at..).unwrap_or(&[]);
+                let tail = self.src.range(err_at..).unwrap_or(&[]);
                 match memchr::memchr(b'\n', tail) {
                     Some(nl) => {
                         self.pos = err_at + nl + 1;
@@ -563,10 +679,14 @@ impl<'a, L: BigLookup> Parser<'a, L> {
                         }
                         continue;
                     }
-                    None => {
-                        self.pos = self.src.len();
+                    None if self.src.reaches_eof() => {
+                        self.pos = self.src.end();
                         self.finalize(&mut stack, 0);
                         return Stop::Complete;
+                    }
+                    None => {
+                        self.finalize(&mut stack, 0);
+                        return Stop::Budget;
                     }
                 }
             }
@@ -579,7 +699,6 @@ impl<'a, L: BigLookup> Parser<'a, L> {
         &mut self,
         ctx: Context,
         root_ctx: bool,
-        ndjson: bool,
         max_count: u64,
         stack: &mut Vec<Open>,
     ) -> Step {
@@ -589,64 +708,88 @@ impl<'a, L: BigLookup> Parser<'a, L> {
         if depth0 && ctx == Context::Single && stack.first().is_some_and(|f| f.state == St::After) {
             return Step::Stop(Stop::Complete);
         }
-        let crossed_newline = self.skip_ws();
-        if ndjson
+        // 0. szinten (testvérek között) a whitespace-átugrás korlátos (F5): egy óriási whitespace-t
+        // nem olvasunk végig minden képkockán — a hívó a következő checkpointra ugrik.
+        // A korlát a whitespace-FUTAM hosszára vonatkozik: ha az hosszabb `budget/2`-nél (≥ C),
+        // a következő gyerek a checkpoint-szabály szerint biztosan checkpoint.
+        let siblings = depth0 && ctx != Context::Single;
+        let ws_max = if siblings {
+            self.pos.saturating_add(self.budget / 2 + 1)
+        } else {
+            usize::MAX
+        };
+        let crossed_newline = self.skip_ws(ws_max);
+        if siblings && self.pos >= ws_max && self.peek().is_some_and(is_ws) {
+            return Step::Stop(Stop::Budget);
+        }
+        if self.ndjson
             && !depth0
             && let Some(nl) = crossed_newline
         {
             return self.fail(nl, ErrorKind::UnterminatedLine);
         }
-        let Some(top) = stack.last_mut() else {
+        let b = self.src.get(self.pos).copied();
+        if b.is_none() && (self.pos as u64) < self.src.file_len() {
+            return Step::Stop(Stop::Budget); // a nézet vége (pread-ablak), nem a fájlé
+        }
+        let Some((top_is_obj, state, count)) = stack.last().map(|t| (t.is_obj, t.state, t.count))
+        else {
             return Step::Stop(Stop::Complete);
         };
-        let b = self.src.get(self.pos).copied();
-        let close = if top.is_obj { b'}' } else { b']' };
-        let can_close = !(depth0 && (root_ctx || ctx == Context::Single));
-        match top.state {
-            St::After => {
-                if depth0 && ctx == Context::Single {
-                    return Step::Stop(Stop::Complete);
-                }
-                match b {
-                    None if depth0 && root_ctx => Step::Stop(Stop::Complete),
-                    None => self.fail(self.pos, ErrorKind::UnexpectedEof),
-                    Some(b',') if !(depth0 && root_ctx) => {
-                        self.pos += 1;
-                        top.state = St::Next;
-                        Step::Continue
-                    }
-                    Some(c) if c == close && can_close => {
-                        if depth0 {
-                            return Step::Stop(Stop::Complete);
-                        }
-                        self.close_frame(stack);
-                        Step::Continue
-                    }
-                    Some(_) if depth0 && root_ctx => {
-                        top.state = St::Next;
-                        Step::Continue
-                    }
-                    Some(_) => self.fail(self.pos, ErrorKind::MissingComma),
-                }
+        let set_state = |stack: &mut Vec<Open>, s: St| {
+            if let Some(t) = stack.last_mut() {
+                t.state = s;
             }
-            St::FirstOrClose | St::Next => {
-                if b == Some(close) && can_close {
-                    if top.state == St::Next {
-                        return self.fail(self.pos, ErrorKind::TrailingComma);
-                    }
-                    if depth0 {
-                        return Step::Stop(Stop::Complete);
-                    }
-                    self.close_frame(stack);
-                    return Step::Continue;
+        };
+        let close = if top_is_obj { b'}' } else { b']' };
+        let outer_can_close = !(root_ctx || ctx == Context::Single);
+        let can_close = !depth0 || outer_can_close;
+        if let Some(c @ (b'}' | b']')) = b {
+            if c == close && can_close {
+                if state == St::Next {
+                    self.note(self.pos, ErrorKind::TrailingComma);
                 }
                 if depth0 {
-                    if top.count >= max_count {
+                    return Step::Stop(Stop::Complete);
+                }
+                self.close_frame(stack);
+                return Step::Continue;
+            }
+            return self.mismatched_close(c, outer_can_close, stack);
+        }
+        match state {
+            St::After => match b {
+                None if depth0 && root_ctx => Step::Stop(Stop::Complete),
+                None => self.fail(self.pos, ErrorKind::UnexpectedEof),
+                Some(b',') if !(depth0 && root_ctx) => {
+                    self.pos += 1;
+                    set_state(stack, St::Next);
+                    Step::Continue
+                }
+                Some(b',' | b':') => {
+                    self.note(self.pos, ErrorKind::UnexpectedChar);
+                    self.pos += 1;
+                    Step::Continue
+                }
+                Some(_) if depth0 && root_ctx => {
+                    set_state(stack, St::Next);
+                    Step::Continue
+                }
+                Some(_) => {
+                    // Hiányzó vessző: a builder új gyereknek veszi — mi is.
+                    self.note(self.pos, ErrorKind::MissingComma);
+                    set_state(stack, St::Next);
+                    Step::Continue
+                }
+            },
+            St::FirstOrClose | St::Next => {
+                if depth0 {
+                    if count >= max_count {
                         self.resume = Some(self.pos as u64);
                         return Step::Stop(Stop::Count);
                     }
                     // Puha korlát: budget/2. Egy itt még elkezdett kicsi (< T) testvér így biztosan
-                    // befér a kemény `limit`-be; csak a T-nél nagyobb skalárok lógnak ki.
+                    // befér a kemény `limit`-be.
                     if self.pos - self.base > self.budget / 2 {
                         self.resume = Some(self.pos as u64);
                         return Step::Stop(Stop::Budget);
@@ -660,56 +803,92 @@ impl<'a, L: BigLookup> Parser<'a, L> {
                     }
                     return self.fail(self.pos, ErrorKind::UnexpectedEof);
                 };
-                if depth0 && root_ctx && matches!(c, b'}' | b']' | b',' | b':') {
-                    return self.fail(self.pos, ErrorKind::UnexpectedChar);
+                if matches!(c, b',' | b':') {
+                    let kind = if c == b',' {
+                        ErrorKind::ExpectedValue
+                    } else {
+                        ErrorKind::UnexpectedChar
+                    };
+                    self.note(self.pos, kind);
+                    self.pos += 1;
+                    return Step::Continue;
                 }
                 let elem_start = self.pos;
-                let has_key = top.is_obj;
-                top.count += 1;
-                top.state = St::After;
-                if has_key {
-                    if c != b'"' {
-                        return self.fail(self.pos, ErrorKind::ExpectedKey);
+                let is_obj = top_is_obj;
+                if let Some(t) = stack.last_mut() {
+                    t.count += 1;
+                    t.state = St::After;
+                }
+                if !is_obj {
+                    return self.value(elem_start, false, depth0, stack);
+                }
+                if c != b'"' {
+                    // Kulcs nélküli tag: a builder is gyereknek számolja.
+                    self.note(self.pos, ErrorKind::ExpectedKey);
+                    return self.value(elem_start, false, depth0, stack);
+                }
+                match self.scan_string() {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let _ = self.push_invalid(elem_start, true);
+                        if let Some(n) = self.nodes.last_mut() {
+                            n.set_flag(PARTIAL_BIT);
+                        }
+                        return Step::Stop(Stop::Budget);
                     }
-                    match self.scan_string() {
-                        Ok(true) => {}
-                        Ok(false) => return Step::Stop(Stop::Budget),
-                        Err((at, k)) => return self.fail(at, k),
-                    }
-                    // NDJSON-ban egy tag sem nyúlhat át a következő sorba.
-                    if let (true, Some(nl)) = (ndjson, self.skip_ws()) {
-                        return self.fail(nl, ErrorKind::UnterminatedLine);
-                    }
-                    if self.peek() != Some(b':') {
-                        return self.fail(self.pos, ErrorKind::MissingColon);
-                    }
-                    self.pos += 1;
-                    if let (true, Some(nl)) = (ndjson, self.skip_ws()) {
-                        return self.fail(nl, ErrorKind::UnterminatedLine);
+                    Err((at, k)) => {
+                        let _ = self.push_invalid(elem_start, true);
+                        return self.fail(at, k);
                     }
                 }
-                self.value(elem_start, has_key, depth0, stack)
+                // NDJSON-ban egy tag sem nyúlhat át a következő sorba.
+                if let (true, Some(nl)) = (self.ndjson, self.skip_ws(usize::MAX)) {
+                    let _ = self.push_invalid(elem_start, true);
+                    return self.fail(nl, ErrorKind::UnterminatedLine);
+                }
+                match self.peek() {
+                    Some(b':') => {
+                        self.pos += 1;
+                        if let (true, Some(nl)) = (self.ndjson, self.skip_ws(usize::MAX)) {
+                            let _ = self.push_invalid(elem_start, true);
+                            return self.fail(nl, ErrorKind::UnterminatedLine);
+                        }
+                    }
+                    Some(b',' | b'}' | b']') | None => {}
+                    Some(_) => self.note(self.pos, ErrorKind::MissingColon),
+                }
+                if matches!(self.peek(), Some(b',' | b'}' | b']'))
+                    || (self.peek().is_none() && !self.at_window_end())
+                {
+                    // Érték nélküli tag.
+                    self.note(self.pos, ErrorKind::ExpectedValue);
+                    return self.push_invalid(elem_start, true);
+                }
+                self.value(elem_start, true, depth0, stack)
             }
         }
     }
 }
 
 fn parse<L: BigLookup>(
-    src: &[u8],
+    src: Bytes<'_>,
     start: u64,
     ctx: Context,
     max_count: u64,
     budget: u32,
     lookup: &L,
 ) -> Tape {
-    let base = usize::try_from(start).unwrap_or(src.len()).min(src.len());
+    let base = usize::try_from(start)
+        .unwrap_or(usize::MAX)
+        .clamp(src.base(), src.end());
     let budget = budget as usize;
     let mut p = Parser {
         src,
         pos: base,
         base,
         budget,
-        limit: base.saturating_add(budget).min(src.len()),
+        limit: base.saturating_add(budget).min(src.end()),
+        ndjson: matches!(ctx, Context::Root { ndjson: true }),
         nodes: Vec::new(),
         lookup,
         error: None,
@@ -728,20 +907,25 @@ fn parse<L: BigLookup>(
 }
 
 /// Egyetlen érték (részfával) a `start` offseten.
-pub fn parse_value<L: BigLookup>(src: &[u8], start: u64, budget: u32, lookup: &L) -> Tape {
-    parse(src, start, Context::Single, 1, budget, lookup)
+pub fn parse_value<'a, L: BigLookup>(
+    src: impl Into<Bytes<'a>>,
+    start: u64,
+    budget: u32,
+    lookup: &L,
+) -> Tape {
+    parse(src.into(), start, Context::Single, 1, budget, lookup)
 }
 
 /// Legfeljebb `max_count` testvér a `start` offsettől (gyerek eleje: kulcs vagy érték).
-pub fn parse_siblings<L: BigLookup>(
-    src: &[u8],
+pub fn parse_siblings<'a, L: BigLookup>(
+    src: impl Into<Bytes<'a>>,
     start: u64,
     ctx: Context,
     max_count: u64,
     budget: u32,
     lookup: &L,
 ) -> Tape {
-    parse(src, start, ctx, max_count, budget, lookup)
+    parse(src.into(), start, ctx, max_count, budget, lookup)
 }
 
 #[cfg(test)]

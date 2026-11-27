@@ -1,13 +1,15 @@
 //! Egy megnyitott fájl teljes állapota: mmap, skeleton (deltákból), sor-modell, nézet.
 
+use jv_core::bytes::ByteSource;
 use jv_core::index::{ContainerKind, IndexEvent, IndexHandle, Skeleton, spawn_index_file};
 use jv_core::nav::{ChildInfo, Doc, NodeRef};
 use jv_core::rows::RowModel;
-use jv_core::source::{Source, detect_format};
-use jv_core::window::{Kind, NoBig, parse_value};
+use jv_core::source::{Content, Mode, Source, detect_format, sniff_content};
+use jv_core::window::Kind;
 use jv_core::{CoreError, Format, IndexConfig};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// A szülő fajtája egy sor címkéjéhez.
@@ -56,6 +58,9 @@ pub struct OpenDoc {
     /// Növekszik minden olyan változásnál, ami a látható sorokat érintheti.
     pub version: u64,
     cache: Option<(u64, u64, u64, Vec<RowData>)>,
+    /// A fájl tartalma az első 8 KiB alapján (F2). Nem szövegnél az indexelő nem indul el magától.
+    pub content: Content,
+    notify: Arc<dyn Fn() + Send + Sync>,
 }
 
 /// Megnyitáskor legfeljebb ennyit várunk az első index-deltára.
@@ -65,18 +70,24 @@ const FIRST_DELTA_WAIT_MS: u64 = 25;
 pub const CLIPBOARD_LIMIT: u64 = 64 * 1024 * 1024;
 
 impl OpenDoc {
-    /// `notify`: a háttérindexelő minden delta után hívja (UI-ébresztés, nincs polling).
-    pub fn open(path: &Path, notify: impl Fn() + Send + 'static) -> Result<Self, CoreError> {
+    /// `mode`: mmap (alap) vagy pread (F11). `notify`: a háttérindexelő minden delta után hívja
+    /// (UI-ébresztés, nincs polling).
+    pub fn open(
+        path: &Path,
+        mode: Mode,
+        notify: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Self, CoreError> {
         let opened_at = Instant::now();
-        let src = Source::open(path)?;
-        let prefix = src
-            .bytes()
-            .get(..src.bytes().len().min(1 << 20))
-            .unwrap_or(&[]);
+        let src = Source::open(path, mode)?;
+        // F2: csak az első 8 KiB-ot nézzük (UTF-16 BOM, NUL-bájtok) — a nyitási idő nem nő.
+        let head = src.window(0, 8192);
+        let content = sniff_content(head.bytes().slice(0..8192));
+        let prefix_win = src.window(0, 1 << 20);
         let ext = path.extension().and_then(|e| e.to_str());
-        let format = detect_format(prefix, ext);
+        let format = detect_format(prefix_win.bytes().slice(0..1 << 20), ext);
+        drop(prefix_win);
+        drop(head);
         let cfg = IndexConfig::new(format);
-        let index = spawn_index_file(path, src.len(), cfg.clone(), notify)?;
         let skel = Skeleton::empty(format, src.len(), cfg.line_stride);
         let mut refs = HashMap::new();
         refs.insert(Vec::new(), NodeRef::Big(0));
@@ -85,7 +96,7 @@ impl OpenDoc {
             src,
             cfg,
             skel,
-            index: Some(index),
+            index: None,
             index_error: None,
             rows: RowModel::new(0),
             refs,
@@ -97,18 +108,37 @@ impl OpenDoc {
             auto_expanded: false,
             version: 0,
             cache: None,
+            content,
+            notify,
         };
-        // Az első (1 MiB-os) blokk deltája tipikusan ~5 ms alatt kész: legfeljebb ennyit várunk rá,
-        // hogy már az első kirajzolt képkocka tartalmat mutasson. Egyszeri, korlátos várakozás a
-        // megnyitáskor; utána a UI-t semmi nem blokkolja (a delták `notify`-jal ébresztenek).
-        doc.pump_wait(Duration::from_millis(FIRST_DELTA_WAIT_MS));
+        if content == Content::Text {
+            doc.start_index()?;
+        }
         Ok(doc)
     }
 
-    pub fn doc(&self) -> Doc<'_> {
-        Doc::new(self.src.bytes(), &self.skel, &self.cfg)
+    /// Indexelés indítása (nem szöveges fájlnál a felhasználó kérésére: „Megnyitás mégis”).
+    pub fn start_index(&mut self) -> Result<(), CoreError> {
+        if self.index.is_some() || self.indexed_after.is_some() {
+            return Ok(());
+        }
+        let n = Arc::clone(&self.notify);
+        self.index = Some(spawn_index_file(
+            &self.path,
+            self.src.len(),
+            self.cfg.clone(),
+            move || n(),
+        )?);
+        // Az első (1 MiB-os) blokk deltája tipikusan ~5 ms alatt kész: legfeljebb ennyit várunk rá,
+        // hogy már az első kirajzolt képkocka tartalmat mutasson. Egyszeri, korlátos várakozás a
+        // megnyitáskor; utána a UI-t semmi nem blokkolja (a delták `notify`-jal ébresztenek).
+        self.pump_wait(Duration::from_millis(FIRST_DELTA_WAIT_MS));
+        Ok(())
     }
 
+    pub fn doc(&self) -> Doc<'_, Source> {
+        Doc::new(&self.src, &self.skel, &self.cfg)
+    }
     pub fn indexing(&self) -> bool {
         self.index.is_some()
     }
@@ -308,7 +338,7 @@ impl OpenDoc {
                     .insert(path.get(..=i).unwrap_or(&path).to_vec(), r);
             }
         }
-        let doc = Doc::new(self.src.bytes(), &self.skel, &self.cfg);
+        let doc = Doc::new(&self.src, &self.skel, &self.cfg);
         let refs = &self.refs;
         let row = self
             .rows
@@ -340,7 +370,7 @@ impl OpenDoc {
             },
             NodeRef::Small(s) => match usize::try_from(s)
                 .ok()
-                .and_then(|i| self.src.bytes().get(i))
+                .and_then(|i| self.src.window(s, 1).bytes().get(i).copied())
             {
                 Some(b'{') => ParentKind::Object,
                 _ => ParentKind::Array,
@@ -421,42 +451,48 @@ impl OpenDoc {
 
     /// A részfa nyers JSON-szövegének bájttartománya.
     pub fn subtree_range(&self, info: &ChildInfo) -> (u64, u64) {
-        if let Some(c) = info.big.and_then(|b| self.skel.container(b)) {
-            return (c.start, c.end.min(self.src.len()));
-        }
-        if info.kind.is_container() {
-            let t = parse_value(
-                self.src.bytes(),
-                info.value,
-                self.cfg.window_budget(),
-                &NoBig,
-            );
-            return (info.value, t.end);
-        }
-        (info.value, info.value + info.n)
+        (info.value, self.doc().value_end(info))
     }
 
-    /// Érték szövegként: stringnél dekódolva, egyébként nyers JSON.
+    /// Érték szövegként: stringnél dekódolva, egyébként nyers JSON. `None`, ha nagyobb a limitnél.
     pub fn value_text(&self, info: &ChildInfo, limit: u64) -> Option<String> {
+        let lim = usize::try_from(limit).unwrap_or(usize::MAX);
         if info.kind == Kind::String {
-            let (s, _) = jv_core::text::decode_string(
-                self.src.bytes(),
-                info.value,
-                usize::try_from(limit).unwrap_or(usize::MAX),
-            );
-            return Some(s);
+            let w = self
+                .src
+                .window(info.value, lim.saturating_mul(2).saturating_add(16));
+            let (s, cut) = jv_core::text::decode_string(w.bytes(), info.value, lim);
+            return (!cut).then_some(s);
         }
         let (a, b) = self.subtree_range(info);
         if b - a > limit {
             return None;
         }
-        let bytes = self
-            .src
-            .bytes()
-            .get(usize::try_from(a).ok()?..usize::try_from(b).ok()?)?;
-        Some(String::from_utf8_lossy(bytes).into_owned())
+        Some(String::from_utf8_lossy(&self.src.read_range(a, b)).into_owned())
     }
 
+    /// Szövegrészlet egy bájt-offset körül (keresési találat környezete, F10): (előtte, találat, utána).
+    pub fn context_at(&self, offset: u64, len: u64, around: u64) -> (String, String, String) {
+        let a = offset.saturating_sub(around);
+        let b = (offset + len + around).min(self.src.len());
+        let raw = self.src.read_range(a, b);
+        let cut = |s: &[u8]| -> String {
+            String::from_utf8_lossy(s)
+                .chars()
+                .map(|c| if c.is_control() { '·' } else { c })
+                .collect()
+        };
+        let m0 = usize::try_from(offset - a).unwrap_or(0).min(raw.len());
+        let m1 = usize::try_from(offset + len - a)
+            .unwrap_or(0)
+            .min(raw.len());
+        // UTF-8 karakterhatárra igazítás a széleken (a lossy dekódolás amúgy is pótolja).
+        (
+            cut(raw.get(..m0).unwrap_or(&[])),
+            cut(raw.get(m0..m1).unwrap_or(&[])),
+            cut(raw.get(m1..).unwrap_or(&[])),
+        )
+    }
     pub fn json_path(&self, path: &[u64]) -> Option<String> {
         let doc = self.doc();
         doc.resolve(path).map(|infos| doc.json_path(&infos))
@@ -472,11 +508,15 @@ mod tests {
     use super::*;
 
     fn open_and_index(content: &str, name: &str) -> OpenDoc {
+        open_mode(content, name, Mode::Mmap)
+    }
+
+    fn open_mode(content: &str, name: &str, mode: Mode) -> OpenDoc {
         let dir = std::env::temp_dir().join(format!("jv-app-doc-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join(name);
         std::fs::write(&p, content).unwrap();
-        let mut d = OpenDoc::open(&p, || {}).unwrap();
+        let mut d = OpenDoc::open(&p, mode, Arc::new(|| {})).unwrap();
         let t = Instant::now();
         while d.indexing() && t.elapsed() < Duration::from_secs(10) {
             d.pump();
@@ -517,6 +557,59 @@ mod tests {
             d.value_text(&info, 1 << 20).unwrap(),
             "{\"id\":1234,\"email\":\"u1234@x.hu\"}"
         );
+    }
+
+    #[test]
+    fn pread_mode_shows_same_rows_and_jumps() {
+        let mut s = String::from("{\"meta\":{\"v\":1},\"users\":[");
+        for i in 0..30_000 {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push_str(&format!("{{\"id\":{i},\"email\":\"u{i}@x.hu\"}}"));
+        }
+        s.push_str("]}");
+        let mut m = open_mode(&s, "pm.json", Mode::Mmap);
+        let mut p = open_mode(&s, "pp.json", Mode::Pread);
+        assert_eq!(p.src.mode(), Mode::Pread);
+        let off = s.find("u29123@").unwrap() as u64;
+        m.view.visible_rows = 20;
+        p.view.visible_rows = 20;
+        m.jump_to_offset(off).unwrap();
+        p.jump_to_offset(off).unwrap();
+        assert_eq!(m.view.selected, p.view.selected);
+        let row = m.rows.row_of(m.view.selected.as_ref().unwrap()).unwrap();
+        let (a, b) = (
+            m.visible(row.saturating_sub(5), 12),
+            p.visible(row.saturating_sub(5), 12),
+        );
+        assert_eq!(
+            a.iter()
+                .map(|r| (r.path.clone(), r.info))
+                .collect::<Vec<_>>(),
+            b.iter()
+                .map(|r| (r.path.clone(), r.info))
+                .collect::<Vec<_>>()
+        );
+        let info = p.info_at(&p.view.selected.clone().unwrap()).unwrap();
+        assert_eq!(p.value_text(&info, 1 << 20).unwrap(), "u29123@x.hu");
+        assert_eq!(p.context_at(off, 7, 3).1, "u29123@");
+    }
+
+    #[test]
+    fn binary_file_does_not_start_indexing() {
+        let dir = std::env::temp_dir().join(format!("jv-app-doc-{}-bin", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("x.bin");
+        let bytes: Vec<u8> = (0..20_000u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 11) as u8)
+            .collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let mut d = OpenDoc::open(&path, Mode::Mmap, Arc::new(|| {})).unwrap();
+        assert_eq!(d.content, Content::Binary);
+        assert!(!d.indexing());
+        d.start_index().unwrap();
+        assert!(d.indexing() || d.indexed_after.is_some());
     }
 
     #[test]

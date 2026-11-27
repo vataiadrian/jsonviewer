@@ -11,6 +11,7 @@ use eframe::egui::{
     text::{LayoutJob, TextFormat},
 };
 use jv_core::Format;
+use jv_core::bytes::ByteSource;
 use jv_core::window::Kind;
 
 pub struct Palette {
@@ -65,8 +66,16 @@ pub enum TreeAction {
 const ROW_H: f32 = 20.0;
 const INDENT: f32 = 16.0;
 const SCROLLBAR_W: f32 = 12.0;
-const MAX_KEY_CHARS: usize = 160;
+/// F9: egy nagyon hosszú kulcs ne töltse ki a sort — az érték is látsszon.
+const MAX_KEY_CHARS: usize = 60;
+/// F6: e mélység felett nem húzunk be tovább; a sor elején mélységjelző áll.
+const MAX_INDENT_DEPTH: usize = 24;
 const MAX_VALUE_CHARS: usize = 400;
+
+/// A sor tartalmának bal széle (F6: a behúzás MAX_INDENT_DEPTH szintnél megáll).
+fn indent_x(left: f32, path_len: usize) -> f32 {
+    left + 6.0 + path_len.saturating_sub(1).min(MAX_INDENT_DEPTH) as f32 * INDENT
+}
 
 fn truncate_chars(s: &str, max: usize) -> (String, bool) {
     match s.char_indices().nth(max) {
@@ -103,12 +112,17 @@ fn row_job(od: &OpenDoc, row: &RowData, pal: &Palette, font: &FontId) -> LayoutJ
             },
         );
     };
-    let src = od.src.bytes();
     let info = &row.info;
+    // F6: a behúzás-plafon felett a mélység számmal látszik.
+    let depth = row.path.len().saturating_sub(1);
+    if depth > MAX_INDENT_DEPTH {
+        push(&mut job, &format!("»{depth} "), pal.dim);
+    }
     match row.parent {
         ParentKind::Object => {
             if let Some(k) = info.key {
-                let (key, _) = jv_core::text::decode_string(src, k, MAX_KEY_CHARS * 4);
+                let w = od.src.window(k, MAX_KEY_CHARS * 4 + 16);
+                let (key, _) = jv_core::text::decode_string(w.bytes(), k, MAX_KEY_CHARS * 4);
                 let (key, cut) = truncate_chars(&escape_visible(&key), MAX_KEY_CHARS);
                 push(&mut job, &key, pal.key);
                 if cut {
@@ -153,7 +167,9 @@ fn row_job(od: &OpenDoc, row: &RowData, pal: &Palette, font: &FontId) -> LayoutJ
             );
         }
         Kind::String => {
-            let (s, cut_bytes) = jv_core::text::decode_string(src, info.value, MAX_VALUE_CHARS * 4);
+            let w = od.src.window(info.value, MAX_VALUE_CHARS * 4 + 16);
+            let (s, cut_bytes) =
+                jv_core::text::decode_string(w.bytes(), info.value, MAX_VALUE_CHARS * 4);
             let (s, cut) = truncate_chars(&escape_visible(&s), MAX_VALUE_CHARS);
             push(&mut job, &format!("\"{s}"), pal.string);
             if cut || cut_bytes {
@@ -163,7 +179,12 @@ fn row_job(od: &OpenDoc, row: &RowData, pal: &Palette, font: &FontId) -> LayoutJ
         }
         Kind::Number => push(
             &mut job,
-            &jv_core::text::raw_slice(src, info.value, info.n, 64),
+            &jv_core::text::raw_slice(
+                od.src.window(info.value, 64).bytes(),
+                info.value,
+                info.n,
+                64,
+            ),
             pal.number,
         ),
         Kind::True => push(&mut job, "true", pal.literal),
@@ -172,7 +193,12 @@ fn row_job(od: &OpenDoc, row: &RowData, pal: &Palette, font: &FontId) -> LayoutJ
         Kind::Invalid => push(&mut job, "(!) hibás érték", pal.error),
     }
     if info.partial {
-        push(&mut job, "  (!) csonka/hibás", pal.error);
+        // Egy túl hosszú string nem hiba, csak nem fér az ablakba (F4); a csonka konténer igen.
+        if info.kind == Kind::String {
+            push(&mut job, "  (hosszú string)", pal.dim);
+        } else {
+            push(&mut job, "  (!) csonka/hibás", pal.error);
+        }
     }
     job
 }
@@ -372,7 +398,7 @@ impl OpenDoc {
             } else if hover_pos.is_some_and(|p| r.contains(p)) {
                 painter.rect_filled(r, CornerRadius::ZERO, pal.hover);
             }
-            let x = list_rect.left() + 6.0 + (row.path.len() - 1) as f32 * INDENT;
+            let x = indent_x(list_rect.left(), row.path.len());
             if row.info.kind.is_container() {
                 triangle(
                     &painter,
@@ -382,7 +408,9 @@ impl OpenDoc {
                 );
             }
             let galley = painter.layout_job(row_job(self, row, pal, &font));
-            painter.galley(
+            // F8: soronkénti vágás — a sok egymásra halmozott kombináló jel (Zalgo) ne folyjon át
+            // a szomszéd sorokra.
+            painter.with_clip_rect(r.intersect(list_rect)).galley(
                 Pos2::new(x + 16.0, y + (ROW_H - galley.size().y) / 2.0),
                 galley,
                 pal.text,
@@ -414,7 +442,7 @@ impl OpenDoc {
             None
         };
         if let Some((p, row)) = clicked_row {
-            let x = list_rect.left() + 6.0 + (row.path.len() - 1) as f32 * INDENT;
+            let x = indent_x(list_rect.left(), row.path.len());
             let on_triangle = row.info.kind.is_container() && p.x >= x - 2.0 && p.x <= x + 14.0;
             self.view.selected = Some(row.path.clone());
             if (resp.clicked() && on_triangle) || resp.double_clicked() {

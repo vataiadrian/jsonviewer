@@ -16,6 +16,7 @@
     )
 )]
 
+pub mod bytes;
 pub mod config;
 pub mod error;
 pub mod index;
