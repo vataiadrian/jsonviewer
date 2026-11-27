@@ -559,7 +559,8 @@ impl eframe::App for App {
         let keyboard = !self.search.has_focus;
         let mut actions = Vec::new();
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE)
+            // Kitöltés nélkül az eframe fix sötét törlőszíne látszana át világos témában is.
+            .frame(egui::Frame::NONE.fill(ui.visuals().panel_fill))
             .show(ui, |ui| {
                 if let Some(err) = &self.error {
                     ui.colored_label(ui.visuals().error_fg_color, err);
@@ -594,5 +595,10 @@ impl eframe::App for App {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, "dark", &self.dark);
+    }
+
+    /// Az ablak törlőszíne kövesse a témát (alapból fix sötét).
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        visuals.panel_fill.to_normalized_gamma_f32()
     }
 }
