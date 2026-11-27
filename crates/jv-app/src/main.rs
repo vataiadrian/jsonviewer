@@ -1,0 +1,77 @@
+// Release-ben nincs konzolablak Windowson.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(
+    test,
+    allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)
+)]
+
+mod app;
+mod doc;
+mod measure;
+mod tree;
+mod util;
+
+use app::{App, Args};
+use eframe::egui;
+use std::path::PathBuf;
+use std::time::Instant;
+
+const USAGE: &str = "Használat: jsonviewer [FÁJL] [--measure KIMENET.json] [--search SZÖVEG] [--screenshot KÉP.png]";
+
+fn parse_args() -> Result<Args, String> {
+    let mut args = Args {
+        file: None,
+        measure_out: None,
+        measure_search: None,
+        screenshot: None,
+    };
+    let mut it = std::env::args_os().skip(1);
+    while let Some(a) = it.next() {
+        match a.to_str() {
+            Some("--measure") => {
+                args.measure_out = Some(it.next().map(PathBuf::from).ok_or(USAGE)?)
+            }
+            Some("--search") => {
+                args.measure_search =
+                    Some(it.next().and_then(|s| s.into_string().ok()).ok_or(USAGE)?)
+            }
+            Some("--screenshot") => {
+                args.screenshot = Some(it.next().map(PathBuf::from).ok_or(USAGE)?)
+            }
+            Some("-h" | "--help") => return Err(USAGE.into()),
+            _ if args.file.is_none() => args.file = Some(PathBuf::from(a)),
+            _ => return Err(USAGE.into()),
+        }
+    }
+    Ok(args)
+}
+
+fn main() -> eframe::Result {
+    let t0 = Instant::now();
+    let args = match parse_args() {
+        Ok(a) => a,
+        Err(msg) => {
+            eprintln!("{msg}");
+            std::process::exit(2);
+        }
+    };
+    let measuring = args.measure_out.is_some();
+    let title = args.file.as_ref().and_then(|p| p.file_name()).map_or_else(
+        || "jsonviewer".to_owned(),
+        |n| format!("{} — jsonviewer", n.to_string_lossy()),
+    );
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title(title)
+            .with_inner_size([1100.0, 760.0])
+            .with_min_inner_size([480.0, 320.0])
+            .with_drag_and_drop(true),
+        persist_window: !measuring,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "jsonviewer",
+        options,
+        Box::new(move |cc| Ok(Box::new(App::new(cc, args, t0)))),
+    )
+}

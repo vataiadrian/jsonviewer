@@ -1,7 +1,6 @@
 [workspace]
 resolver = "3"
-# jv-app a 3. fázisban kerül be.
-members = ["crates/jv-core"]
+members = ["crates/jv-core", "crates/jv-app"]
 
 [workspace.package]
 edition = "2024"

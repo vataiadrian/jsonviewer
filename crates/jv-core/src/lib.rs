@@ -22,6 +22,7 @@ pub mod index;
 pub mod nav;
 pub mod rows;
 pub mod scan;
+pub mod search;
 pub mod source;
 pub mod text;
 pub mod window;

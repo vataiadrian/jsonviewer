@@ -1,0 +1,514 @@
+//! Egy megnyitott fájl teljes állapota: mmap, skeleton (deltákból), sor-modell, nézet.
+
+use jv_core::index::{ContainerKind, IndexEvent, IndexHandle, Skeleton, spawn_index_file};
+use jv_core::nav::{ChildInfo, Doc, NodeRef};
+use jv_core::rows::RowModel;
+use jv_core::source::{Source, detect_format};
+use jv_core::window::{Kind, NoBig, parse_value};
+use jv_core::{CoreError, Format, IndexConfig};
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// A szülő fajtája egy sor címkéjéhez.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParentKind {
+    Root,
+    Object,
+    Array,
+}
+
+/// Egy látható sor adatai (csak a képernyőn lévő ~50 sorhoz számoljuk).
+#[derive(Clone, Debug)]
+pub struct RowData {
+    pub path: Vec<u64>,
+    pub info: ChildInfo,
+    pub parent: ParentKind,
+    pub expanded: bool,
+    /// Indexelés alatt még növekvő nagy konténer.
+    pub growing: bool,
+}
+
+#[derive(Default)]
+pub struct View {
+    pub top_row: u64,
+    /// Al-sor pixel-eltolás (0..row_h).
+    pub frac: f32,
+    pub selected: Option<Vec<u64>>,
+    pub visible_rows: u64,
+}
+
+pub struct OpenDoc {
+    pub path: PathBuf,
+    pub src: Source,
+    pub cfg: IndexConfig,
+    pub skel: Skeleton,
+    index: Option<IndexHandle>,
+    pub index_error: Option<String>,
+    pub rows: RowModel,
+    refs: HashMap<Vec<u64>, NodeRef>,
+    growing: Vec<(Vec<u64>, u32)>,
+    pub view: View,
+    pub opened_at: Instant,
+    pub first_rows_after: Option<Duration>,
+    pub indexed_after: Option<Duration>,
+    auto_expanded: bool,
+    /// Növekszik minden olyan változásnál, ami a látható sorokat érintheti.
+    pub version: u64,
+    cache: Option<(u64, u64, u64, Vec<RowData>)>,
+}
+
+/// Másolásnál e fölött fájlba mentést ajánlunk vágólap helyett.
+pub const CLIPBOARD_LIMIT: u64 = 64 * 1024 * 1024;
+
+impl OpenDoc {
+    pub fn open(path: &Path) -> Result<Self, CoreError> {
+        let opened_at = Instant::now();
+        let src = Source::open(path)?;
+        let prefix = src
+            .bytes()
+            .get(..src.bytes().len().min(1 << 20))
+            .unwrap_or(&[]);
+        let ext = path.extension().and_then(|e| e.to_str());
+        let format = detect_format(prefix, ext);
+        let cfg = IndexConfig::new(format);
+        let index = spawn_index_file(path, src.len(), cfg.clone())?;
+        let skel = Skeleton::empty(format, src.len(), cfg.line_stride);
+        let mut refs = HashMap::new();
+        refs.insert(Vec::new(), NodeRef::Big(0));
+        Ok(Self {
+            path: path.to_path_buf(),
+            src,
+            cfg,
+            skel,
+            index: Some(index),
+            index_error: None,
+            rows: RowModel::new(0),
+            refs,
+            growing: Vec::new(),
+            view: View::default(),
+            opened_at,
+            first_rows_after: None,
+            indexed_after: None,
+            auto_expanded: false,
+            version: 0,
+            cache: None,
+        })
+    }
+
+    pub fn doc(&self) -> Doc<'_> {
+        Doc::new(self.src.bytes(), &self.skel, &self.cfg)
+    }
+
+    pub fn indexing(&self) -> bool {
+        self.index.is_some()
+    }
+
+    /// Index-delták átvétele. `true`, ha bármi változott.
+    pub fn pump(&mut self) -> bool {
+        let Some(h) = &self.index else { return false };
+        let mut changed = false;
+        let mut done = false;
+        while let Ok(ev) = h.events.try_recv() {
+            match ev {
+                IndexEvent::Delta(d) => {
+                    done |= d.complete;
+                    self.skel.apply(d);
+                    changed = true;
+                }
+                IndexEvent::Failed(e) => {
+                    self.index_error = Some(e);
+                    done = true;
+                }
+            }
+        }
+        if done {
+            self.index = None;
+            self.indexed_after = Some(self.opened_at.elapsed());
+        }
+        if changed {
+            self.after_skeleton_change();
+        }
+        changed || done
+    }
+
+    fn after_skeleton_change(&mut self) {
+        let root_n = self.skel.root().map_or(0, |r| r.child_count);
+        self.rows.set_count(&[], root_n);
+        // Kis konténerként gyorsítótárazott, közben naggyá előléptetett csomópontok frissítése.
+        let upgrades: Vec<(Vec<u64>, u32)> = self
+            .refs
+            .iter()
+            .filter_map(|(p, r)| match r {
+                NodeRef::Small(s) => self.skel.big_at(*s).map(|i| (p.clone(), i)),
+                NodeRef::Big(_) => None,
+            })
+            .collect();
+        for (p, i) in upgrades {
+            self.refs.insert(p.clone(), NodeRef::Big(i));
+            if self.rows.is_expanded(&p) {
+                self.growing.push((p, i));
+            }
+        }
+        let mut still = Vec::new();
+        for (p, i) in std::mem::take(&mut self.growing) {
+            if let Some(c) = self.skel.container(i) {
+                self.rows.set_count(&p, c.child_count);
+                if c.is_open() {
+                    still.push((p, i));
+                }
+            }
+        }
+        self.growing = still;
+        if !self.auto_expanded {
+            self.try_auto_expand();
+        }
+        self.version += 1;
+    }
+
+    /// JSON-ban egyetlen top-level konténer: rögtön kinyitjuk, hogy azonnal látszódjon a tartalom.
+    fn try_auto_expand(&mut self) {
+        if self.skel.format != Format::Json || self.rows.row_count() == 0 {
+            return;
+        }
+        let Some(info) = self.doc().child(NodeRef::Big(0), 0) else {
+            return;
+        };
+        self.auto_expanded = true;
+        if let Some(r) = info.node_ref() {
+            self.refs.insert(vec![0], r);
+            self.expand_with(&[0], r);
+        }
+    }
+
+    pub fn node_ref(&mut self, path: &[u64]) -> Option<NodeRef> {
+        if let Some(r) = self.refs.get(path) {
+            return Some(match r {
+                NodeRef::Small(s) => self.skel.big_at(*s).map_or(*r, NodeRef::Big),
+                big => *big,
+            });
+        }
+        let infos = self.doc().resolve(path)?;
+        let r = infos.last()?.node_ref()?;
+        self.refs.insert(path.to_vec(), r);
+        Some(r)
+    }
+
+    fn expand_with(&mut self, path: &[u64], r: NodeRef) {
+        let n = self.doc().child_count(r);
+        if self.rows.expand(path, n) {
+            if let NodeRef::Big(i) = r
+                && self.skel.container(i).is_some_and(|c| c.is_open())
+            {
+                self.growing.push((path.to_vec(), i));
+            }
+            self.version += 1;
+        }
+    }
+
+    pub fn toggle(&mut self, path: &[u64]) {
+        if self.rows.is_expanded(path) {
+            self.rows.collapse(path);
+            self.version += 1;
+        } else if let Some(r) = self.node_ref(path) {
+            self.expand_with(path, r);
+        }
+    }
+
+    pub fn expand(&mut self, path: &[u64]) {
+        if !self.rows.is_expanded(path) {
+            self.toggle(path);
+        }
+    }
+
+    pub fn collapse(&mut self, path: &[u64]) {
+        if self.rows.is_expanded(path) {
+            self.toggle(path);
+        }
+    }
+
+    /// Kinyit mindent a csomópont alatt: max. `max_new` új konténer, `max_depth` szint.
+    pub fn expand_all(&mut self, path: &[u64], max_new: usize, max_depth: usize) -> usize {
+        let Some(r) = self.node_ref(path) else {
+            return 0;
+        };
+        let mut added = 0;
+        let mut queue = VecDeque::from([(path.to_vec(), r, 0usize)]);
+        while let Some((p, r, depth)) = queue.pop_front() {
+            if !self.rows.is_expanded(&p) {
+                self.expand_with(&p, r);
+                added += 1;
+            }
+            if depth >= max_depth || added >= max_new {
+                continue;
+            }
+            // Óriási konténernél csak az első 2000 gyereket nézzük — ez a „okos korlát”.
+            let kids = self.doc().children(r, 0, 2000);
+            for k in kids {
+                if added >= max_new {
+                    break;
+                }
+                if let Some(cr) = k.node_ref() {
+                    let mut cp = p.clone();
+                    cp.push(k.ordinal);
+                    self.refs.insert(cp.clone(), cr);
+                    queue.push_back((cp, cr, depth + 1));
+                }
+            }
+        }
+        self.version += 1;
+        added
+    }
+
+    pub fn collapse_all(&mut self) {
+        let root_n = self.skel.root().map_or(0, |r| r.child_count);
+        self.rows = RowModel::new(root_n);
+        self.growing.clear();
+        self.auto_expanded = false;
+        self.try_auto_expand();
+        self.view.top_row = 0;
+        self.view.frac = 0.0;
+        self.version += 1;
+    }
+
+    /// Ugrás egy bájt-offsetre (keresési találat / hiba): CSAK ennek az egy célnak az ősei nyílnak ki.
+    pub fn jump_to_offset(&mut self, offset: u64) -> Result<(), String> {
+        let located = self.doc().locate(offset);
+        if located.is_empty() {
+            return Err(if offset >= self.skel.indexed_until {
+                "a találat még nem indexelt részen van".into()
+            } else {
+                "a pozíció nem tartozik értékhez".into()
+            });
+        }
+        let path: Vec<u64> = located.iter().map(|c| c.ordinal).collect();
+        for (i, c) in located.iter().enumerate() {
+            if let Some(r) = c.node_ref() {
+                self.refs
+                    .insert(path.get(..=i).unwrap_or(&path).to_vec(), r);
+            }
+        }
+        let doc = Doc::new(self.src.bytes(), &self.skel, &self.cfg);
+        let refs = &self.refs;
+        let row = self
+            .rows
+            .reveal(&path, |p| refs.get(p).map_or(0, |r| doc.child_count(*r)))
+            .ok_or_else(|| "a cél nem jeleníthető meg".to_string())?;
+        // Az újonnan kinyitott, még növekvő nagy ősök számlálóját követni kell.
+        for i in 1..path.len() {
+            let p = path.get(..i).unwrap_or(&[]).to_vec();
+            if let Some(NodeRef::Big(b)) = self.refs.get(&p).copied()
+                && self.skel.container(b).is_some_and(|c| c.is_open())
+                && !self.growing.iter().any(|(gp, _)| *gp == p)
+            {
+                self.growing.push((p, b));
+            }
+        }
+        self.view.selected = Some(path);
+        self.view.top_row = row.saturating_sub(self.view.visible_rows / 2);
+        self.view.frac = 0.0;
+        self.version += 1;
+        Ok(())
+    }
+
+    fn parent_kind(&self, parent: NodeRef) -> ParentKind {
+        match parent {
+            NodeRef::Big(i) => match self.skel.container(i).map(|c| c.kind) {
+                Some(ContainerKind::Object) => ParentKind::Object,
+                Some(ContainerKind::Array) => ParentKind::Array,
+                _ => ParentKind::Root,
+            },
+            NodeRef::Small(s) => match usize::try_from(s)
+                .ok()
+                .and_then(|i| self.src.bytes().get(i))
+            {
+                Some(b'{') => ParentKind::Object,
+                _ => ParentKind::Array,
+            },
+        }
+    }
+
+    /// A `[top, top + n)` sorok adatai; egymás utáni testvéreket egyetlen `children` hívással kér le.
+    pub fn visible(&mut self, top: u64, n: u64) -> Vec<RowData> {
+        if let Some((t, c, v, rows)) = &self.cache
+            && *t == top
+            && *c == n
+            && *v == self.version
+        {
+            return rows.clone();
+        }
+        let total = self.rows.row_count();
+        let end = top.saturating_add(n).min(total);
+        let mut out: Vec<RowData> = Vec::with_capacity(usize::try_from(end - top).unwrap_or(0));
+        let mut r = top;
+        while r < end {
+            let Some(path) = self.rows.resolve(r) else {
+                break;
+            };
+            let Some((&ord, parent)) = path.split_last() else {
+                break;
+            };
+            let parent = parent.to_vec();
+            let Some(pref) = self.node_ref(&parent) else {
+                break;
+            };
+            // Hány egymást követő sor tartozik ugyanehhez a szülőhöz (kinyitott testvérig)?
+            let mut run = 1u64;
+            while r + run < end
+                && !self
+                    .rows
+                    .is_expanded(&[parent.as_slice(), &[ord + run - 1]].concat())
+            {
+                run += 1;
+            }
+            let kids = self
+                .doc()
+                .children(pref, ord, usize::try_from(run).unwrap_or(1));
+            if kids.is_empty() {
+                break;
+            }
+            let pk = self.parent_kind(pref);
+            for info in kids {
+                let mut p = parent.clone();
+                p.push(info.ordinal);
+                let expanded = self.rows.is_expanded(&p);
+                let growing = info
+                    .big
+                    .and_then(|b| self.skel.container(b))
+                    .is_some_and(|c| c.is_open());
+                if let Some(nr) = info.node_ref() {
+                    self.refs.entry(p.clone()).or_insert(nr);
+                }
+                out.push(RowData {
+                    path: p,
+                    info,
+                    parent: pk,
+                    expanded,
+                    growing,
+                });
+                r += 1;
+                if expanded {
+                    break; // a kinyitott testvér után új szülő-futam kezdődik
+                }
+            }
+        }
+        if !out.is_empty() && self.first_rows_after.is_none() {
+            self.first_rows_after = Some(self.opened_at.elapsed());
+        }
+        self.cache = Some((top, n, self.version, out.clone()));
+        out
+    }
+
+    /// A részfa nyers JSON-szövegének bájttartománya.
+    pub fn subtree_range(&self, info: &ChildInfo) -> (u64, u64) {
+        if let Some(c) = info.big.and_then(|b| self.skel.container(b)) {
+            return (c.start, c.end.min(self.src.len()));
+        }
+        if info.kind.is_container() {
+            let t = parse_value(
+                self.src.bytes(),
+                info.value,
+                self.cfg.window_budget(),
+                &NoBig,
+            );
+            return (info.value, t.end);
+        }
+        (info.value, info.value + info.n)
+    }
+
+    /// Érték szövegként: stringnél dekódolva, egyébként nyers JSON.
+    pub fn value_text(&self, info: &ChildInfo, limit: u64) -> Option<String> {
+        if info.kind == Kind::String {
+            let (s, _) = jv_core::text::decode_string(
+                self.src.bytes(),
+                info.value,
+                usize::try_from(limit).unwrap_or(usize::MAX),
+            );
+            return Some(s);
+        }
+        let (a, b) = self.subtree_range(info);
+        if b - a > limit {
+            return None;
+        }
+        let bytes = self
+            .src
+            .bytes()
+            .get(usize::try_from(a).ok()?..usize::try_from(b).ok()?)?;
+        Some(String::from_utf8_lossy(bytes).into_owned())
+    }
+
+    pub fn json_path(&self, path: &[u64]) -> Option<String> {
+        let doc = self.doc();
+        doc.resolve(path).map(|infos| doc.json_path(&infos))
+    }
+
+    pub fn info_at(&self, path: &[u64]) -> Option<ChildInfo> {
+        self.doc().resolve(path).and_then(|v| v.last().copied())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open_and_index(content: &str, name: &str) -> OpenDoc {
+        let dir = std::env::temp_dir().join(format!("jv-app-doc-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(name);
+        std::fs::write(&p, content).unwrap();
+        let mut d = OpenDoc::open(&p).unwrap();
+        let t = Instant::now();
+        while d.indexing() && t.elapsed() < Duration::from_secs(10) {
+            d.pump();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!d.indexing(), "az indexelés nem fejeződött be");
+        d
+    }
+
+    #[test]
+    fn auto_expand_visible_rows_and_jump() {
+        let mut s = String::from("{\"meta\":{\"v\":1},\"users\":[");
+        for i in 0..2000 {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push_str(&format!("{{\"id\":{i},\"email\":\"u{i}@x.hu\"}}"));
+        }
+        s.push_str("]}");
+        let mut d = open_and_index(&s, "a.json");
+        // gyökér ($) automatikusan kinyitva: $, meta, users
+        let rows = d.visible(0, 10);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2].info.n, 2000);
+        // ugrás egy találatra: csak az ősök nyílnak ki, a kijelölés a cél
+        let off = s.find("u1234@").unwrap() as u64;
+        d.view.visible_rows = 20;
+        d.jump_to_offset(off).unwrap();
+        let sel = d.view.selected.clone().unwrap();
+        assert_eq!(d.json_path(&sel).unwrap(), "$.users[1234].email");
+        assert_eq!(d.rows.expanded_count(), 3);
+        let row = d.rows.row_of(&sel).unwrap();
+        let vis = d.visible(row, 1);
+        assert_eq!(vis[0].path, sel);
+        // részfa-tartomány és érték-szöveg
+        let info = d.info_at(&sel[..sel.len() - 1]).unwrap();
+        assert_eq!(
+            d.value_text(&info, 1 << 20).unwrap(),
+            "{\"id\":1234,\"email\":\"u1234@x.hu\"}"
+        );
+    }
+
+    #[test]
+    fn ndjson_rows_are_lines() {
+        let s = "{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n";
+        let mut d = open_and_index(s, "b.jsonl");
+        assert_eq!(d.skel.format, Format::Ndjson);
+        assert_eq!(d.rows.row_count(), 3);
+        let rows = d.visible(0, 10);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1].parent, ParentKind::Root);
+        d.expand_all(&[1], 100, 5);
+        assert_eq!(d.rows.row_count(), 4);
+    }
+}

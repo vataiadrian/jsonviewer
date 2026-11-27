@@ -47,7 +47,9 @@ impl IndexConfig {
             line_stride: MIB as u64,
             max_errors: 1000,
             delta_bytes: 32 * MIB as u64,
-            in_flight: threads.min(8) + 2,
+            // A pipeline builder-korlátos (lásd ARCHITECTURE.md 9.), több chunk a levegőben
+            // csak RAM-ot fogyaszt, sebességet nem ad.
+            in_flight: threads.min(4) + 2,
         }
     }
 

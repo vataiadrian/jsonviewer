@@ -94,13 +94,15 @@ impl Skeleton {
         self.containers.first()
     }
 
-    /// A `start` offseten kezdődő nagy konténer indexe (bináris keresés).
+    /// A `start` offseten kezdődő nagy (valódi, nem virtuális gyökér) konténer indexe.
+    ///
+    /// A virtuális gyökér (0. index) kimarad: ha a fájl a 0. bájton `{`/`[`-mal kezdődik, a gyökér
+    /// és a top-level érték startja egybeesik, és a duplikált kulcsú bináris keresés bármelyiket
+    /// adhatná.
     pub fn big_at(&self, start: u64) -> Option<u32> {
-        let i = self
-            .containers
-            .binary_search_by_key(&start, |c| c.start)
-            .ok()?;
-        u32::try_from(i).ok()
+        let real = self.containers.get(1..)?;
+        let i = real.binary_search_by_key(&start, |c| c.start).ok()?;
+        u32::try_from(i + 1).ok()
     }
 
     pub fn container(&self, idx: u32) -> Option<&BigContainer> {

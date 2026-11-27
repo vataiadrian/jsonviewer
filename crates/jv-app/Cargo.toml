@@ -1,0 +1,32 @@
+[package]
+name = "jv-app"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "jsonviewer"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[features]
+default = ["glow"]
+glow = ["eframe/glow"]
+wgpu = ["eframe/wgpu"]
+
+[dependencies]
+jv-core = { path = "../jv-core" }
+eframe = { version = "0.37.0", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "persistence",
+    "wayland",
+    "x11",
+] }
+rfd = "0.18.0"
+crossbeam-channel = "0.5.17"
+memory-stats = "1.2.0"

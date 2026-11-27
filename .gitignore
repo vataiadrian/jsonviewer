@@ -10,7 +10,9 @@ perf.data*
 flamegraph.svg
 
 # Tesztadatok (nagy generált fájlok ne kerüljenek a repóba)
-/testdata/
+/testdata/*
+!/testdata/measure.ps1
+!/testdata/tiny.json
 *.big.json
 *.big.jsonl
 

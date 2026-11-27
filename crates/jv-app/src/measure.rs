@@ -1,0 +1,302 @@
+//! Mérőmód (`--measure out.json`): valódi ablakban, valódi fájlon végigjátszik egy forgatókönyvet
+//! (megnyitás → első sorok → teljes index → görgetés középre/végére → keresés + ugrás → képernyőkép),
+//! és a mért időket + RSS-t JSON-ba írja, majd bezárja az ablakot.
+
+use crate::app::App;
+use crate::util::encode_png;
+use crossbeam_channel::{Receiver, bounded};
+use eframe::egui;
+use std::fmt::Write as _;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    WaitRows,
+    WaitIndex,
+    ScrollMid,
+    ScrollEnd,
+    Search,
+    Shot,
+    Finish,
+    Closed,
+}
+
+pub struct Measure {
+    out: PathBuf,
+    search: Option<String>,
+    screenshot: Option<PathBuf>,
+    phase: Phase,
+    frames: u32,
+    phase_started: Instant,
+    kv: Vec<(String, String)>,
+    scroll_frames_ms: Vec<f64>,
+    shot_rx: Option<Receiver<Result<(), String>>>,
+}
+
+const MIB: f64 = 1024.0 * 1024.0;
+const TIMEOUT: Duration = Duration::from_secs(900);
+
+impl Measure {
+    pub fn new(out: PathBuf, search: Option<String>, screenshot: Option<PathBuf>) -> Self {
+        Self {
+            out,
+            search,
+            screenshot,
+            phase: Phase::WaitRows,
+            frames: 0,
+            phase_started: Instant::now(),
+            kv: Vec::new(),
+            scroll_frames_ms: Vec::new(),
+            shot_rx: None,
+        }
+    }
+
+    fn put(&mut self, k: &str, v: impl ToString) {
+        self.kv.push((k.to_owned(), v.to_string()));
+    }
+
+    fn put_str(&mut self, k: &str, v: &str) {
+        self.kv.push((
+            k.to_owned(),
+            format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\"")),
+        ));
+    }
+
+    fn put_mem(&mut self, app: &mut App, label: &str) {
+        if let Some((ws, private)) = app.sample_memory(true) {
+            self.put(
+                &format!("ws_{label}_mib"),
+                format!("{:.1}", ws as f64 / MIB),
+            );
+            self.put(
+                &format!("private_{label}_mib"),
+                format!("{:.1}", private as f64 / MIB),
+            );
+        }
+    }
+
+    fn go(&mut self, p: Phase) {
+        self.phase = p;
+        self.frames = 0;
+        self.phase_started = Instant::now();
+    }
+
+    pub fn step(&mut self, app: &mut App, ctx: &egui::Context) {
+        self.frames += 1;
+        app.sample_memory(true);
+        if self.phase_started.elapsed() > TIMEOUT && self.phase != Phase::Closed {
+            self.put_str("timeout_in_phase", &format!("{:?}", self.phase));
+            self.go(Phase::Finish);
+        }
+        match self.phase {
+            Phase::WaitRows => {
+                if app.error.is_some() || app.doc.is_none() {
+                    let e = app
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "nincs megnyitott fájl".into());
+                    self.put_str("error", &e);
+                    self.go(Phase::Finish);
+                    return;
+                }
+                let Some(d) = &app.doc else { return };
+                if let Some(t) = d.first_rows_after {
+                    let (len, fmt) = (d.src.len(), format!("{:?}", d.skel.format));
+                    self.put("file_bytes", len);
+                    self.put_str("format", &fmt);
+                    self.put(
+                        "process_to_first_frame_ms",
+                        app.first_frame_after.map_or(0, |t| t.as_millis()),
+                    );
+                    self.put("open_to_first_rows_ms", t.as_millis());
+                    self.put("process_to_first_rows_ms", app.t0.elapsed().as_millis());
+                    self.put_mem(app, "first_rows");
+                    self.go(Phase::WaitIndex);
+                }
+            }
+            Phase::WaitIndex => {
+                let Some(d) = &app.doc else { return };
+                if !d.indexing() {
+                    let idx_ms = d.indexed_after.map_or(0, |t| t.as_millis());
+                    let len = d.src.len();
+                    let cks: usize = d.skel.containers.iter().map(|c| c.checkpoints.len()).sum();
+                    let (errs, bigs, rows) = (
+                        d.skel.error_count,
+                        d.skel.containers.len(),
+                        d.rows.row_count(),
+                    );
+                    let root_children = d.skel.root().map_or(0, |r| r.child_count);
+                    let top_children = d.skel.containers.get(1).map_or(0, |c| c.child_count);
+                    let index_err = d.index_error.clone();
+                    self.put("index_total_ms", idx_ms);
+                    self.put(
+                        "index_mib_per_s",
+                        format!("{:.0}", len as f64 / MIB / (idx_ms.max(1) as f64 / 1000.0)),
+                    );
+                    self.put("parse_errors", errs);
+                    self.put("big_containers", bigs);
+                    self.put("checkpoints", cks);
+                    self.put("root_children", root_children);
+                    self.put("top_container_children", top_children);
+                    self.put("visible_row_count", rows);
+                    if let Some(e) = index_err {
+                        self.put_str("index_error", &e);
+                    }
+                    self.put_mem(app, "after_index");
+                    // A görgetési teszthez a legnagyobb látható konténert kinyitjuk (JSON: a `users`
+                    // tömb), különben csak néhány sor lenne és a mérés semmit sem mondana.
+                    if let Some(d) = &mut app.doc {
+                        let biggest = d
+                            .visible(0, 50)
+                            .into_iter()
+                            .filter(|r| r.info.kind.is_container() && !r.expanded)
+                            .max_by_key(|r| r.info.n);
+                        if let Some(r) = biggest.filter(|r| r.info.n > 1000) {
+                            d.expand(&r.path);
+                        }
+                        d.view.top_row = d.rows.row_count() / 2;
+                    }
+                    let rows_now = app.doc.as_ref().map_or(0, |d| d.rows.row_count());
+                    self.put("scroll_test_row_count", rows_now);
+                    self.go(Phase::ScrollMid);
+                }
+            }
+            Phase::ScrollMid => {
+                // Minden képkockán ~1000 sort ugrunk: a látható sorok cache-e sosem talál,
+                // így ez a legrosszabb eset (folyamatos gyors görgetés a fájl közepén).
+                if self.frames > 1 {
+                    self.scroll_frames_ms
+                        .push(app.last_frame_cpu.as_secs_f64() * 1000.0);
+                }
+                if let Some(d) = &mut app.doc {
+                    d.view.top_row = d.view.top_row.saturating_add(997);
+                }
+                if self.frames >= 120 {
+                    let mut v = self.scroll_frames_ms.clone();
+                    v.sort_by(f64::total_cmp);
+                    if !v.is_empty() {
+                        let avg = v.iter().sum::<f64>() / v.len() as f64;
+                        let p95 = v.get(v.len() * 95 / 100).copied().unwrap_or(0.0);
+                        let max = v.last().copied().unwrap_or(0.0);
+                        self.put("scroll_frames", v.len());
+                        self.put("scroll_frame_cpu_avg_ms", format!("{avg:.2}"));
+                        self.put("scroll_frame_cpu_p95_ms", format!("{p95:.2}"));
+                        self.put("scroll_frame_cpu_max_ms", format!("{max:.2}"));
+                    }
+                    self.put_mem(app, "after_scroll");
+                    if let Some(d) = &mut app.doc {
+                        d.view.top_row = u64::MAX;
+                    }
+                    self.go(Phase::ScrollEnd);
+                }
+            }
+            Phase::ScrollEnd => {
+                if self.frames == 3 {
+                    self.put(
+                        "end_frame_cpu_ms",
+                        format!("{:.2}", app.last_frame_cpu.as_secs_f64() * 1000.0),
+                    );
+                }
+                if self.frames >= 5 {
+                    if let Some(d) = &mut app.doc {
+                        d.view.top_row = 0;
+                        d.view.frac = 0.0;
+                    }
+                    self.go(Phase::Search);
+                }
+            }
+            Phase::Search => {
+                let Some(term) = self.search.clone() else {
+                    self.go(Phase::Shot);
+                    return;
+                };
+                if self.frames == 1 {
+                    app.search.open = true;
+                    app.search.text = term.clone();
+                    app.start_search();
+                    return;
+                }
+                if app.search.done {
+                    let first = app
+                        .search
+                        .first_hit_after
+                        .map_or(-1, |t| t.as_millis() as i64);
+                    let total = app.search.elapsed.map_or(0, |t| t.as_millis());
+                    let hits = app.search.total;
+                    let stored = app.search.hits.len();
+                    self.put_str("search_term", &term);
+                    self.put("search_first_hit_ms", first);
+                    self.put("search_total_ms", total);
+                    self.put("search_hits", hits);
+                    // Ugrás a középső tárolt találatra: csak az ősei nyílnak ki.
+                    if stored > 0 {
+                        let t = Instant::now();
+                        app.goto_hit(stored / 2);
+                        self.put(
+                            "jump_to_hit_ms",
+                            format!("{:.2}", t.elapsed().as_secs_f64() * 1000.0),
+                        );
+                        let path = app
+                            .doc
+                            .as_ref()
+                            .and_then(|d| d.view.selected.as_ref().and_then(|p| d.json_path(p)));
+                        if let Some(p) = path {
+                            self.put_str("jumped_to_path", &p);
+                        }
+                        if let Some(m) = app.search.message.clone() {
+                            self.put_str("jump_message", &m);
+                        }
+                    }
+                    self.put_mem(app, "after_search");
+                    self.go(Phase::Shot);
+                }
+            }
+            Phase::Shot => {
+                let Some(path) = self.screenshot.clone() else {
+                    self.go(Phase::Finish);
+                    return;
+                };
+                if self.frames == 3 {
+                    let (tx, rx) = bounded(1);
+                    ctx.request_screenshot(move |img| {
+                        let [w, h] = img.size;
+                        let rgba: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
+                        let png = encode_png(
+                            u32::try_from(w).unwrap_or(0),
+                            u32::try_from(h).unwrap_or(0),
+                            &rgba,
+                        );
+                        let _ = tx.send(std::fs::write(&path, png).map_err(|e| e.to_string()));
+                    });
+                    self.shot_rx = Some(rx);
+                }
+                if let Some(rx) = &self.shot_rx {
+                    if let Ok(r) = rx.try_recv() {
+                        if let Err(e) = r {
+                            self.put_str("screenshot_error", &e);
+                        }
+                        self.go(Phase::Finish);
+                    } else if self.frames > 300 {
+                        self.put_str("screenshot_error", "időtúllépés");
+                        self.go(Phase::Finish);
+                    }
+                }
+            }
+            Phase::Finish => {
+                self.put_mem(app, "final");
+                self.put("ws_peak_mib", format!("{:.1}", app.peak_ws() as f64 / MIB));
+                let mut json = String::from("{\n");
+                for (i, (k, v)) in self.kv.iter().enumerate() {
+                    let comma = if i + 1 < self.kv.len() { "," } else { "" };
+                    let _ = writeln!(json, "  \"{k}\": {v}{comma}");
+                }
+                json.push_str("}\n");
+                let _ = std::fs::write(&self.out, json);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                self.go(Phase::Closed);
+            }
+            Phase::Closed => {}
+        }
+    }
+}

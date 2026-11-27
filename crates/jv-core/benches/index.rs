@@ -23,7 +23,7 @@ fn gen_json(target: usize) -> Vec<u8> {
         }
         s.push_str(&format!(
             "{{\"id\":{i},\"name\":\"Felhasználó \\\"{i}\\\"\",\"email\":\"u{i}@pelda.hu\",\"active\":{},\"score\":{}.25,\"tags\":[\"a\",\"b\",null],\"addr\":{{\"city\":\"Győr\",\"zip\":\"{:04}\"}}}}",
-            i % 2 == 0,
+            i.is_multiple_of(2),
             i % 1000,
             i % 10000
         ));
@@ -108,7 +108,14 @@ fn stage_benches(c: &mut Criterion) {
         g.bench_function("index_stream_parallel", |b| {
             let cancel = AtomicBool::new(false);
             b.iter(|| {
-                let s = index_stream(std::io::Cursor::new(&data[..]), data.len() as u64, &cfg, &cancel, |_| {}).unwrap();
+                let s = index_stream(
+                    std::io::Cursor::new(&data[..]),
+                    data.len() as u64,
+                    &cfg,
+                    &cancel,
+                    |_| {},
+                )
+                .unwrap();
                 black_box(s.containers.len())
             })
         });
@@ -134,7 +141,10 @@ fn nav_benches(c: &mut Criterion) {
     let cfg = IndexConfig::new(Format::Json);
     let skel = index_slice(&data, &cfg).unwrap();
     let doc = Doc::new(&data, &skel, &cfg);
-    let users = doc.child(doc.root(), 0).and_then(|r| doc.children(r.node_ref().unwrap(), 1, 1).pop()).unwrap();
+    let users = doc
+        .child(doc.root(), 0)
+        .and_then(|r| doc.children(r.node_ref().unwrap(), 1, 1).pop())
+        .unwrap();
     let users_ref = users.node_ref().unwrap();
     let n = doc.child_count(users_ref);
     let mut g = c.benchmark_group("nav");
@@ -146,10 +156,18 @@ fn nav_benches(c: &mut Criterion) {
         });
     }
     let hit = memchr::memmem::find(&data[data.len() / 2..], b"@pelda.hu").unwrap() + data.len() / 2;
-    g.bench_function("locate_mid_file", |b| b.iter(|| black_box(doc.locate(hit as u64).len())));
+    g.bench_function("locate_mid_file", |b| {
+        b.iter(|| black_box(doc.locate(hit as u64).len()))
+    });
     let obj = doc.child(users_ref, n / 2).unwrap();
     g.bench_function("parse_value_small_object", |b| {
-        b.iter(|| black_box(parse_value(&data, obj.value, cfg.window_budget(), &NoBig).nodes.len()))
+        b.iter(|| {
+            black_box(
+                parse_value(&data, obj.value, cfg.window_budget(), &NoBig)
+                    .nodes
+                    .len(),
+            )
+        })
     });
     g.finish();
 }
@@ -158,5 +176,7 @@ criterion_group!(benches, stage_benches, nav_benches);
 
 fn main() {
     benches();
-    criterion::Criterion::default().configure_from_args().final_summary();
+    criterion::Criterion::default()
+        .configure_from_args()
+        .final_summary();
 }

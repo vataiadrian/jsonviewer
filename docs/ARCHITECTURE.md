@@ -399,3 +399,52 @@ de a szekvenciális stage 2 nem. NVMe-n (3+ GB/s) ez 50 GB-ra ~100 s indexelést
 lépés a párhuzamos stage 2: NDJSON-ban soronkénti (chunk-lokális builder + sorrendi összefűzés),
 JSON-ban chunk-lokális részleges konténer-rekordokkal (4. eredeti terve). A UI-t ez nem blokkolja,
 a görgetés az indexelés alatt is működik.
+
+## 10. 3. fázis: egui UI — megvalósítás és mért eredmények
+
+**Felépítés (`crates/jv-app`):**
+- `doc.rs` — `OpenDoc`: mmap + delta-alapú skeleton + `RowModel` + útvonal→`NodeRef` cache. A látható
+  sorokat szülőnként egyetlen `children()` hívással kéri le, és csak akkor számolja újra, ha a
+  pozíció vagy a modell verziója változott.
+- `tree.rs` — **saját virtualizált lista** `u64` sorindexszel. Szándékosan nem `ScrollArea::show_rows`:
+  f32 tartalommagassággal 100 M sor × 20 px ≈ 2·10⁹ px, ahol az f32 felbontása ~128 px. Saját görgetősáv,
+  egérgörgő, billentyűk (↑↓, PgUp/PgDn, Home/End, ←→ nyit/zár/szülő, Enter, Ctrl+C), helyi menü.
+- `app.rs` — eszköztár, `Ctrl/Cmd+F` keresősáv (Enter/F3: következő, Shift+Enter: előző), állapotsor
+  (fájl, méret, formátum, elemszám, index-progress, hibák + ugrás az elsőre, indulási idő, képkocka-CPU,
+  RAM: working set/RSS + csúcs + privát), drag & drop, sötét/világos téma (perzisztálva).
+- **Háttérkeresés** (`jv_core::search`): saját szál, szekvenciális `read` 16 MiB-os blokkokban,
+  blokkon belül rayon-párhuzamos aho-corasick, átfedéssel a határokon. Az UI szál csak `try_recv`-vel
+  veszi át a találatokat (nem blokkol); az első találatra automatikusan ráugrik. 10 000 offset tárolva,
+  a darabszám tovább fut. Tétlenül 0 % CPU (repaint csak háttérmunka alatt, 20 Hz).
+- `measure.rs` — `--measure out.json [--search X] [--screenshot kép.png]`: valódi ablakban végigjátszik
+  egy forgatókönyvet és JSON-ba írja a mért értékeket. Futtatás: `testdata/measure.ps1`.
+
+**Mért eredmények** (release, Windows 11, glow; a fájlokat a generálás után közvetlenül mértük, tehát
+az OS page cache-ében voltak — hideg lemezről az indexelés és a keresés I/O-korlátos lesz):
+
+| | tiny (31 B) | JSON 1 GiB | NDJSON 1 GiB | JSON 5 GiB |
+|---|---|---|---|---|
+| Folyamatindítás → első képkocka | 110 ms | 111 ms | 108 ms | 110 ms |
+| Megnyitás → első sorok | 47 ms | 48 ms | 50 ms | 50 ms |
+| Teljes index | — | 1,67 s (613 MiB/s) | 1,33 s (773 MiB/s) | 8,05 s (636 MiB/s) |
+| Görgetés (képkocka-CPU, átl. / p95) | 0,10 / 0,19 ms | 0,47 / 0,56 ms | 0,46 / 0,54 ms | 0,48 / 0,59 ms |
+| Keresés: első találat / teljes | 16 ms / 1 ms | 133 / 254 ms | 133 / 242 ms | 16 / 1162 ms (3,58 M találat) |
+| Ugrás találatra (locate + reveal) | <0,01 ms | 0,62 ms | 0,57 ms | 0,87 ms |
+| Working set index után | 83 MiB | 90 MiB | 92 MiB | 92 MiB |
+| Privát memória index után | 99 MiB | 102 MiB | 103 MiB | 108 MiB |
+| Working set csúcs (indexelés alatt) | 92 MiB | 140 MiB | 137 MiB | 143 MiB |
+
+Értelmezés:
+- **Alapvonal ≈ 83 MiB working set / 99 MiB privát** — ennyi egy üres egui + glow + GPU-driver
+  folyamat ezen a gépen. Az 5 GiB-os fájl ehhez index után **+9 MiB**-ot ad (0,17 %).
+- Az indexelés alatti +50 MiB a pipeline buffer-poolja (`in_flight` = min(szál, 4) + 2 chunk + tokenek);
+  a vége után felszabadul.
+- A görgetés legrosszabb esete (minden képkockán ~1000 sor ugrás, cache-találat nélkül) 0,6 ms CPU —
+  a 16,7 ms-os 60 FPS-keretnek ~4 %-a.
+- A working set a mmap-elt fájl éppen érintett lapjait is tartalmazza (megosztott, az OS visszaveheti);
+  az állapotsor ezért a privát memóriát is mutatja.
+
+**Ismert korlátok:** a kis/nagybetű-érzéketlen keresés csak ASCII-re érvényes; a még nem indexelt
+részre eső találatra ugrás „még nem indexelt” üzenetet ad (az indexelés végén működik); az egui
+alapfontjaiban nincsenek emoji-ikonok, ezért a gombok szövegesek. A Stage 2 párhuzamosítása a
+4. fázis (opcionális gyorsítás).

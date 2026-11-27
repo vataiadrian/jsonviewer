@@ -235,6 +235,26 @@ fn parallel_stream_equals_sequential_on_large_input() {
 }
 
 #[test]
+fn big_at_never_returns_virtual_root() {
+    // A top-level objektum a 0. bájton kezdődik, akárcsak a virtuális gyökér.
+    let mut doc = String::from("{\"a\":[");
+    for i in 0..100 {
+        if i > 0 {
+            doc.push(',');
+        }
+        doc.push_str(&i.to_string());
+    }
+    doc.push_str("]}");
+    let cfg = small_cfg(Format::Json, 64);
+    let skel = index_slice(doc.as_bytes(), &cfg).unwrap();
+    assert_eq!(skel.containers[1].start, 0);
+    assert_eq!(skel.big_at(0), Some(1));
+    // Kis top-level érték 0-n: nincs valódi nagy konténer ott.
+    let small = index_slice(b"{\"x\":1}", &cfg).unwrap();
+    assert_eq!(small.big_at(0), None);
+}
+
+#[test]
 fn cancel_stops_indexing() {
     let doc = vec![b' '; 1 << 20];
     let cfg = small_cfg(Format::Json, 1024);
