@@ -21,6 +21,15 @@ pub struct Checkpoint {
     pub ordinal: u64,
 }
 
+/// Sorszám-jelölő: az `offset` előtt `newlines_before` darab `\n` van. Explicit (offset, darab)
+/// pár — a tömbindexben implicit stride-kulcs egy hosszváltoztató mentés utáni átbázisolást nem
+/// élne túl (EDITING-PLAN §3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LineMark {
+    pub offset: u64,
+    pub newlines_before: u64,
+}
+
 /// Nagy (span >= T) konténer. A vektorban pre-order sorrendben (start szerint rendezve) állnak.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BigContainer {
@@ -66,8 +75,8 @@ pub struct Skeleton {
     pub format: Format,
     pub file_len: u64,
     pub containers: Vec<BigContainer>,
-    /// `line_table[i]` = `\n` darabszám a `[0, i * line_stride)` tartományban.
-    pub line_table: Vec<u64>,
+    /// Offset szerint növekvő jelölők (indexeléskor `line_stride`-onként).
+    pub line_table: Vec<LineMark>,
     pub line_stride: u64,
     pub errors: Vec<ParseError>,
     pub error_count: u64,
@@ -118,9 +127,12 @@ impl Skeleton {
         if self.line_stride == 0 {
             return None;
         }
-        let block = offset / self.line_stride;
-        let base_count = *self.line_table.get(usize::try_from(block).ok()?)?;
-        let from = block * self.line_stride;
+        let i = self
+            .line_table
+            .partition_point(|m| m.offset <= offset)
+            .checked_sub(1)?;
+        let mark = self.line_table.get(i)?;
+        let (from, base_count) = (mark.offset, mark.newlines_before);
         let to = offset.min(src.len());
         let w = src.window(from, usize::try_from(to.saturating_sub(from)).ok()?);
         let bytes = w.bytes();
@@ -154,7 +166,7 @@ pub struct SkeletonDelta {
     pub updates: Vec<ContainerUpdate>,
     pub new_errors: Vec<ParseError>,
     pub error_count: u64,
-    pub new_lines: Vec<u64>,
+    pub new_lines: Vec<LineMark>,
     pub indexed_until: u64,
     pub complete: bool,
 }

@@ -218,3 +218,37 @@ proptest! {
         prop_assert!(t.nodes.iter().all(|n| n.skip >= 1));
     }
 }
+
+/// E0 nyitott kérdés: a testvér-parse indítható-e közvetlenül a nyitó zárójel után (törölt 0. gyerek
+/// checkpointja helyett), illetve helyben, szóközzel „törölt” elemek / NDJSON-sorok után.
+#[test]
+fn siblings_can_start_right_after_open_bracket_and_over_blanked_members() {
+    let cases: &[(&[u8], Context, usize)] = &[
+        (b"{   \"b\":1, \"c\":2}", Context::Object, 2),
+        (b"{      \"b\":2}", Context::Object, 1), // `"a":1,` szóközzel felülírva
+        (b"[    ]", Context::Array, 0),
+        (b"[\n    \n  2, 3\n]", Context::Array, 2),
+        (
+            b"{\"a\":1}\n        {\"c\":3}\n",
+            Context::Root { ndjson: true },
+            2,
+        ), // törölt sor + LF
+    ];
+    for &(src, ctx, n) in cases {
+        let start = u64::from(!matches!(ctx, Context::Root { .. }));
+        let t = parse_siblings(src, start, ctx, u64::MAX, BIG_BUDGET, &NoBig);
+        assert_eq!(t.top_level().count(), n, "{}", String::from_utf8_lossy(src));
+        assert_eq!(t.stop, Stop::Complete);
+        assert_eq!(t.error, None, "{}", String::from_utf8_lossy(src));
+    }
+    // Vesszőről indulva viszont hibát jelez: a fordítási réteg sosem indíthat elválasztóról.
+    let t = parse_siblings(
+        &b"[1 , 2]"[..],
+        3,
+        Context::Array,
+        u64::MAX,
+        BIG_BUDGET,
+        &NoBig,
+    );
+    assert!(t.error.is_some());
+}

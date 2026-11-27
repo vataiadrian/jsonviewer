@@ -1,0 +1,561 @@
+//! Szerkesztés az appban (E1): sidecar-munkamenet, műveletek, undo/redo, sor-modell igazítás.
+//!
+//! Életciklus (EDITING-PLAN §5 + a jóváhagyás kiegészítései):
+//! - a sidecar és a `BaseGuard` az első érvényes commitnál jön létre;
+//! - minden commit / undo / redo azonnal a naplóba kerül (`write`; a `Ctrl+S` flush-öl);
+//! - ha a módosítások elfogynak (mindent visszavontak, vagy „Sidecar elvetése”), a sidecar
+//!   törlődik, és a zár AZONNAL elenged.
+
+use crate::doc::OpenDoc;
+use jv_core::edit::guard::{BaseGuard, GuardError};
+use jv_core::edit::map::RowSplice;
+use jv_core::edit::ops::{Op, Outcome};
+use jv_core::edit::sidecar::{self, Fingerprint, Header, SidecarWriter};
+use jv_core::nav::NodeRef;
+use std::fs::File;
+use std::path::PathBuf;
+
+/// Megnyitáskor talált, de NEM alkalmazható sidecar (az alapfájl azóta megváltozott).
+#[derive(Clone, Debug)]
+pub struct SidecarConflict {
+    pub path: PathBuf,
+    pub reason: String,
+}
+
+#[derive(Default)]
+pub struct EditState {
+    writer: Option<SidecarWriter>,
+    guard: Option<BaseGuard>,
+    /// Az alapfájl ujjlenyomata a megnyitáskor (a sidecar-fejlécbe kerül).
+    base: Option<Fingerprint>,
+    pub conflict: Option<SidecarConflict>,
+    /// A zár nem szerezhető meg (más program írásra tartja) — a sidecar ettől még működik.
+    pub guard_error: Option<String>,
+    /// Megnyitáskor a sidecarból visszaállított módosítások száma (és a csonkolt farok).
+    pub loaded: Option<(usize, bool)>,
+}
+
+impl Drop for EditState {
+    fn drop(&mut self) {
+        // Bezáráskor a napló tartós legyen (áramkimaradás ellen is).
+        if let Some(w) = &self.writer {
+            let _ = w.sync();
+        }
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl EditState {
+    pub fn active(&self) -> bool {
+        self.writer.is_some()
+    }
+
+    pub fn sidecar_path(&self) -> Option<&std::path::Path> {
+        self.writer.as_ref().map(|w| w.path())
+    }
+
+    pub fn locked(&self) -> bool {
+        self.guard.is_some()
+    }
+}
+
+impl OpenDoc {
+    fn fingerprint(&mut self) -> std::io::Result<Fingerprint> {
+        if let Some(f) = &self.edit.base {
+            return Ok(f.clone());
+        }
+        let f = Fingerprint::of(&File::open(&self.path)?)?;
+        self.edit.base = Some(f.clone());
+        Ok(f)
+    }
+
+    fn acquire_guard(&mut self) {
+        if self.edit.guard.is_some() {
+            return;
+        }
+        match BaseGuard::acquire(&self.path) {
+            Ok(g) => {
+                self.edit.guard = Some(g);
+                self.edit.guard_error = None;
+            }
+            Err(e @ GuardError::Busy) => self.edit.guard_error = Some(e.to_string()),
+            Err(e) => self.edit.guard_error = Some(format!("a fájl nem zárolható: {e}")),
+        }
+    }
+
+    /// Megnyitáskor: meglévő sidecar keresése, ellenőrzése és újrajátszása.
+    pub(crate) fn load_sidecar(&mut self) {
+        // Csak metaadat a kereséshez; a tartalmi mintákat (64 × 4 KiB olvasás) csak akkor
+        // vesszük, ha tényleg van sidecar — a megnyitási út nem lassul.
+        let Ok(quick) = File::open(&self.path).and_then(|f| Fingerprint::quick(&f)) else {
+            return;
+        };
+        let Some(path) = sidecar::find(&self.path, &quick) else {
+            return;
+        };
+        let Ok(fp) = self.fingerprint() else { return };
+        let loaded = match sidecar::read(&path) {
+            Ok(Some(l)) => l,
+            Ok(None) => {
+                self.edit.conflict = Some(SidecarConflict {
+                    path,
+                    reason: "a sidecar fejléce sérült vagy ismeretlen formátumú".into(),
+                });
+                return;
+            }
+            Err(e) => {
+                self.edit.conflict = Some(SidecarConflict {
+                    path,
+                    reason: format!("a sidecar nem olvasható: {e}"),
+                });
+                return;
+            }
+        };
+        if loaded.header.base != fp || loaded.header.format != self.cfg.format {
+            self.edit.conflict = Some(SidecarConflict {
+                path,
+                reason: "a .json megváltozott a sidecar létrehozása óta — a módosítások nem \
+                         alkalmazhatók rá biztonságosan"
+                    .into(),
+            });
+            return;
+        }
+        let (n, err) = sidecar::replay(&mut self.src.map, &loaded.records);
+        let torn = loaded.torn || err.is_some();
+        if self.src.map.pending() == 0 {
+            // Minden visszavonva: nincs mit őrizni.
+            let _ = std::fs::remove_file(&path);
+            return;
+        }
+        let add_logged = self.src.map.add.len() as u64;
+        match SidecarWriter::resume(&path, sidecar::end_of(&loaded, n), add_logged) {
+            Ok(w) => self.edit.writer = Some(w),
+            Err(e) => {
+                self.src.map.reset();
+                self.edit.conflict = Some(SidecarConflict {
+                    path,
+                    reason: format!("a sidecar nem írható: {e}"),
+                });
+                return;
+            }
+        }
+        self.acquire_guard();
+        self.edit.loaded = Some((self.src.map.pending(), torn));
+        self.after_edit(None);
+    }
+
+    /// Új sidecar a jelenlegi állapottal (első commit, vagy a teljes visszavonás utáni redo).
+    fn open_session(&mut self) -> Result<(), String> {
+        if self.edit.writer.is_some() {
+            return Ok(());
+        }
+        let fp = self
+            .fingerprint()
+            .map_err(|e| format!("az alapfájl nem olvasható: {e}"))?;
+        let header = Header {
+            seq: 1,
+            flags: 0,
+            format: self.cfg.format,
+            base: fp,
+        };
+        let w = sidecar::create_for(&self.path, &header)
+            .map_err(|e| format!("a sidecar nem hozható létre: {e}"))?;
+        self.edit.writer = Some(w);
+        self.acquire_guard();
+        Ok(())
+    }
+
+    /// A sidecar törlése és a zár elengedése (nincs több függő módosítás).
+    fn close_session(&mut self) {
+        if let Some(w) = self.edit.writer.take() {
+            let _ = w.delete();
+        }
+        self.edit.guard = None;
+        self.edit.guard_error = None;
+    }
+
+    fn apply_rows(&mut self, r: &RowSplice) {
+        if let Some(p) = &r.collapse {
+            self.rows.collapse(p);
+        }
+        self.rows
+            .splice_children(&r.parent, r.at, r.removed, r.inserted);
+        // A növekvő nagy konténerek útvonalai ugyanígy csúsznak.
+        let d = r.parent.len();
+        self.growing.retain_mut(|(p, _)| {
+            if p.len() <= d || !p.starts_with(&r.parent) {
+                return true;
+            }
+            let Some(o) = p.get_mut(d) else { return true };
+            if *o >= r.at && *o < r.at + r.removed {
+                return false;
+            }
+            if *o >= r.at + r.removed {
+                *o = *o - r.removed + r.inserted;
+            }
+            true
+        });
+    }
+
+    /// Minden szerkesztés után: az offset-függő cache-ek eldobása, a gyökér-gyerekszám frissítése.
+    fn after_edit(&mut self, rows: Option<&RowSplice>) {
+        if let Some(r) = rows {
+            self.apply_rows(r);
+        }
+        self.refs.clear();
+        self.refs.insert(Vec::new(), NodeRef::Big(0));
+        let root_n = self.ix().root_children();
+        self.rows.set_count(&[], root_n);
+        self.restore = None;
+        self.version += 1;
+    }
+
+    /// Egy szerkesztési művelet végrehajtása és naplózása.
+    pub fn commit(&mut self, op: &Op) -> Result<Outcome, String> {
+        if self.edit.conflict.is_some() {
+            return Err("előbb dönts a nem alkalmazható sidecarról".into());
+        }
+        let out = self.src.edit(&self.skel, &self.cfg, op)?;
+        if let Err(e) = self.open_session() {
+            self.src.map.undo();
+            self.src.map.forget_redo();
+            return Err(e);
+        }
+        let logged = match (self.edit.writer.as_mut(), self.src.map.applied().last()) {
+            (Some(w), Some(t)) => w.log_txn(&self.src.map.add, t),
+            _ => Ok(()),
+        };
+        if let Err(e) = logged {
+            self.src.map.undo();
+            self.src.map.forget_redo();
+            return Err(format!("a sidecar nem írható: {e}"));
+        }
+        self.after_edit(Some(&out.rows));
+        self.view.selected = Some(out.select.clone());
+        Ok(out)
+    }
+
+    /// Visszavonás. `Some(címke)`, ha volt mit.
+    pub fn undo_edit(&mut self) -> Option<String> {
+        let label = self.src.map.last_label().map(str::to_owned)?;
+        let seq = self.src.map.applied().last().map(|t| t.seq)?;
+        let rows = self.src.undo()?;
+        if let Some(w) = self.edit.writer.as_mut() {
+            let _ = w.log_undo(seq);
+        }
+        if self.src.map.pending() == 0 {
+            self.close_session();
+        }
+        self.after_edit(Some(&rows));
+        Some(label)
+    }
+
+    /// Újra végrehajtás. `Some(címke)`, ha volt mit.
+    pub fn redo_edit(&mut self) -> Option<String> {
+        let fresh = self.edit.writer.is_none();
+        let rows = self.src.redo()?;
+        let t = self.src.map.applied().last().cloned()?;
+        if fresh {
+            // A sidecar a teljes visszavonáskor törlődött: újra létrehozzuk ezzel a tranzakcióval.
+            if self.open_session().is_ok()
+                && let Some(w) = self.edit.writer.as_mut()
+            {
+                let _ = w.log_txn(&self.src.map.add, &t);
+            }
+        } else if let Some(w) = self.edit.writer.as_mut() {
+            let _ = w.log_redo(t.seq);
+        }
+        self.after_edit(Some(&rows));
+        Some(t.label)
+    }
+
+    /// Ctrl+S: a sidecar tartóssá tétele (`FlushFileBuffers`).
+    pub fn flush_sidecar(&self) -> Result<bool, String> {
+        match &self.edit.writer {
+            Some(w) => w.sync().map(|()| true).map_err(|e| e.to_string()),
+            None => Ok(false),
+        }
+    }
+
+    /// „Sidecar elvetése”: minden nem véglegesített módosítás eldobása, a zár elengedése.
+    /// Ütközésnél a nem alkalmazható sidecart `.jvedit.bak` néven félreteszi.
+    pub fn discard_sidecar(&mut self) -> Result<(), String> {
+        if let Some(c) = self.edit.conflict.take() {
+            let mut bak = c.path.as_os_str().to_owned();
+            bak.push(".bak");
+            std::fs::rename(&c.path, &bak).map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+        self.close_session();
+        self.src.map.reset();
+        self.edit.loaded = None;
+        self.after_edit(None);
+        Ok(())
+    }
+
+    /// Szerkeszthető-e most egy érték (az indexelés nem fogja, nincs feloldatlan ütközés).
+    pub fn edit_blocker(&self) -> Option<&'static str> {
+        if self.edit.conflict.is_some() {
+            return Some("a fájlhoz tartozó sidecar nem alkalmazható — előbb dönts róla");
+        }
+        if self.content != jv_core::source::Content::Text {
+            return Some("nem szöveges fájl");
+        }
+        None
+    }
+}
+
+/// `--export`: a fájl + a hozzá tartozó (érvényes) sidecar logikai tartalmának kiírása fájlba
+/// (`.tmp` → rename) vagy `-` esetén stdoutra. GUI nélkül, pread módban.
+pub fn export_cli(file: &std::path::Path, out: &std::ffi::OsStr) -> Result<u64, String> {
+    use jv_core::edit::EditedSource;
+    use jv_core::source::{Mode, Source};
+    let base = Source::open(file, Mode::Pread).map_err(|e| e.to_string())?;
+    let mut src = EditedSource::new(base);
+    let fp = Fingerprint::of(&File::open(file).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    if let Some(path) = sidecar::find(file, &fp) {
+        let l = sidecar::read(&path)
+            .map_err(|e| e.to_string())?
+            .ok_or("a sidecar fejléce sérült")?;
+        if l.header.base != fp {
+            return Err(format!(
+                "a .json megváltozott a sidecar ({}) óta — nem alkalmazható",
+                path.display()
+            ));
+        }
+        if let (_, Some(e)) = sidecar::replay(&mut src.map, &l.records) {
+            return Err(format!("a sidecar nem játszható vissza: {e}"));
+        }
+    }
+    let reader = src.reader(file).map_err(|e| e.to_string())?;
+    if out == "-" {
+        let stdout = std::io::stdout();
+        let mut lock = stdout.lock();
+        jv_core::edit::reader::pipe(reader, &mut lock).map_err(|e| e.to_string())
+    } else {
+        let target = std::path::Path::new(out);
+        if std::fs::canonicalize(target).ok() == std::fs::canonicalize(file).ok() {
+            return Err("az eredeti fájlra nem exportálhatsz".into());
+        }
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        jv_core::edit::reader::export(reader, target, &cancel, |_| {}).map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jv_core::edit::ops::Op;
+    use jv_core::source::Mode;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    fn dir() -> PathBuf {
+        let d = std::env::temp_dir().join(format!("jv-app-edit-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn open(p: &std::path::Path, mode: Mode) -> OpenDoc {
+        let mut d = OpenDoc::open(p, mode, Arc::new(|| {})).unwrap();
+        let t = Instant::now();
+        while d.indexing() && t.elapsed() < Duration::from_secs(10) {
+            d.pump();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        d
+    }
+
+    fn users(n: usize) -> String {
+        let mut s = String::from("{\"meta\":{\"v\":1},\"users\":[\n");
+        for i in 0..n {
+            if i > 0 {
+                s.push_str(",\n");
+            }
+            s.push_str(&format!("  {{\"id\": {i}, \"email\": \"u{i}@x.hu\"}}"));
+        }
+        s.push_str("\n]}");
+        s
+    }
+
+    fn text_at(d: &OpenDoc, path: &[u64]) -> String {
+        let info = d.info_at(path).unwrap();
+        d.value_text(&info, 1 << 20).unwrap()
+    }
+
+    #[cfg(windows)]
+    fn foreign_write_blocked(p: &std::path::Path) -> bool {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(p)
+            .is_err_and(|e| e.raw_os_error() == Some(32))
+    }
+
+    #[test]
+    fn sidecar_lifecycle_lock_release_and_replay() {
+        for mode in [Mode::Mmap, Mode::Pread] {
+            let p = dir().join(format!("life-{mode:?}.json"));
+            let original = users(20_000); // ~0,8 MiB: a users nagy konténer
+            std::fs::write(&p, &original).unwrap();
+            let side = sidecar::beside(&p);
+            let _ = std::fs::remove_file(&side);
+
+            // Olvasó mód: nincs sidecar, nincs zár.
+            let mut d = open(&p, mode);
+            assert!(!d.edit.active() && !d.edit.locked());
+            #[cfg(windows)]
+            assert!(!foreign_write_blocked(&p));
+
+            // Első szerkesztés: sidecar + zár.
+            let out = d
+                .commit(&Op::Replace {
+                    path: vec![0, 1, 7, 1],
+                    value: "\"uj@x.hu\"".into(),
+                })
+                .unwrap();
+            assert_eq!(out.label, "$.users[7].email átírva");
+            assert_eq!(text_at(&d, &[0, 1, 7, 1]), "uj@x.hu");
+            assert!(side.is_file() && d.edit.locked());
+            #[cfg(windows)]
+            assert!(foreign_write_blocked(&p));
+            // Beszúrás a nagy tömb elejére: a régi 7. most a 8.
+            d.commit(&Op::Insert {
+                parent: vec![0, 1],
+                at: 0,
+                key: None,
+                value: "{\"id\": -1}".into(),
+            })
+            .unwrap();
+            assert_eq!(text_at(&d, &[0, 1, 8, 1]), "uj@x.hu");
+            assert_eq!(d.info_at(&[0, 1]).unwrap().n, 20_001);
+            assert_eq!(
+                std::fs::read_to_string(&p).unwrap(),
+                original,
+                "a .json érintetlen"
+            );
+
+            // Mindent visszavonva: a sidecar törlődik, a zár AZONNAL elenged.
+            assert!(d.undo_edit().is_some());
+            assert!(d.undo_edit().is_some());
+            assert!(!side.exists() && !d.edit.locked());
+            #[cfg(windows)]
+            assert!(!foreign_write_blocked(&p));
+            assert_eq!(text_at(&d, &[0, 1, 7, 1]), "u7@x.hu");
+
+            // Redo: a sidecar újra létrejön; újranyitva visszajátszódik.
+            assert!(d.redo_edit().is_some());
+            assert!(side.is_file() && d.edit.locked());
+            d.flush_sidecar().unwrap();
+            drop(d);
+            #[cfg(windows)]
+            assert!(
+                !foreign_write_blocked(&p),
+                "a doc eldobása elengedi a zárat"
+            );
+            let mut d = open(&p, mode);
+            assert_eq!(d.edit.loaded, Some((1, false)));
+            assert_eq!(text_at(&d, &[0, 1, 7, 1]), "uj@x.hu");
+            assert!(d.edit.locked());
+
+            // Elvetés: sidecar törölve, zár elengedve, eredeti tartalom.
+            d.discard_sidecar().unwrap();
+            assert!(!side.exists() && !d.edit.locked());
+            assert_eq!(text_at(&d, &[0, 1, 7, 1]), "u7@x.hu");
+            drop(d);
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+
+    #[test]
+    fn changed_base_makes_sidecar_inapplicable_until_set_aside() {
+        let p = dir().join("conflict.json");
+        std::fs::write(&p, "[1,2,3]").unwrap();
+        let side = sidecar::beside(&p);
+        let _ = std::fs::remove_file(&side);
+        let mut d = open(&p, Mode::Pread);
+        d.commit(&Op::Replace {
+            path: vec![0, 0],
+            value: "10".into(),
+        })
+        .unwrap();
+        drop(d);
+        std::fs::write(&p, "[1,2,4]").unwrap(); // azonos méret, más tartalom
+        let mut d = open(&p, Mode::Pread);
+        assert!(d.edit.conflict.is_some());
+        assert!(d.edit_blocker().is_some());
+        assert_eq!(text_at(&d, &[0, 0]), "1", "nem alkalmazzuk");
+        assert!(d.commit(&Op::Delete { path: vec![0, 0] }).is_err());
+        d.discard_sidecar().unwrap(); // félretétel
+        let mut bak = side.as_os_str().to_owned();
+        bak.push(".bak");
+        assert!(std::path::Path::new(&bak).is_file() && !side.exists());
+        assert!(d.edit_blocker().is_none());
+        let _ = std::fs::remove_file(&bak);
+        drop(d);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn ndjson_rows_follow_edits_and_export_materializes() {
+        let p = dir().join("rows.ndjson");
+        let mut s = String::new();
+        for i in 0..1000 {
+            s.push_str(&format!("{{\"n\":{i}}}\n"));
+        }
+        std::fs::write(&p, &s).unwrap();
+        let _ = std::fs::remove_file(sidecar::beside(&p));
+        let mut d = open(&p, Mode::Mmap);
+        assert_eq!(d.rows.row_count(), 1000);
+        d.toggle(&[5]);
+        assert_eq!(d.rows.row_count(), 1001);
+        d.commit(&Op::Delete { path: vec![2] }).unwrap();
+        d.commit(&Op::Insert {
+            parent: vec![],
+            at: 999,
+            key: None,
+            value: "{\n \"n\": \"vég\"\n}".into(),
+        })
+        .unwrap();
+        assert_eq!(d.rows.row_count(), 1001);
+        assert!(
+            d.rows.is_expanded(&[4]),
+            "a kinyitott sor eggyel feljebb csúszott"
+        );
+        let rows = d.visible(998, 5);
+        assert_eq!(rows.last().map(|r| r.path.clone()), Some(vec![999]));
+        assert_eq!(text_at(&d, &[999]), "{  \"n\": \"vég\" }");
+        // Export (CLI-út): pontosan a logikai tartalom.
+        let out = dir().join("rows.out.ndjson");
+        let n = export_cli(&p, out.as_os_str()).unwrap();
+        let got = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(n, got.len() as u64);
+        let mut want = s.replace("{\"n\":2}\n", "");
+        want.push_str("{  \"n\": \"vég\" }\n");
+        assert_eq!(got, want);
+        // Keresés a logikai tartalomban (a találat logikai offset).
+        let h = jv_core::search::spawn_search_in(
+            d.src.reader(&d.path).unwrap(),
+            jv_core::search::SearchQuery {
+                text: "vég".into(),
+                case_insensitive: false,
+            },
+            10,
+            || {},
+        )
+        .unwrap();
+        let mut hits = Vec::new();
+        while let Ok(ev) = h.events.recv_timeout(Duration::from_secs(5)) {
+            match ev {
+                jv_core::search::SearchEvent::Hits(v) => hits.extend(v),
+                jv_core::search::SearchEvent::Done { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(hits, vec![want.find("vég").unwrap() as u64]);
+        d.discard_sidecar().unwrap();
+        drop(d);
+        let _ = std::fs::remove_file(&out);
+        let _ = std::fs::remove_file(&p);
+    }
+}

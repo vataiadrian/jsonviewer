@@ -2,7 +2,8 @@
 //! (tipikusan 6–10× kevesebb elem), és nyelvtani hibákat is rögzít helyreállítással.
 
 use super::skeleton::{
-    BigContainer, Checkpoint, ContainerKind, ContainerUpdate, OPEN_END, Skeleton, SkeletonDelta,
+    BigContainer, Checkpoint, ContainerKind, ContainerUpdate, LineMark, OPEN_END, Skeleton,
+    SkeletonDelta,
 };
 use crate::config::{Format, IndexConfig};
 use crate::error::{ErrorKind, ParseError};
@@ -112,7 +113,10 @@ pub struct Builder {
 impl Builder {
     pub fn new(cfg: &IndexConfig, file_len: u64) -> Self {
         let mut skel = Skeleton::empty(cfg.format, file_len, cfg.line_stride);
-        skel.line_table.push(0);
+        skel.line_table.push(LineMark {
+            offset: 0,
+            newlines_before: 0,
+        });
         skel.containers.push(BigContainer {
             start: 0,
             end: OPEN_END,
@@ -166,7 +170,11 @@ impl Builder {
 
     pub(crate) fn add_lines(&mut self, lines: &LineCounts) {
         for &c in &lines.at_boundaries {
-            self.skel.line_table.push(self.newlines_before + c);
+            let offset = self.skel.line_table.len() as u64 * self.skel.line_stride;
+            self.skel.line_table.push(LineMark {
+                offset,
+                newlines_before: self.newlines_before + c,
+            });
         }
         self.newlines_before += lines.total;
     }

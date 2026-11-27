@@ -101,9 +101,10 @@ fn check_invariants(bytes: &[u8], skel: &Skeleton, cfg: &IndexConfig) {
         skel.line_table.len() as u64,
         bytes.len() as u64 / cfg.line_stride + 1
     );
-    for (i, &count) in skel.line_table.iter().enumerate() {
-        let to = ((i as u64) * cfg.line_stride).min(bytes.len() as u64) as usize;
-        assert_eq!(count, prefix[to]);
+    for (i, m) in skel.line_table.iter().enumerate() {
+        assert_eq!(m.offset, i as u64 * cfg.line_stride);
+        let to = m.offset.min(bytes.len() as u64) as usize;
+        assert_eq!(m.newlines_before, prefix[to]);
     }
 }
 

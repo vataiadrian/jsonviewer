@@ -1,0 +1,444 @@
+//! Logikai nézetek a Skeleton és a fizikai `Source` fölött (EDITING-PLAN §3):
+//! - [`IndexView`]: konténerek, checkpointok, `big_at` logikai koordinátában (+ [`BigLookup`]);
+//! - [`EditedSource`]: a `Source` + `EditMap` együtt, logikai [`ByteSource`].
+//!
+//! Szerkesztés nélkül mindkettő identitás: közvetlenül az alapot hívja.
+
+use super::map::EditMap;
+use super::patch::ContainerId;
+use super::pieces::{Anchor, Buf};
+use crate::bytes::{ByteSource, Bytes, Win};
+use crate::config::Format;
+use crate::index::{BigContainer, Checkpoint, ContainerKind, OPEN_END, Skeleton};
+use crate::source::{Mode, Source};
+use crate::window::{BigInfo, BigLookup};
+use std::borrow::Cow;
+use std::io::Write;
+
+/// Egy konténer logikai adatai.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CView {
+    pub start: u64,
+    /// Záró zárójel utáni logikai offset; [`OPEN_END`], amíg nyitott.
+    pub end: u64,
+    pub child_count: u64,
+    pub kind: ContainerKind,
+}
+
+impl CView {
+    pub fn is_open(&self) -> bool {
+        self.end == OPEN_END
+    }
+}
+
+/// Visszalépési korlát a halott (kivett) checkpointokon: egy érték-szintű szerkesztés
+/// szülőnként legfeljebb egyet öl meg, ennél több csak kóros esetben lenne.
+const MAX_DEAD_STEPS: usize = 1 << 16;
+
+fn add_count(n: u64, d: i64) -> u64 {
+    u64::try_from(i64::try_from(n).unwrap_or(i64::MAX).saturating_add(d)).unwrap_or(0)
+}
+
+#[derive(Clone, Copy)]
+pub struct IndexView<'a> {
+    pub skel: &'a Skeleton,
+    map: Option<&'a EditMap>,
+}
+
+impl<'a> IndexView<'a> {
+    pub fn plain(skel: &'a Skeleton) -> Self {
+        Self { skel, map: None }
+    }
+
+    pub fn new(skel: &'a Skeleton, map: &'a EditMap) -> Self {
+        Self {
+            skel,
+            map: (!map.is_identity()).then_some(map),
+        }
+    }
+
+    pub fn edited(&self) -> bool {
+        self.map.is_some()
+    }
+
+    pub fn format(&self) -> Format {
+        self.skel.format
+    }
+
+    pub fn root_children(&self) -> u64 {
+        self.container(0).map_or(0, |c| c.child_count)
+    }
+
+    /// Eredeti offset → logikai (kivett bájtnál a törlés helye).
+    pub fn logical_of_orig(&self, o: u64) -> u64 {
+        self.map.map_or(o, |m| m.pieces.logical_floor_orig(o))
+    }
+
+    /// Logikai pozíció → eredeti offset, ha a bájt az eredeti fájlból való.
+    pub fn orig_of_logical(&self, l: u64) -> Option<u64> {
+        match self.map {
+            None => Some(l),
+            Some(m) => match m.pieces.anchor(l) {
+                Anchor::Orig(o) => Some(o),
+                Anchor::End => Some(self.skel.file_len),
+                Anchor::Add(_) => None,
+            },
+        }
+    }
+
+    pub fn container(&self, idx: u32) -> Option<CView> {
+        let Some(m) = self.map else {
+            let c = self.skel.container(idx)?;
+            return Some(CView {
+                start: c.start,
+                end: c.end,
+                child_count: c.child_count,
+                kind: c.kind,
+            });
+        };
+        let id = ContainerId::decode(idx);
+        let total = m.patch.total(id);
+        match id {
+            ContainerId::Base(i) => {
+                let c = self.skel.container(i)?;
+                let child_count = add_count(c.child_count, total);
+                if i == 0 {
+                    let end = if c.is_open() { OPEN_END } else { m.len() };
+                    return Some(CView {
+                        start: 0,
+                        end,
+                        child_count,
+                        kind: c.kind,
+                    });
+                }
+                let start = m.pieces.logical(Anchor::Orig(c.start))?;
+                let end = if c.is_open() {
+                    OPEN_END
+                } else {
+                    m.pieces.logical_end_orig(c.end)?
+                };
+                Some(CView {
+                    start,
+                    end,
+                    child_count,
+                    kind: c.kind,
+                })
+            }
+            ContainerId::Overlay(k) => {
+                let o = m.patch.overlays.get(k as usize)?;
+                Some(CView {
+                    start: m.pieces.logical(o.start)?,
+                    end: m.pieces.logical(o.last)? + 1,
+                    child_count: add_count(o.child_count, total),
+                    kind: o.kind,
+                })
+            }
+        }
+    }
+
+    /// A `l` logikai offseten kezdődő nagy konténer (a virtuális gyökér kivételével).
+    pub fn big_at(&self, l: u64) -> Option<u32> {
+        let Some(m) = self.map else {
+            return self.skel.big_at(l);
+        };
+        if let Some(k) = m.patch.overlay_at(l) {
+            return Some(ContainerId::Overlay(k).encode());
+        }
+        match m.pieces.anchor(l) {
+            Anchor::Orig(o) => self.skel.big_at(o),
+            _ => None,
+        }
+    }
+
+    /// Fallback-checkpoint: a 0. gyerek a nyitó zárójel után (E0-teszt) / a gyökér elején.
+    fn first(&self, idx: u32, c: &CView) -> (u64, u64) {
+        if idx == 0 || c.kind == ContainerKind::Root {
+            (0, 0)
+        } else {
+            (c.start + 1, 0)
+        }
+    }
+
+    /// Élő checkpoint keresése egy eredeti listán: a `key` monoton (halottakra is), utána
+    /// visszalépés az első élőig. Visszaad: (logikai pozíció, logikai ordinális).
+    fn base_search(
+        &self,
+        m: &EditMap,
+        id: ContainerId,
+        cks: &[Checkpoint],
+        below: impl Fn(u64, i64) -> bool,
+    ) -> Option<(u64, u64)> {
+        // Élő checkpointnál a logikai ordinális; kivettnél a helyén lévő deltákat nem számoljuk
+        // (több törlés ugyanott ne tegye a halott kulcsát az előző élőé alá — monotonitás).
+        let key = |ck: &Checkpoint| {
+            let b = i64::try_from(ck.ordinal).unwrap_or(i64::MAX);
+            match m.pieces.logical(Anchor::Orig(ck.offset)) {
+                Some(p) => (p, b + m.patch.d(id, p)),
+                None => {
+                    let p = m.pieces.logical_floor_orig(ck.offset);
+                    (p, b + m.patch.d_strict(id, p))
+                }
+            }
+        };
+        let j = cks.partition_point(|ck| {
+            let (p, o) = key(ck);
+            below(p, o)
+        });
+        let lo = j.saturating_sub(MAX_DEAD_STEPS);
+        (lo..j).rev().find_map(|i| {
+            let ck = cks.get(i)?;
+            let p = m.pieces.logical(Anchor::Orig(ck.offset))?;
+            Some((p, u64::try_from(key(ck).1).unwrap_or(0)))
+        })
+    }
+
+    fn lookup(&self, idx: u32, below: impl Fn(u64, i64) -> bool + Copy) -> Option<(u64, u64)> {
+        let m = self.map?;
+        let id = ContainerId::decode(idx);
+        let c = self.container(idx)?;
+        let base = match id {
+            ContainerId::Base(i) => {
+                let bc: &BigContainer = self.skel.container(i)?;
+                self.base_search(m, id, &bc.checkpoints, below)
+            }
+            ContainerId::Overlay(k) => {
+                let o = m.patch.overlays.get(k as usize)?;
+                o.checkpoints
+                    .iter()
+                    .filter_map(|&(a, ord)| {
+                        let p = m.pieces.logical(a)?;
+                        let lo = i64::try_from(ord).unwrap_or(i64::MAX) + m.patch.d(id, p);
+                        below(p, lo).then_some((p, u64::try_from(lo).unwrap_or(0)))
+                    })
+                    .last()
+            }
+        };
+        let extra = m.patch.res(id).and_then(|r| {
+            r.extras
+                .iter()
+                .take_while(|&&(p, o)| below(p, i64::try_from(o).unwrap_or(i64::MAX)))
+                .last()
+                .copied()
+        });
+        let best = match (base, extra) {
+            (Some(a), Some(b)) => Some(if (b.1, b.0) > (a.1, a.0) { b } else { a }),
+            (a, b) => a.or(b),
+        };
+        best.or_else(|| {
+            let f = self.first(idx, &c);
+            below(f.0, 0).then_some(f)
+        })
+    }
+
+    /// A legnagyobb, `ord`-nál nem nagyobb ordinálisú checkpoint: (logikai offset, ordinális).
+    pub fn ck_for_ordinal(&self, idx: u32, ord: u64) -> Option<(u64, u64)> {
+        if self.map.is_none() {
+            let ck = self.skel.container(idx)?.checkpoint_for_ordinal(ord)?;
+            return Some((ck.offset, ck.ordinal));
+        }
+        let ord = i64::try_from(ord).unwrap_or(i64::MAX);
+        self.lookup(idx, move |_, o| o <= ord)
+    }
+
+    /// A legkésőbbi, `l`-nél nem későbbi checkpoint.
+    pub fn ck_for_offset(&self, idx: u32, l: u64) -> Option<(u64, u64)> {
+        if self.map.is_none() {
+            let ck = self.skel.container(idx)?.checkpoint_for_offset(l)?;
+            return Some((ck.offset, ck.ordinal));
+        }
+        self.lookup(idx, move |p, _| p <= l)
+    }
+
+    /// Pontosan az `ord`-adik gyerek checkpointja, ha a `pos` után esik.
+    pub fn ck_exactly(&self, idx: u32, ord: u64, pos: u64) -> Option<u64> {
+        if self.map.is_none() {
+            let c = self.skel.container(idx)?;
+            let i = c
+                .checkpoints
+                .binary_search_by_key(&ord, |k| k.ordinal)
+                .ok()?;
+            return c.checkpoints.get(i).map(|k| k.offset).filter(|&o| o > pos);
+        }
+        self.ck_for_ordinal(idx, ord)
+            .filter(|&(p, o)| o == ord && p > pos)
+            .map(|(p, _)| p)
+    }
+}
+
+impl BigLookup for IndexView<'_> {
+    fn big_child(&self, start: u64) -> Option<BigInfo> {
+        let idx = self.big_at(start)?;
+        let c = self.container(idx)?;
+        (c.kind != ContainerKind::Root).then_some(BigInfo {
+            idx,
+            kind: c.kind,
+            end: c.end,
+            child_count: c.child_count,
+        })
+    }
+}
+
+/// A fizikai forrás és a szerkesztések együtt: logikai bájtforrás.
+pub struct EditedSource {
+    pub base: Source,
+    pub map: EditMap,
+}
+
+impl EditedSource {
+    pub fn new(base: Source) -> Self {
+        let n = base.len();
+        Self {
+            base,
+            map: EditMap::new(n),
+        }
+    }
+
+    pub fn index<'a>(&'a self, skel: &'a Skeleton) -> IndexView<'a> {
+        IndexView::new(skel, &self.map)
+    }
+
+    pub fn len(&self) -> u64 {
+        self.map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.base.mode()
+    }
+
+    pub fn fallback_reason(&self) -> Option<&str> {
+        self.base.fallback_reason()
+    }
+
+    pub fn cache_stats(&self) -> Option<(u64, u64)> {
+        self.base.cache_stats()
+    }
+
+    fn identity(&self) -> bool {
+        self.map.pieces.is_identity()
+    }
+
+    /// A logikai `[a, b)` hozzáfűzése `out`-hoz (darabonként).
+    fn read_into(&self, a: u64, b: u64, out: &mut Vec<u8>) {
+        let b = b.min(self.len());
+        let mut pos = a;
+        while pos < b {
+            let Some((i, s)) = self.map.pieces.piece_at(pos) else {
+                break;
+            };
+            let Some(p) = self.map.pieces.pieces().get(i) else {
+                break;
+            };
+            let from = p.start + (pos - s);
+            let to = p.start + (b.min(s + p.len) - s);
+            match p.buf {
+                Buf::Add => out
+                    .extend_from_slice(self.map.add.get(from as usize..to as usize).unwrap_or(&[])),
+                Buf::Orig => out.extend_from_slice(&self.base.read_range(from, to)),
+            }
+            pos = s + p.len;
+        }
+    }
+
+    /// `[a, b)` logikai bájtjai (egy darabon belül kölcsönözve, ha lehet).
+    pub fn read_range(&self, a: u64, b: u64) -> Cow<'_, [u8]> {
+        if self.identity() {
+            return self.base.read_range(a, b);
+        }
+        let b = b.min(self.len());
+        if let Some((i, s)) = self.map.pieces.piece_at(a)
+            && let Some(p) = self.map.pieces.pieces().get(i)
+            && b <= s + p.len
+            && p.buf == Buf::Add
+        {
+            let from = (p.start + (a - s)) as usize;
+            let to = (p.start + (b - s)) as usize;
+            return Cow::Borrowed(self.map.add.get(from..to).unwrap_or(&[]));
+        }
+        let mut v = Vec::new();
+        self.read_into(a, b, &mut v);
+        Cow::Owned(v)
+    }
+
+    /// `[a, b)` kiírása darabonként.
+    pub fn copy_range_to(&self, a: u64, b: u64, w: &mut impl Write) -> std::io::Result<()> {
+        if self.identity() {
+            return self.base.copy_range_to(a, b, w);
+        }
+        const STEP: u64 = 8 * 1024 * 1024;
+        let mut pos = a;
+        let b = b.min(self.len());
+        while pos < b {
+            let next = (pos + STEP).min(b);
+            w.write_all(&self.read_range(pos, next))?;
+            pos = next;
+        }
+        Ok(())
+    }
+}
+
+impl ByteSource for EditedSource {
+    fn len(&self) -> u64 {
+        self.map.len()
+    }
+
+    fn window(&self, start: u64, len: usize) -> Win<'_> {
+        if self.identity() {
+            return self.base.window(start, len);
+        }
+        let total = self.len();
+        let empty = || Win::Owned {
+            data: Vec::new(),
+            base: start,
+            file_len: total,
+        };
+        let Some((i, s)) = self.map.pieces.piece_at(start) else {
+            return empty();
+        };
+        let Some(p) = self.map.pieces.pieces().get(i).copied() else {
+            return empty();
+        };
+        let want_end = start.saturating_add(len.max(1) as u64).min(total);
+        if want_end <= s + p.len {
+            // Egy darabon belül: másolás nélkül (Add, mmap), pread-en a lapcache-ből.
+            match (p.buf, self.base.mapped_bytes()) {
+                (Buf::Add, _) => {
+                    let d = self
+                        .map
+                        .add
+                        .get(p.start as usize..p.end() as usize)
+                        .unwrap_or(&[]);
+                    return Win::Borrowed(Bytes::window(d, s, total));
+                }
+                (Buf::Orig, Some(m)) => {
+                    let d = m.get(p.start as usize..p.end() as usize).unwrap_or(&[]);
+                    return Win::Borrowed(Bytes::window(d, s, total));
+                }
+                (Buf::Orig, None) => {
+                    let o = p.start + (start - s);
+                    let n = usize::try_from(want_end - start).unwrap_or(0);
+                    let data = match self.base.window(o, n) {
+                        Win::Owned { data, .. } => data,
+                        Win::Borrowed(b) => b.slice(o as usize..o as usize + n).to_vec(),
+                    };
+                    return Win::Owned {
+                        data,
+                        base: start,
+                        file_len: total,
+                    };
+                }
+            }
+        }
+        // Darabhatáron átnyúló ablak: másolat (≤ a kért hossz).
+        let mut data = Vec::with_capacity(usize::try_from(want_end - start).unwrap_or(0));
+        self.read_into(start, want_end, &mut data);
+        Win::Owned {
+            data,
+            base: start,
+            file_len: total,
+        }
+    }
+}

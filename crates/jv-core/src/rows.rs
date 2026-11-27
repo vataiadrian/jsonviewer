@@ -292,6 +292,30 @@ impl RowModel {
         )
     }
 
+    /// Szerkesztés (EDITING-PLAN §4): a `path` konténer `[at, at + removed)` gyerekei helyére
+    /// `inserted` új gyerek kerül. A kiesők kinyitott részfája eldobódik, a későbbi kinyitott
+    /// gyerekek ordinálisa `inserted − removed`-del csúszik. `false`, ha a konténer nincs kinyitva
+    /// (a gyökér `[]` mindig az) — ilyenkor nincs mit igazítani.
+    pub fn splice_children(&mut self, path: &[u64], at: u64, removed: u64, inserted: u64) -> bool {
+        if !self.is_expanded(path) {
+            return false;
+        }
+        self.walk_mut(
+            path,
+            |_| None,
+            |e| {
+                let end = at.saturating_add(removed);
+                e.kids.retain(|(o, _)| *o < at || *o >= end);
+                for (o, _) in &mut e.kids {
+                    if *o >= end {
+                        *o = *o - removed + inserted;
+                    }
+                }
+                e.child_count = e.child_count.saturating_sub(removed) + inserted;
+            },
+        )
+    }
+
     /// Ugrás egy találatra: CSAK a cél őseit nyitja ki (a célt magát nem, más ágat sem),
     /// majd visszaadja a cél sorát. `count_of(útvonal)`: az adott konténer gyerekszáma.
     pub fn reveal(&mut self, path: &[u64], mut count_of: impl FnMut(&[u64]) -> u64) -> Option<u64> {
@@ -451,6 +475,30 @@ mod tests {
         });
         assert_eq!(added, 10);
         assert_eq!(m.expanded_count(), 10);
+    }
+
+    #[test]
+    fn splice_children_shifts_and_drops_expanded_kids() {
+        let mut m = RowModel::new(4);
+        m.expand(&[1], 10);
+        for o in [2u64, 5, 7] {
+            m.expand(&[1, o], 3);
+        }
+        m.expand(&[1, 7, 0], 2);
+        // [1] alatt a 5. törlése (removed 1) és két új beszúrása a helyére.
+        assert!(m.splice_children(&[1], 5, 1, 2));
+        assert!(m.is_expanded(&[1, 2]));
+        assert!(!m.is_expanded(&[1, 5]));
+        assert!(m.is_expanded(&[1, 8]) && m.is_expanded(&[1, 8, 0]));
+        assert!(!m.is_expanded(&[1, 7]));
+        // sorok: 4 gyökér + 11 gyerek + 3 + 3 + 2
+        assert_eq!(m.row_count(), 4 + 11 + 3 + 3 + 2);
+        // Gyökérszintű beszúrás és törlés.
+        assert!(m.splice_children(&[], 0, 0, 1));
+        assert!(m.is_expanded(&[2, 8, 0]));
+        assert!(m.splice_children(&[], 2, 1, 0));
+        assert_eq!(m.row_count(), 4);
+        assert!(!m.splice_children(&[3], 0, 0, 1), "nem kinyitott konténer");
     }
 
     proptest! {

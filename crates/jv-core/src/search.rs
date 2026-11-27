@@ -242,6 +242,17 @@ pub fn spawn_search(
     notify: impl Fn() + Send + 'static,
 ) -> Result<SearchHandle, CoreError> {
     let file = open_sequential(path)?;
+    spawn_search_in(file.take(file_len), query, max_hits, notify)
+}
+
+/// Háttérszálas keresés tetszőleges olvasóban (pl. a szerkesztett dokumentum logikai
+/// olvasójában, [`crate::edit::reader::PieceReader`]) — a találatok az olvasó offsetjei.
+pub fn spawn_search_in<R: Read + Send + 'static>(
+    reader: R,
+    query: SearchQuery,
+    max_hits: usize,
+    notify: impl Fn() + Send + 'static,
+) -> Result<SearchHandle, CoreError> {
     let (tx, rx) = unbounded();
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel2 = Arc::clone(&cancel);
@@ -250,18 +261,10 @@ pub fn spawn_search(
         .spawn(move || {
             let tx2 = tx.clone();
             let r = catch_unwind(AssertUnwindSafe(|| {
-                search_reader_with(
-                    file.take(file_len),
-                    &query,
-                    max_hits,
-                    BLOCK,
-                    SUB,
-                    &cancel2,
-                    |e| {
-                        let _ = tx2.send(e);
-                        notify();
-                    },
-                )
+                search_reader_with(reader, &query, max_hits, BLOCK, SUB, &cancel2, |e| {
+                    let _ = tx2.send(e);
+                    notify();
+                })
             }));
             match r {
                 Ok(Ok(_)) | Ok(Err(CoreError::Cancelled)) => {}

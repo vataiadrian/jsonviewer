@@ -10,7 +10,6 @@
 use crate::doc::OpenDoc;
 use jv_core::bytes::ByteSource;
 use jv_core::nav::{ChildInfo, NodeRef};
-use jv_core::source::Source;
 use jv_core::text::decode_string;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -76,7 +75,7 @@ enum Resolved {
     },
 }
 
-fn key_name(src: &Source, k: u64) -> String {
+fn key_name<S: ByteSource + ?Sized>(src: &S, k: u64) -> String {
     let w = src.window(k, KEY_CAP * 4 + 16);
     decode_string(w.bytes(), k, KEY_CAP).0
 }
@@ -169,7 +168,7 @@ impl OpenDoc {
             return true;
         }
         match parent {
-            NodeRef::Big(i) => self.skel.container(i).is_some_and(|c| !c.is_open()),
+            NodeRef::Big(i) => self.ix().container(i).is_some_and(|c| !c.is_open()),
             // Egy kis konténer < T bájt; ha a teljes lehetséges tartománya indexelt, már nem
             // léphet elő naggyá, és a gyereklistája végleges.
             NodeRef::Small(s) => {

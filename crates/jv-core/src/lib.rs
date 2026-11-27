@@ -18,6 +18,7 @@
 
 pub mod bytes;
 pub mod config;
+pub mod edit;
 pub mod error;
 pub mod index;
 pub mod nav;

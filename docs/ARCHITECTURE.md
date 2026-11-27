@@ -41,7 +41,8 @@ jsonviewer_rust/
 │  │  ├─ src/window.rs        # ablak-parser → Tape (12 B/csomópont)
 │  │  ├─ src/rows.rs          # virtualizált sor-modell (expand-fa), JSON Path
 │  │  ├─ src/search.rs        # párhuzamos memmem / aho-corasick
-│  │  └─ src/source.rs        # Source: mmap (alap) + pread kis LRU lapcache-sel (12./13. F11)
+│  │  ├─ src/source.rs        # Source: mmap (alap) + pread kis LRU lapcache-sel (12./13. F11)
+│  │  └─ src/edit/            # szerkesztés (15.): darablista, szerkezeti folt, sidecar, zár
 │  └─ jv-app/                 # eframe UI, bináris neve: jsonviewer
 ```
 
@@ -104,7 +105,7 @@ pub struct Skeleton {
     pub format: Format,
     pub file_len: u64,
     pub containers: Vec<BigContainer>,
-    pub line_table: Vec<u64>,      // line_table[i] = '\n' darabszám a [0, i × line_stride) tartományban
+    pub line_table: Vec<LineMark>, // { offset, newlines_before }: explicit párok (15. fejezet)
     pub line_stride: u64,          // alapértelmezés: 1 MiB (IndexConfig::line_stride)
     pub errors: Vec<ParseError>,   // offset + ok; sor/oszlop lustán a line_table-ből
     pub error_count: u64,
@@ -113,9 +114,10 @@ pub struct Skeleton {
 }
 ```
 
-A `line_table` kulcsa implicit: az `i`-edik elem az `i × line_stride` offsethez tartozik, offsetet maga
-nem tárol. `line_of(offset)` = `line_table[offset / line_stride]` + újsorok megszámolása legfeljebb
-`line_stride` bájton.
+A `line_table` indexeléskor `line_stride`-onként egy `LineMark { offset, newlines_before }` párt kap
+(E1 óta explicit offsettel: a stride-kulcs egy hosszváltoztató mentés utáni átbázisolást nem élne túl).
+`line_of(offset)` = bináris keresés a jelölőkön + újsorok megszámolása legfeljebb `line_stride` bájton.
+Memória: 16 B / MiB (50 GB-nál ≈ 0,8 MB).
 
 **Checkpoint-szabály:** az első gyerek mindig checkpoint; utána a `k`-adik gyerek kap checkpointot, ha
 `child_start − utolsó_checkpoint ≥ C`. A checkpoint csak `(offset, ordinal)` párt tárol, parser-állapotot
@@ -693,3 +695,133 @@ fájlon; a 300-as korlát és a görgetésre leálló visszaállítás; a `Sourc
 **Mérés (release, Windows, 2 000 soros NDJSON, pread mód):** F5 újratöltés 11 ms (megnyitás → első sorok
 11 ms). CPU tétlenül 20 s alatt: háttérben **0 ms**, fókuszban **0 ms**. Külső hozzáfűzés után a sáv
 ≤ 1,5 s alatt, háttérből visszatérve a fókuszváltáskor azonnal megjelenik.
+
+
+## 15. E1: szerkesztés — EditMap, sidecar, szerkesztő mód
+
+Terv és háttér: `docs/EDITING-PLAN.md` (E0), `docs/EDITING-RESEARCH.md`. Az E1-ben a .json-hoz
+**nem nyúlunk**: minden módosítás a `<fájl>.jvedit` sidecarba kerül, a logikai nézet a fizikai fájl
+fölött áll össze.
+
+**Rétegek (`jv-core/src/edit/`):**
+
+| Modul | Tartalom |
+|---|---|
+| `pieces.rs` | `PieceTable`: Orig/Add darabok, logikai kezdetek prefix-összege, `Anchor` (`Orig(o)`, `Add(o)`, `End`) ↔ logikai fordítás bináris kereséssel; `logical_floor_orig` kivett bájtra (monoton). Az egymás utáni darabok összevonódnak: a teljes undo bájtra az identitásba tér vissza. |
+| `patch.rs` | `StructPatch`: gyerekszám-delták (`ChildDelta`, inkluzív/nem inkluzív szabály), extra checkpointok, overlay-konténerek; `resolve()` minden változás után feloldja őket az aktuális koordinátákra. |
+| `map.rs` | `EditMap` + `Txn`: egy tranzakció a splice-t ÉS a szerkezeti tényeket is tárolja (kivett anchorú delták átkötése, kivett checkpointok, overlay-ek), így a redo és a sidecar-újrajátszás nem számol újra semmit. |
+| `view.rs` | `IndexView` (konténer-, checkpoint- és `big_at`-lekérdezés logikai koordinátában, `BigLookup` a parsernek) és `EditedSource` (logikai `ByteSource`). Szerkesztés nélkül mindkettő az alapot hívja. |
+| `validate.rs` | Szigorú RFC 8259 validátor (iteratív, a toleráns ablak-parsert nem érinti), kulcs-kódolás, NDJSON-sortörés → szóköz. |
+| `ops.rs` | Produkciók: `Replace`, `Rename`, `Insert`, `Delete` (JSON-tag / tömbelem / NDJSON-sor); a vázlatot bájtra megtartja (számok, stringek), a behúzást és a `:` utáni stílust a szomszédtól másolja. |
+| `sidecar.rs` | `.jvedit`: kétslotos 4 KiB-os fejléc (ujjlenyomat), CRC-s rekordok (`Add`, `Txn`, `Undo`, `Redo`), újrajátszás az első hibás rekordig. |
+| `guard.rs` | `BaseGuard`: zár, amíg függő módosítás van. |
+| `reader.rs` | `PieceReader: Read` (keresés, export, pipe), `export` (`.tmp` → fsync → rename). |
+
+**A navigáció átállása.** A `nav::Doc` egy `IndexView`-n át látja az indexet (`Doc::with_index`); a
+`Doc::new` a régi viselkedés (`IndexView::plain`). A `Skeleton` és a fizikai `Source` (mmap / pread
+lapcache) eredeti koordinátában marad, szerkesztés nem érvényteleníti. A `NodeRef::Big(u32)` overlay-t a
+felső bittel kódol (`ContainerId`), mert az alap-Vec az indexelés alatt nő.
+
+**Checkpointok szerkesztés után (a lényegi rész):**
+- Egy élő eredeti checkpoint logikai ordinálisa `ordinal + D(pos)`, ahol `D(p)` a konténer azon deltáinak
+  összege, amelyek pozíciója `< p` (beszúrás), illetve `≤ p` (törlés).
+- A kivett (halott) checkpointok kulcsa `ordinal + D_strict(floor)`: a pozíciójukon lévő deltákat nem
+  számoljuk. E nélkül két törlés ugyanott a halott kulcsát az előző élő alá vitte, és a bináris keresés
+  rossz checkpointot adott (a proptest találta meg; regressziós teszt:
+  `two_deletes_at_the_same_point_keep_checkpoint_order`).
+- Szerkesztéskor extra checkpoint kerül a szerkesztett / beszúrt gyerekre és a következő testvérre, így a
+  C-szabály a módosított környezetben is teljesül. Ha minden korábbi checkpoint halott, a parse a nyitó
+  zárójel után indul (E0-teszt).
+- Előléptetés: ha egy kis ős logikai span-je ≥ T lesz, vagy a beszúrt érték maga ≥ T konténer, az
+  `index_slice` lefut a régió logikai bájtjain, és az eredmény overlay-konténer lesz anchorokkal.
+
+**Sidecar és zár:**
+- A sidecar az első érvényes commitnál jön létre. Minden commit / undo / redo azonnal `write` (folyamat-
+  összeomlást túlél); a **Ctrl+S** `FlushFileBuffers` (áramkimaradás ellen).
+- Ha a függő módosítások elfogynak (mindent visszavontak, vagy „Sidecar elvetése”), a sidecar törlődik,
+  és a zár **azonnal** elenged. Egy ezutáni redo új sidecart nyit.
+- Megnyitáskor csak metaadattal keresünk (`Fingerprint::quick`, ~0,2 ms). A 64 tartalmi minta CRC-jét csak
+  akkor olvassuk be, ha van sidecar.
+  - Eltérő ujjlenyomatnál a sidecar **nem alkalmazódik**. Piros sáv: „Sidecar félretétele (.bak)” /
+    „Megnyitás nélküle”; addig a szerkesztés tiltott.
+  - Sérült farok: az utolsó ép rekordnál csonkolunk.
+- `BaseGuard`: **csak olvasási jog**, `FILE_SHARE_READ | FILE_SHARE_DELETE`. Idegen író nem nyithatja meg
+  (32); idegen olvasó igen.
+  - Az első változat írási jogot is kért. A UI-próba mutatta meg, hogy egy író handle mellett a csak
+    olvasási megosztást kérő olvasók is elbuknak (.NET `File.ReadAllText`). Teszt: `foreign_writer_is_blocked_while_readers_work`.
+  - Ha a zár nem szerezhető meg (más már írásra tartja), a sidecar ettől még működik, sárga figyelmeztetéssel.
+
+**UI (`jv-app/src/editing.rs`, `edit_ui.rs`):**
+- **Alapból olvasó mód.** Az Enter nyit/zár, a Delete/Insert nem csinál semmit, nincs sidecar, nincs zár.
+  A „✏ Szerkesztés” gomb / **Ctrl+E** vált. Ha megnyitáskor érvényes sidecar van, automatikusan
+  szerkesztő módba lép (az állapotsor jelzi).
+- Szerkesztő módban: Enter / F2 / dupla katt (skaláron) → vázlat-ablak (kulcs + érték, élő validálás sor:oszlop
+  hibával, Ctrl+Enter mentés); Insert = új elem utána; Shift+Insert = új elem a konténer elejére;
+  Delete = törlés; Ctrl+Z / Ctrl+Y (Ctrl+Shift+Z); a műveletek a jobb gombos menüben is.
+- Narancs sáv, amíg csak a sidecarban vannak módosítások: „● N nem véglegesített módosítás (Sidecar) — A
+  lemezen lévő .json még változatlan. [Véglegesítés a .json-ba] [Exportálás…] [Sidecar elvetése…]”.
+  - A Véglegesítés az E1-ben letiltott, tooltippel: teljes másolat nélkül még nincs mit tennie.
+  - Az elvetés megerősítést kér, utána a nézet-visszaállítással újranyit.
+- Export háttérszálon (`catch_unwind`, progress, megszakítható), az eredeti fájlra nem engedi.
+- CLI: `jsonviewer FÁJL --export KI|-` (a `-` = stdout; a GUI-alrendszerű release exe-ből is működik,
+  PowerShell-pipeline-ban és `cmd`-átirányítással ellenőrizve).
+- Szerkesztés után az offset-függő `refs` cache eldobódik, a `RowModel::splice_children` igazítja a
+  kinyitott ágakat, a keresési találatok elavultként jelölődnek.
+
+**Szerkeszthetőség:**
+- Csak teljesen indexelt értéket lehet szerkeszteni.
+- A nyitott nagy szülőbe beszúrni szabad: a delta relatív.
+- NDJSON-ban a fájl végére csak kész index mellett lehet fűzni.
+- A JSON egyetlen gyökérértéke átírható, de nem törölhető, és a gyökér mellé nem szúrható be új érték.
+
+**Tesztek (91 → 112):**
+- Fő orákulum-proptest: véletlen szerkesztés-sorozatok JSON-on (tömör / pretty) és NDJSON-on, mmap és pread
+  módban, kis T/C-vel (nagy konténer, checkpoint, előléptetés is). Ellenőrzi:
+  - a teljes fa és minden érték-bájt `locate`-je ≡ a materializált bájtok friss indexe;
+  - a materializált bájtok hibátlan JSON-t adnak;
+  - minden undo-lépés bájtra a korábbi állapotot adja, a végén az identitást;
+  - a redo és a sidecar-újrajátszás ugyanazt adja.
+
+  4 000 esettel is lefuttatva, eltérés nélkül.
+- További tesztek:
+  - `PieceTable` ⇔ naiv modell;
+  - validátor ⇔ `serde_json` (a tartományon kívüli számot az RFC megengedi, a serde nem — ott nem orákulum);
+  - sidecar minden bájtpozícióban csonkolva / rontva;
+  - ujjlenyomat azonos méretű átírásra;
+  - zár-megosztási mátrix.
+- App-szint: életciklus mmap és pread módban (olvasó mód: nincs zár; első commit: sidecar + zár; teljes undo:
+  törlés + azonnali elengedés; redo + újranyitás: visszajátszás; elvetés). Továbbá: ütközés + félretétel,
+  NDJSON-sorok igazítása + export + keresés a logikai tartalomban.
+
+**Mérés (release, Windows 11):**
+
+| `benches/editmap.rs` (64 MiB JSON, egyenletesen szórt értékcserék) | identitás | 1 001 darab | 10 001 darab |
+|---|---|---|---|
+| egy `anchor()` / `logical()` fordítás | — | 8,7 / 8,5 ns | 14,7 / 11,2 ns |
+| `children(nagy tömb, 50)` — egy görgetési képkocka magja, mmap | 82 µs | 122 µs | 131 µs |
+| ugyanez pread (zajos) | 303 µs | 232 µs | 355 µs |
+| 704 KiB-os ablak darabhatáron át, mmap / pread | 5,6 ns (zero-copy) / 15 µs | — | 20 µs / 135 µs |
+| 16 MiB-os vázlat validálása | 17 ms (939 MiB/s) | | |
+
+- A kritérium (görgetési többlet < 1 ms 10 000 darabnál) teljesül: a legrosszabb többlet ~50 µs.
+- A `measure.ps1` (meleg cache, két futás) szerint az E1 a zajon belül van:
+  - az **E1** a „megnyitás → első sorok” mérőszámban 6–7 / 18–21 / 14–17 / 18–19 ms (tiny / JSON 1 GiB /
+    NDJSON 1 GiB / JSON 5 GiB);
+  - az **`e816abf`** (F5) build ugyanebben a munkamenetben 7 / 19 / 15 / 19 ms;
+  - görgetés p95: 0,17–0,21 / 0,71–0,80 / 0,71–0,77 / 0,74–0,80 ms;
+  - az index ideje és a WS (85–100 MiB index után, ~122–128 MiB csúcs) nem változott.
+- A §13-hoz képesti +4–7 ms a „megnyitás → első sorok”-ban az F5-ös commitból jön (akkor nem mértük
+  vissza); az okát még nem vizsgáltuk.
+
+**Eltérések az E0-tervtől:**
+- 1 MiB fölötti vázlatot nem worker validál, hanem mentéskor szinkronban fut (16 MiB = 17 ms).
+- A szerkesztőbe legfeljebb 256 KiB-os érték töltődik be. Az egui szövegmező minden leütésnél újratördel,
+  nagyobb értéknél ez érezhetően lassú lenne. Fölötte csak csere vagy törlés.
+- A kulcs átnevezése és az érték cseréje egy ablakból két tranzakció (két undo-lépés).
+- Overlay-checkpointokban lineáris a keresés (konténerenként ≤ span / C elem).
+
+**Ismert korlátok (E2-re):**
+- A Véglegesítés még nincs; a .json módosításához export kell.
+- Az add buffer memóriában él (vázlatonként ≤ 16 MiB).
+- Undo-előzmény a sidecarban marad, amíg el nem vetik / vissza nem vonják. Tömörítés még nincs.
+- Unixon a zár csak tanácsadó jellegű lehetne; ott a jv-watch eltérés-jelzése és a sidecar-ujjlenyomat véd.

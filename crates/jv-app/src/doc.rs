@@ -1,6 +1,7 @@
 //! Egy megnyitott fájl teljes állapota: mmap, skeleton (deltákból), sor-modell, nézet.
 
 use jv_core::bytes::ByteSource;
+use jv_core::edit::{EditedSource, IndexView};
 use jv_core::index::{ContainerKind, IndexEvent, IndexHandle, Skeleton, spawn_index_file};
 use jv_core::nav::{ChildInfo, Doc, NodeRef};
 use jv_core::rows::RowModel;
@@ -45,14 +46,15 @@ pub struct View {
 
 pub struct OpenDoc {
     pub path: PathBuf,
-    pub src: Source,
+    /// A fizikai forrás és a szerkesztések (logikai bájtforrás; szerkesztés nélkül identitás).
+    pub src: EditedSource,
     pub cfg: IndexConfig,
     pub skel: Skeleton,
     index: Option<IndexHandle>,
     pub index_error: Option<String>,
     pub rows: RowModel,
-    refs: HashMap<Vec<u64>, NodeRef>,
-    growing: Vec<(Vec<u64>, u32)>,
+    pub(crate) refs: HashMap<Vec<u64>, NodeRef>,
+    pub(crate) growing: Vec<(Vec<u64>, u32)>,
     pub view: View,
     pub opened_at: Instant,
     pub first_rows_after: Option<Duration>,
@@ -69,6 +71,8 @@ pub struct OpenDoc {
     pub stamp: FileStamp,
     /// Folyamatban lévő nézet-visszaállítás újratöltés után (F5).
     pub(crate) restore: Option<Restore>,
+    /// Szerkesztési munkamenet (sidecar-napló + az alapfájl zárja), lásd `editing.rs`.
+    pub(crate) edit: crate::editing::EditState,
 }
 
 /// Megnyitáskor legfeljebb ennyit várunk az első index-deltára.
@@ -102,7 +106,7 @@ impl OpenDoc {
         refs.insert(Vec::new(), NodeRef::Big(0));
         let mut doc = Self {
             path: path.to_path_buf(),
-            src,
+            src: EditedSource::new(src),
             cfg,
             skel,
             index: None,
@@ -121,7 +125,10 @@ impl OpenDoc {
             notify,
             stamp,
             restore: None,
+            edit: crate::editing::EditState::default(),
         };
+        // Meglévő sidecar: újrajátszás az indexelés előtt (nem kell hozzá kész index).
+        doc.load_sidecar();
         if content == Content::Text {
             doc.start_index()?;
         }
@@ -147,8 +154,13 @@ impl OpenDoc {
         Ok(())
     }
 
-    pub fn doc(&self) -> Doc<'_, Source> {
-        Doc::new(&self.src, &self.skel, &self.cfg)
+    pub fn doc(&self) -> Doc<'_, EditedSource> {
+        Doc::with_index(&self.src, self.ix(), &self.cfg)
+    }
+
+    /// Logikai index-nézet (szerkesztés nélkül maga a Skeleton).
+    pub fn ix(&self) -> IndexView<'_> {
+        self.src.index(&self.skel)
     }
     pub fn indexing(&self) -> bool {
         self.index.is_some()
@@ -197,14 +209,14 @@ impl OpenDoc {
     }
 
     fn after_skeleton_change(&mut self) {
-        let root_n = self.skel.root().map_or(0, |r| r.child_count);
+        let root_n = self.ix().root_children();
         self.rows.set_count(&[], root_n);
         // Kis konténerként gyorsítótárazott, közben naggyá előléptetett csomópontok frissítése.
         let upgrades: Vec<(Vec<u64>, u32)> = self
             .refs
             .iter()
             .filter_map(|(p, r)| match r {
-                NodeRef::Small(s) => self.skel.big_at(*s).map(|i| (p.clone(), i)),
+                NodeRef::Small(s) => self.ix().big_at(*s).map(|i| (p.clone(), i)),
                 NodeRef::Big(_) => None,
             })
             .collect();
@@ -216,7 +228,7 @@ impl OpenDoc {
         }
         let mut still = Vec::new();
         for (p, i) in std::mem::take(&mut self.growing) {
-            if let Some(c) = self.skel.container(i) {
+            if let Some(c) = self.ix().container(i) {
                 self.rows.set_count(&p, c.child_count);
                 if c.is_open() {
                     still.push((p, i));
@@ -248,7 +260,7 @@ impl OpenDoc {
     pub fn node_ref(&mut self, path: &[u64]) -> Option<NodeRef> {
         if let Some(r) = self.refs.get(path) {
             return Some(match r {
-                NodeRef::Small(s) => self.skel.big_at(*s).map_or(*r, NodeRef::Big),
+                NodeRef::Small(s) => self.ix().big_at(*s).map_or(*r, NodeRef::Big),
                 big => *big,
             });
         }
@@ -262,7 +274,7 @@ impl OpenDoc {
         let n = self.doc().child_count(r);
         if self.rows.expand(path, n) {
             if let NodeRef::Big(i) = r
-                && self.skel.container(i).is_some_and(|c| c.is_open())
+                && self.ix().container(i).is_some_and(|c| c.is_open())
             {
                 self.growing.push((path.to_vec(), i));
             }
@@ -325,7 +337,7 @@ impl OpenDoc {
     }
 
     pub fn collapse_all(&mut self) {
-        let root_n = self.skel.root().map_or(0, |r| r.child_count);
+        let root_n = self.ix().root_children();
         self.rows = RowModel::new(root_n);
         self.growing.clear();
         self.auto_expanded = false;
@@ -366,7 +378,7 @@ impl OpenDoc {
         for i in 1..path.len() {
             self.node_ref(path.get(..i)?)?;
         }
-        let doc = Doc::new(&self.src, &self.skel, &self.cfg);
+        let doc = Doc::with_index(&self.src, self.src.index(&self.skel), &self.cfg);
         let refs = &self.refs;
         let row = self
             .rows
@@ -375,7 +387,7 @@ impl OpenDoc {
         for i in 1..path.len() {
             let p = path.get(..i).unwrap_or(&[]).to_vec();
             if let Some(NodeRef::Big(b)) = self.refs.get(&p).copied()
-                && self.skel.container(b).is_some_and(|c| c.is_open())
+                && self.ix().container(b).is_some_and(|c| c.is_open())
                 && !self.growing.iter().any(|(gp, _)| *gp == p)
             {
                 self.growing.push((p, b));
@@ -387,7 +399,7 @@ impl OpenDoc {
 
     fn parent_kind(&self, parent: NodeRef) -> ParentKind {
         match parent {
-            NodeRef::Big(i) => match self.skel.container(i).map(|c| c.kind) {
+            NodeRef::Big(i) => match self.ix().container(i).map(|c| c.kind) {
                 Some(ContainerKind::Object) => ParentKind::Object,
                 Some(ContainerKind::Array) => ParentKind::Array,
                 _ => ParentKind::Root,
@@ -448,7 +460,7 @@ impl OpenDoc {
                 let expanded = self.rows.is_expanded(&p);
                 let growing = info
                     .big
-                    .and_then(|b| self.skel.container(b))
+                    .and_then(|b| self.ix().container(b))
                     .is_some_and(|c| c.is_open());
                 if let Some(nr) = info.node_ref() {
                     self.refs.entry(p.clone()).or_insert(nr);

@@ -1,0 +1,791 @@
+//! `.jvedit` sidecar: CRC-védett, append-only napló a nem véglegesített szerkesztésekről
+//! (EDITING-PLAN §5). Az eredeti .json-hoz nem nyúl; áramkimaradáskor legfeljebb az utolsó,
+//! nem flush-ölt rekord vész el.
+//!
+//! Elrendezés: két 4 KiB-os fejléc-slot (A/B; a nagyobb `seq`-ű érvényes számít), a rekordok a
+//! 8192. bájttól: `[u32 len][u8 kind][payload][u32 crc32(kind ‖ payload)]`.
+
+use super::map::{EditMap, RowSplice, Txn};
+use super::patch::{ChildDelta, ContainerId, ExtraCheckpoint, OverlayContainer};
+use super::pieces::{Anchor, Buf, Piece};
+use crate::config::Format;
+use crate::index::ContainerKind;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+pub const MAGIC: [u8; 8] = *b"JVEDIT\0\x1A";
+pub const VERSION: u16 = 1;
+const SLOT: usize = 4096;
+const RECORDS_AT: u64 = 2 * SLOT as u64;
+pub const SAMPLES: usize = 64;
+const SAMPLE_LEN: usize = 4096;
+/// Egy rekord felső korlátja (egy 16 MiB-os vázlat + tartalék).
+const MAX_RECORD: u32 = 64 * 1024 * 1024;
+
+const K_ADD: u8 = 1;
+const K_TXN: u8 = 2;
+const K_UNDO: u8 = 3;
+const K_REDO: u8 = 4;
+
+/// Az alapfájl azonosítója: méret + mtime + kötet/fájl-azonosító + 64 tartalmi minta CRC-je.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fingerprint {
+    pub len: u64,
+    pub mtime_ns: u64,
+    pub volume: u64,
+    pub file_id: [u8; 16],
+    pub samples: Vec<u32>,
+}
+
+#[cfg(windows)]
+fn file_id(f: &File) -> (u64, [u8; 16]) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
+    };
+    let mut info = FILE_ID_INFO {
+        VolumeSerialNumber: 0,
+        FileId: windows_sys::Win32::Storage::FileSystem::FILE_ID_128 {
+            Identifier: [0; 16],
+        },
+    };
+    // SAFETY: érvényes, nyitott handle és egy megfelelő méretű, írható FILE_ID_INFO puffer;
+    // a hívás csak ebbe a pufferbe ír. Hiba esetén (pl. hálózati meghajtó) nullák maradnak.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            f.as_raw_handle(),
+            FileIdInfo,
+            (&raw mut info).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return (0, [0; 16]);
+    }
+    (info.VolumeSerialNumber, info.FileId.Identifier)
+}
+
+#[cfg(unix)]
+fn file_id(f: &File) -> (u64, [u8; 16]) {
+    use std::os::unix::fs::MetadataExt;
+    match f.metadata() {
+        Ok(m) => {
+            let mut id = [0u8; 16];
+            id[..8].copy_from_slice(&m.ino().to_le_bytes());
+            (m.dev(), id)
+        }
+        Err(_) => (0, [0; 16]),
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
+fn file_id(_: &File) -> (u64, [u8; 16]) {
+    (0, [0; 16])
+}
+
+fn read_at(f: &File, buf: &mut [u8], off: u64) -> io::Result<usize> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::FileExt::read_at(f, buf, off)
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::FileExt::seek_read(f, buf, off)
+    }
+}
+
+impl Fingerprint {
+    /// Csak metaadat (méret, mtime, kötet/fájl-azonosító), tartalmi minták nélkül — a sidecar
+    /// tartalék helyének kereséséhez; a megnyitási utat nem lassítja.
+    pub fn quick(f: &File) -> io::Result<Self> {
+        let m = f.metadata()?;
+        let mtime_ns = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+        let (volume, file_id) = file_id(f);
+        Ok(Self {
+            len: m.len(),
+            mtime_ns,
+            volume,
+            file_id,
+            samples: Vec::new(),
+        })
+    }
+
+    /// Teljes ujjlenyomat: + 64 db 4 KiB-os tartalmi minta CRC32-je.
+    pub fn of(f: &File) -> io::Result<Self> {
+        let m = f.metadata()?;
+        let len = m.len();
+        let mtime_ns = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+        let (volume, file_id) = file_id(f);
+        let mut samples = Vec::with_capacity(SAMPLES);
+        let span = len.saturating_sub(SAMPLE_LEN as u64);
+        let mut buf = vec![0u8; SAMPLE_LEN];
+        for i in 0..SAMPLES as u64 {
+            let off = span * i / (SAMPLES as u64 - 1);
+            let n = read_at(f, &mut buf, off).unwrap_or(0);
+            samples.push(crc32fast::hash(buf.get(..n).unwrap_or(&[])));
+        }
+        Ok(Self {
+            len,
+            mtime_ns,
+            volume,
+            file_id,
+            samples,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Header {
+    pub seq: u64,
+    pub flags: u16,
+    pub format: Format,
+    pub base: Fingerprint,
+}
+
+impl Header {
+    fn encode(&self) -> Vec<u8> {
+        let mut b = vec![0u8; SLOT];
+        let mut w = W(Vec::with_capacity(SLOT));
+        w.0.extend_from_slice(&MAGIC);
+        w.u16(VERSION);
+        w.u16(self.flags);
+        w.u32(0);
+        w.u64(self.seq);
+        w.u64(self.base.len);
+        w.u64(self.base.mtime_ns);
+        w.u64(self.base.volume);
+        w.0.extend_from_slice(&self.base.file_id);
+        for i in 0..SAMPLES {
+            w.u32(self.base.samples.get(i).copied().unwrap_or(0));
+        }
+        w.u8(u8::from(self.format == Format::Ndjson));
+        let n = w.0.len().min(SLOT - 4);
+        if let (Some(dst), Some(src)) = (b.get_mut(..n), w.0.get(..n)) {
+            dst.copy_from_slice(src);
+        }
+        let crc = crc32fast::hash(b.get(..SLOT - 4).unwrap_or(&[]));
+        if let Some(t) = b.get_mut(SLOT - 4..) {
+            t.copy_from_slice(&crc.to_le_bytes());
+        }
+        b
+    }
+
+    fn decode(b: &[u8]) -> Option<Self> {
+        let body = b.get(..SLOT - 4)?;
+        let crc = u32::from_le_bytes(b.get(SLOT - 4..SLOT)?.try_into().ok()?);
+        if crc32fast::hash(body) != crc || body.get(..8)? != MAGIC {
+            return None;
+        }
+        let mut r = R { b: body, i: 8 };
+        if r.u16()? != VERSION {
+            return None;
+        }
+        let flags = r.u16()?;
+        r.u32()?;
+        let seq = r.u64()?;
+        let len = r.u64()?;
+        let mtime_ns = r.u64()?;
+        let volume = r.u64()?;
+        let file_id: [u8; 16] = r.take(16)?.try_into().ok()?;
+        let mut samples = Vec::with_capacity(SAMPLES);
+        for _ in 0..SAMPLES {
+            samples.push(r.u32()?);
+        }
+        let format = if r.u8()? == 1 {
+            Format::Ndjson
+        } else {
+            Format::Json
+        };
+        Some(Self {
+            seq,
+            flags,
+            format,
+            base: Fingerprint {
+                len,
+                mtime_ns,
+                volume,
+                file_id,
+                samples,
+            },
+        })
+    }
+}
+
+// ---- bináris kódolás ----
+
+struct W(Vec<u8>);
+
+impl W {
+    fn u8(&mut self, v: u8) {
+        self.0.push(v);
+    }
+    fn u16(&mut self, v: u16) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn u32(&mut self, v: u32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn u64(&mut self, v: u64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn i64(&mut self, v: i64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn bytes(&mut self, v: &[u8]) {
+        self.u64(v.len() as u64);
+        self.0.extend_from_slice(v);
+    }
+    fn anchor(&mut self, a: Anchor) {
+        match a {
+            Anchor::Orig(o) => {
+                self.u8(0);
+                self.u64(o);
+            }
+            Anchor::Add(o) => {
+                self.u8(1);
+                self.u64(o);
+            }
+            Anchor::End => {
+                self.u8(2);
+                self.u64(0);
+            }
+        }
+    }
+    fn piece(&mut self, p: &Piece) {
+        self.u8(u8::from(p.buf == Buf::Add));
+        self.u64(p.start);
+        self.u64(p.len);
+    }
+    fn pieces(&mut self, v: &[Piece]) {
+        self.u64(v.len() as u64);
+        for p in v {
+            self.piece(p);
+        }
+    }
+    fn cid(&mut self, c: ContainerId) {
+        self.u32(c.encode());
+    }
+    fn delta(&mut self, d: &ChildDelta) {
+        self.cid(d.container);
+        self.anchor(d.at);
+        self.u8(u8::from(d.inclusive));
+        self.i64(d.delta);
+    }
+    fn extra(&mut self, e: &ExtraCheckpoint) {
+        self.cid(e.container);
+        self.anchor(e.at);
+        self.i64(e.base_ordinal);
+    }
+    fn path(&mut self, p: &[u64]) {
+        self.u64(p.len() as u64);
+        for &x in p {
+            self.u64(x);
+        }
+    }
+    fn txn(&mut self, t: &Txn) {
+        self.u64(t.seq);
+        self.u64(t.at);
+        self.pieces(&t.removed);
+        self.pieces(&t.inserted);
+        self.u64(t.reanchored.len() as u64);
+        for (i, a, b) in &t.reanchored {
+            self.u32(*i);
+            self.delta(a);
+            self.delta(b);
+        }
+        self.u64(t.extras_removed.len() as u64);
+        for (i, e) in &t.extras_removed {
+            self.u32(*i);
+            self.extra(e);
+        }
+        self.u64(t.deltas.len() as u64);
+        for d in &t.deltas {
+            self.delta(d);
+        }
+        self.u64(t.extras.len() as u64);
+        for e in &t.extras {
+            self.extra(e);
+        }
+        self.u64(t.overlays.len() as u64);
+        for o in &t.overlays {
+            self.anchor(o.start);
+            self.anchor(o.last);
+            self.u8(match o.kind {
+                ContainerKind::Object => 0,
+                ContainerKind::Array => 1,
+                ContainerKind::Root => 2,
+            });
+            self.u64(o.child_count);
+            self.u64(o.checkpoints.len() as u64);
+            for (a, ord) in &o.checkpoints {
+                self.anchor(*a);
+                self.u64(*ord);
+            }
+        }
+        self.path(&t.rows.parent);
+        self.u64(t.rows.at);
+        self.u64(t.rows.removed);
+        self.u64(t.rows.inserted);
+        match &t.rows.collapse {
+            Some(p) => {
+                self.u8(1);
+                self.path(p);
+            }
+            None => self.u8(0),
+        }
+        self.bytes(t.label.as_bytes());
+    }
+}
+
+struct R<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+impl R<'_> {
+    fn take(&mut self, n: usize) -> Option<&[u8]> {
+        let s = self.b.get(self.i..self.i.checked_add(n)?)?;
+        self.i += n;
+        Some(s)
+    }
+    fn u8(&mut self) -> Option<u8> {
+        self.take(1)?.first().copied()
+    }
+    fn u16(&mut self) -> Option<u16> {
+        Some(u16::from_le_bytes(self.take(2)?.try_into().ok()?))
+    }
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+    fn i64(&mut self) -> Option<i64> {
+        Some(i64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+    fn len(&mut self) -> Option<usize> {
+        let n = usize::try_from(self.u64()?).ok()?;
+        // Egy hossz sem lehet nagyobb a hátralévő bájtoknál (kóros rekord ne foglaljon).
+        (n <= self.b.len().saturating_sub(self.i)).then_some(n)
+    }
+    fn bytes(&mut self) -> Option<Vec<u8>> {
+        let n = self.len()?;
+        Some(self.take(n)?.to_vec())
+    }
+    fn anchor(&mut self) -> Option<Anchor> {
+        let t = self.u8()?;
+        let v = self.u64()?;
+        match t {
+            0 => Some(Anchor::Orig(v)),
+            1 => Some(Anchor::Add(v)),
+            2 => Some(Anchor::End),
+            _ => None,
+        }
+    }
+    fn piece(&mut self) -> Option<Piece> {
+        let buf = if self.u8()? == 1 { Buf::Add } else { Buf::Orig };
+        Some(Piece {
+            buf,
+            start: self.u64()?,
+            len: self.u64()?,
+        })
+    }
+    fn vec<T>(&mut self, mut f: impl FnMut(&mut Self) -> Option<T>) -> Option<Vec<T>> {
+        let n = self.len()?;
+        let mut v = Vec::with_capacity(n.min(1 << 16));
+        for _ in 0..n {
+            v.push(f(self)?);
+        }
+        Some(v)
+    }
+    fn cid(&mut self) -> Option<ContainerId> {
+        Some(ContainerId::decode(self.u32()?))
+    }
+    fn delta(&mut self) -> Option<ChildDelta> {
+        Some(ChildDelta {
+            container: self.cid()?,
+            at: self.anchor()?,
+            inclusive: self.u8()? == 1,
+            delta: self.i64()?,
+        })
+    }
+    fn extra(&mut self) -> Option<ExtraCheckpoint> {
+        Some(ExtraCheckpoint {
+            container: self.cid()?,
+            at: self.anchor()?,
+            base_ordinal: self.i64()?,
+        })
+    }
+    fn path(&mut self) -> Option<Vec<u64>> {
+        self.vec(|r| r.u64())
+    }
+    fn txn(&mut self) -> Option<Txn> {
+        let seq = self.u64()?;
+        let at = self.u64()?;
+        let removed = self.vec(|r| r.piece())?;
+        let inserted = self.vec(|r| r.piece())?;
+        let reanchored = self.vec(|r| Some((r.u32()?, r.delta()?, r.delta()?)))?;
+        let extras_removed = self.vec(|r| Some((r.u32()?, r.extra()?)))?;
+        let deltas = self.vec(|r| r.delta())?;
+        let extras = self.vec(|r| r.extra())?;
+        let overlays = self.vec(|r| {
+            let start = r.anchor()?;
+            let last = r.anchor()?;
+            let kind = match r.u8()? {
+                0 => ContainerKind::Object,
+                1 => ContainerKind::Array,
+                _ => ContainerKind::Root,
+            };
+            let child_count = r.u64()?;
+            let checkpoints = r.vec(|r| Some((r.anchor()?, r.u64()?)))?;
+            Some(OverlayContainer {
+                start,
+                last,
+                kind,
+                child_count,
+                checkpoints,
+            })
+        })?;
+        let parent = self.path()?;
+        let rat = self.u64()?;
+        let rremoved = self.u64()?;
+        let rinserted = self.u64()?;
+        let collapse = match self.u8()? {
+            1 => Some(self.path()?),
+            _ => None,
+        };
+        let label = String::from_utf8(self.bytes()?).ok()?;
+        Some(Txn {
+            seq,
+            at,
+            removed,
+            inserted,
+            reanchored,
+            extras_removed,
+            deltas,
+            extras,
+            overlays,
+            rows: RowSplice {
+                parent,
+                at: rat,
+                removed: rremoved,
+                inserted: rinserted,
+                collapse,
+            },
+            label,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Record {
+    Add { off: u64, bytes: Vec<u8> },
+    Txn(Box<Txn>),
+    Undo(u64),
+    Redo(u64),
+}
+
+fn encode_record(kind: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len() + 9);
+    out.extend_from_slice(
+        &u32::try_from(payload.len())
+            .unwrap_or(u32::MAX)
+            .to_le_bytes(),
+    );
+    out.push(kind);
+    out.extend_from_slice(payload);
+    let mut h = crc32fast::Hasher::new();
+    h.update(&[kind]);
+    h.update(payload);
+    out.extend_from_slice(&h.finalize().to_le_bytes());
+    out
+}
+
+fn decode_record(kind: u8, p: &[u8]) -> Option<Record> {
+    let mut r = R { b: p, i: 0 };
+    let rec = match kind {
+        K_ADD => Record::Add {
+            off: r.u64()?,
+            bytes: r.bytes()?,
+        },
+        K_TXN => Record::Txn(Box::new(r.txn()?)),
+        K_UNDO => Record::Undo(r.u64()?),
+        K_REDO => Record::Redo(r.u64()?),
+        _ => return None,
+    };
+    (r.i == p.len()).then_some(rec)
+}
+
+/// Beolvasott sidecar: a fejléc, az ép rekordok és az utolsó ép rekord vége.
+#[derive(Debug)]
+pub struct Loaded {
+    pub header: Header,
+    pub records: Vec<Record>,
+    /// Az egyes rekordok vége (bájt-offset) — részleges újrajátszásnál itt csonkolunk.
+    pub ends: Vec<u64>,
+    pub valid_end: u64,
+    /// A farok sérült vagy csonka volt (áramkimaradás / összeomlás az írás közben).
+    pub torn: bool,
+}
+
+/// Sidecar beolvasása; `Ok(None)`, ha nincs érvényes fejléc.
+pub fn read(path: &Path) -> io::Result<Option<Loaded>> {
+    let mut f = File::open(path)?;
+    let mut data = Vec::new();
+    f.read_to_end(&mut data)?;
+    let slot = |i: usize| data.get(i * SLOT..(i + 1) * SLOT).and_then(Header::decode);
+    let header = match (slot(0), slot(1)) {
+        (Some(a), Some(b)) => {
+            if b.seq > a.seq {
+                b
+            } else {
+                a
+            }
+        }
+        (Some(h), None) | (None, Some(h)) => h,
+        (None, None) => return Ok(None),
+    };
+    let mut records = Vec::new();
+    let mut ends = Vec::new();
+    let mut i = RECORDS_AT as usize;
+    let mut torn = false;
+    while i < data.len() {
+        let rec = (|| {
+            let len = u32::from_le_bytes(data.get(i..i + 4)?.try_into().ok()?);
+            if len > MAX_RECORD {
+                return None;
+            }
+            let len = len as usize;
+            let kind = *data.get(i + 4)?;
+            let payload = data.get(i + 5..i + 5 + len)?;
+            let crc = u32::from_le_bytes(data.get(i + 5 + len..i + 9 + len)?.try_into().ok()?);
+            let mut h = crc32fast::Hasher::new();
+            h.update(&[kind]);
+            h.update(payload);
+            if h.finalize() != crc {
+                return None;
+            }
+            Some((decode_record(kind, payload)?, 9 + len))
+        })();
+        match rec {
+            Some((r, n)) => {
+                records.push(r);
+                i += n;
+                ends.push(i as u64);
+            }
+            None => {
+                torn = true;
+                break;
+            }
+        }
+    }
+    Ok(Some(Loaded {
+        header,
+        records,
+        ends,
+        valid_end: i.min(data.len()).max(RECORDS_AT as usize) as u64,
+        torn,
+    }))
+}
+
+/// A rekordok alkalmazása egy friss `EditMap`-re. Az első nem illeszkedő rekordnál megáll, és
+/// visszaadja, hány rekord ment át (a többi eldobandó — a fájl ott csonkolandó).
+pub fn replay(map: &mut EditMap, records: &[Record]) -> (usize, Option<String>) {
+    for (n, r) in records.iter().enumerate() {
+        let res = match r {
+            Record::Add { off, bytes } => {
+                if *off == map.add.len() as u64 {
+                    map.push_add(bytes);
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "add-buffer eltolás eltér ({off} ≠ {})",
+                        map.add.len()
+                    ))
+                }
+            }
+            Record::Txn(t) => map.replay((**t).clone()),
+            Record::Undo(seq) => match map.applied().last() {
+                Some(t) if t.seq == *seq => {
+                    map.undo();
+                    Ok(())
+                }
+                _ => Err(format!(
+                    "az undo ({seq}) nem a legutóbbi tranzakcióra vonatkozik"
+                )),
+            },
+            Record::Redo(seq) => match map.redo() {
+                Some(t) if t.seq == *seq => Ok(()),
+                _ => Err(format!("a redo ({seq}) nem illeszkedik")),
+            },
+        };
+        if let Err(e) = res {
+            return (n, Some(e));
+        }
+    }
+    (records.len(), None)
+}
+
+/// Az első `n` rekord utáni offset (ott kell csonkolni, ha csak ennyi illeszkedett).
+pub fn end_of(loaded: &Loaded, n: usize) -> u64 {
+    n.checked_sub(1)
+        .and_then(|i| loaded.ends.get(i).copied())
+        .unwrap_or(RECORDS_AT)
+}
+
+/// Írható sidecar.
+pub struct SidecarWriter {
+    file: File,
+    path: PathBuf,
+    /// Ennyi add-buffer bájt van már a naplóban.
+    add_logged: u64,
+}
+
+impl SidecarWriter {
+    /// Új sidecar (felülírja a régit): fejléc A + üres B slot, flush.
+    pub fn create(path: &Path, header: &Header) -> io::Result<Self> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)?;
+        file.write_all(&header.encode())?;
+        file.write_all(&[0u8; SLOT])?;
+        file.sync_all()?;
+        sync_dir(path);
+        Ok(Self {
+            file,
+            path: path.to_path_buf(),
+            add_logged: 0,
+        })
+    }
+
+    /// Meglévő sidecar folytatása az utolsó ép rekord után (a sérült farok levágva).
+    pub fn resume(path: &Path, valid_end: u64, add_logged: u64) -> io::Result<Self> {
+        let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+        file.set_len(valid_end)?;
+        file.seek(SeekFrom::Start(valid_end))?;
+        Ok(Self {
+            file,
+            path: path.to_path_buf(),
+            add_logged,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn put(&mut self, kind: u8, payload: &[u8]) -> io::Result<()> {
+        self.file.write_all(&encode_record(kind, payload))
+    }
+
+    /// Az add buffer még nem naplózott része + a tranzakció. Folyamat-összeomlást túlél (OS-cache);
+    /// áramkimaradás ellen a [`Self::sync`] (Ctrl+S) véd.
+    pub fn log_txn(&mut self, add: &[u8], t: &Txn) -> io::Result<()> {
+        let from = usize::try_from(self.add_logged).unwrap_or(usize::MAX);
+        if let Some(new) = add.get(from..)
+            && !new.is_empty()
+        {
+            let mut w = W(Vec::with_capacity(new.len() + 16));
+            w.u64(self.add_logged);
+            w.bytes(new);
+            self.put(K_ADD, &w.0)?;
+            self.add_logged = add.len() as u64;
+        }
+        let mut w = W(Vec::new());
+        w.txn(t);
+        self.put(K_TXN, &w.0)
+    }
+
+    pub fn log_undo(&mut self, seq: u64) -> io::Result<()> {
+        self.put(K_UNDO, &seq.to_le_bytes())
+    }
+
+    pub fn log_redo(&mut self, seq: u64) -> io::Result<()> {
+        self.put(K_REDO, &seq.to_le_bytes())
+    }
+
+    /// Tartóssági pont (`FlushFileBuffers` / `fsync`).
+    pub fn sync(&self) -> io::Result<()> {
+        self.file.sync_data()
+    }
+
+    /// A sidecar törlése (minden szerkesztés visszavonva / elvetve).
+    pub fn delete(self) -> io::Result<()> {
+        let path = self.path.clone();
+        drop(self.file);
+        std::fs::remove_file(&path)?;
+        sync_dir(&path);
+        Ok(())
+    }
+}
+
+fn sync_dir(_path: &Path) {
+    #[cfg(unix)]
+    if let Some(d) = _path.parent()
+        && let Ok(f) = File::open(d)
+    {
+        let _ = f.sync_all();
+    }
+}
+
+/// A fájl melletti sidecar helye.
+pub fn beside(base: &Path) -> PathBuf {
+    let mut s = base.as_os_str().to_owned();
+    s.push(".jvedit");
+    PathBuf::from(s)
+}
+
+/// Tartalék hely, ha a fájl könyvtára nem írható.
+pub fn fallback(fp: &Fingerprint) -> Option<PathBuf> {
+    let root = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("XDG_STATE_HOME").map(PathBuf::from))
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
+    let id: String = fp
+        .file_id
+        .iter()
+        .chain(fp.volume.to_le_bytes().iter())
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Some(
+        root.join("jsonviewer")
+            .join("sidecar")
+            .join(format!("{id}.jvedit")),
+    )
+}
+
+/// A meglévő sidecar megkeresése (először a fájl mellett).
+pub fn find(base: &Path, fp: &Fingerprint) -> Option<PathBuf> {
+    let b = beside(base);
+    if b.is_file() {
+        return Some(b);
+    }
+    fallback(fp).filter(|p| p.is_file())
+}
+
+/// Új sidecar: a fájl mellé, ha a könyvtár nem írható, a tartalék helyre.
+pub fn create_for(base: &Path, header: &Header) -> io::Result<SidecarWriter> {
+    match SidecarWriter::create(&beside(base), header) {
+        Ok(w) => Ok(w),
+        Err(e) => match fallback(&header.base) {
+            Some(p) => SidecarWriter::create(&p, header),
+            None => Err(e),
+        },
+    }
+}

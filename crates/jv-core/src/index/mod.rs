@@ -7,7 +7,8 @@ mod skeleton;
 pub use builder::{Builder, LineCounts};
 pub use parallel::{Stage2Chunk, local_stage2};
 pub use skeleton::{
-    BigContainer, Checkpoint, ContainerKind, ContainerUpdate, OPEN_END, Skeleton, SkeletonDelta,
+    BigContainer, Checkpoint, ContainerKind, ContainerUpdate, LineMark, OPEN_END, Skeleton,
+    SkeletonDelta,
 };
 
 use crate::config::{Format, IndexConfig};

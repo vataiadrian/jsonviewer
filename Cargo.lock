@@ -1787,6 +1787,7 @@ name = "jv-core"
 version = "0.1.0"
 dependencies = [
  "aho-corasick",
+ "crc32fast",
  "criterion",
  "crossbeam-channel",
  "memchr",
@@ -1796,6 +1797,7 @@ dependencies = [
  "rayon",
  "serde_json",
  "thiserror 2.0.21",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

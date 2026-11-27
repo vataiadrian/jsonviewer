@@ -1,4 +1,5 @@
 use crate::doc::{CLIPBOARD_LIMIT, OpenDoc};
+use crate::edit_ui::{DialogResult, EditDialog};
 use crate::measure::Measure;
 use crate::restore::Snapshot;
 use crate::tree::{TreeAction, palette};
@@ -6,11 +7,26 @@ use crate::util::{group, human_bytes, memory};
 use crate::watch::{FileState, FileWatch, WATCH_INTERVAL};
 use eframe::egui::{self, Key, Modifiers, RichText, ThemePreference};
 use jv_core::CoreError;
-use jv_core::search::{SearchEvent, SearchHandle, SearchQuery, spawn_search};
+use jv_core::edit::ops::Op;
+use jv_core::search::{SearchEvent, SearchHandle, SearchQuery, spawn_search, spawn_search_in};
 use jv_core::source::{Content, Mode};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+/// Narancs: nem véglegesített (csak a sidecarban lévő) módosítások jelzése.
+const PENDING: egui::Color32 = egui::Color32::from_rgb(0xF0, 0x8C, 0x1A);
+
+/// Háttérszálas export (Mentés másként) állapota.
+struct ExportJob {
+    target: PathBuf,
+    total: u64,
+    done: Arc<AtomicU64>,
+    cancel: Arc<AtomicBool>,
+    rx: std::sync::mpsc::Receiver<Result<u64, String>>,
+    started: Instant,
+}
 
 pub struct Args {
     pub file: Option<PathBuf>,
@@ -19,6 +35,8 @@ pub struct Args {
     pub screenshot: Option<PathBuf>,
     /// `--no-mmap`: pread mód (F11) erre a futásra.
     pub no_mmap: bool,
+    /// `--export KIMENET|-`: fej nélküli materializálás (sidecarral együtt), GUI nélkül.
+    pub export: Option<std::ffi::OsString>,
 }
 
 /// Ennyi találat offsetjét tároljuk (80 KB); a darabszám tovább számolódik.
@@ -103,6 +121,14 @@ pub struct App {
     /// „Elrejtés”: az adott fajtájú jelzés a következő megnyitásig nem jön újra (aktív lognál
     /// különben 1,5 s-onként visszajönne).
     muted: Vec<NoticeKind>,
+    /// Szerkesztő mód (Ctrl+E). Alapból olvasó mód: az Enter navigál, semmi nem módosul, a
+    /// fájl nincs zárolva.
+    pub editing: bool,
+    dialog: Option<EditDialog>,
+    confirm_discard: bool,
+    /// A nem alkalmazható sidecar sávja elrejtve („Megnyitás nélküle”).
+    conflict_hidden: bool,
+    export: Option<ExportJob>,
 }
 
 impl App {
@@ -148,6 +174,11 @@ impl App {
             },
             notice: None,
             muted: Vec::new(),
+            editing: false,
+            dialog: None,
+            confirm_discard: false,
+            conflict_hidden: false,
+            export: None,
         };
         if let Some(f) = args.file {
             app.open(f);
@@ -169,7 +200,10 @@ impl App {
     /// is megmarad.
     fn open_with(&mut self, path: PathBuf, snap: Option<Snapshot>) -> bool {
         self.search.handle = None; // Drop → cancel
-        self.doc = None; // IndexHandle Drop → cancel; Source Drop → unmap / handle bezárása
+        self.dialog = None;
+        self.confirm_discard = false;
+        self.conflict_hidden = false;
+        self.doc = None; // IndexHandle Drop → cancel; Source Drop → unmap / handle bezárása; sidecar flush, zár el
         self.notice = None;
         self.muted.clear();
         self.last_path = Some(path.clone());
@@ -186,9 +220,25 @@ impl App {
                     d.set_restore(s);
                 }
                 self.watch.watch(d.path.clone(), d.stamp);
+                let loaded = d.edit.loaded;
+                let conflict = d.edit.conflict.is_some();
                 self.doc = Some(d);
                 self.error = None;
                 self.pending_snapshot = None;
+                if conflict {
+                    self.editing = false;
+                } else if let Some((n, torn)) = loaded {
+                    // Meglévő sidecar: automatikusan szerkesztő módba lépünk.
+                    self.editing = true;
+                    self.flash(format!(
+                        "Sidecar betöltve: {n} nem véglegesített módosítás — szerkesztő mód{}",
+                        if torn {
+                            " (a napló sérült farka levágva)"
+                        } else {
+                            ""
+                        }
+                    ));
+                }
                 true
             }
             Err(e) => {
@@ -218,7 +268,15 @@ impl App {
             Some(d) => Some(d.snapshot()),
             None => self.pending_snapshot.take(),
         };
-        // A régi találatok offsetjei az új tartalomban értelmetlenek: töröljük, a szöveg marad.
+        self.mark_search_stale();
+        if self.open_with(path, snap) {
+            self.flash(format!("Újratöltve ({} ms)", t.elapsed().as_millis()));
+        }
+    }
+
+    /// A tartalom megváltozott (újratöltés, szerkesztés): a régi találatok offsetjei
+    /// értelmetlenek — töröljük őket, a keresett szöveg marad.
+    fn mark_search_stale(&mut self) {
         let s = &mut self.search;
         if s.query.is_some() || !s.hits.is_empty() || s.stale {
             s.handle = None;
@@ -233,9 +291,6 @@ impl App {
             s.query = None;
             s.message = None;
             s.stale = true;
-        }
-        if self.open_with(path, snap) {
-            self.flash(format!("Újratöltve ({} ms)", t.elapsed().as_millis()));
         }
     }
 
@@ -316,9 +371,17 @@ impl App {
         s.stale = false;
         s.started = Some(Instant::now());
         let ctx = self.ctx.clone();
-        match spawn_search(&d.path, d.src.len(), q.clone(), MAX_HITS, move || {
-            ctx.request_repaint()
-        }) {
+        let notify = move || ctx.request_repaint();
+        // Szerkesztett dokumentumban a logikai tartalomban keresünk (a találatok logikai offsetek).
+        let h = if d.src.map.is_identity() {
+            spawn_search(&d.path, d.src.len(), q.clone(), MAX_HITS, notify)
+        } else {
+            d.src
+                .reader(&d.path)
+                .map_err(CoreError::Io)
+                .and_then(|r| spawn_search_in(r, q.clone(), MAX_HITS, notify))
+        };
+        match h {
             Ok(h) => {
                 s.handle = Some(h);
                 s.query = Some(q);
@@ -395,7 +458,36 @@ impl App {
     fn handle_actions(&mut self, ctx: &egui::Context, actions: Vec<TreeAction>) {
         for a in actions {
             let Some(d) = &mut self.doc else { return };
+            let editing = self.editing && d.edit_blocker().is_none();
             match a {
+                TreeAction::Edit(p) if editing => {
+                    self.dialog = EditDialog::edit(d, &p);
+                }
+                TreeAction::InsertAfter(p) if editing => {
+                    if let Some((&last, parent)) = p.split_last() {
+                        self.dialog = EditDialog::insert(d, parent, last + 1);
+                    }
+                }
+                TreeAction::InsertInto(p) if editing => {
+                    self.dialog = EditDialog::insert(d, &p, 0);
+                    if self.dialog.is_none() {
+                        self.flash("Csak konténerbe (objektum / tömb) lehet gyereket beszúrni");
+                    }
+                }
+                TreeAction::Delete(p) if editing => {
+                    let msg = match d.commit(&Op::Delete { path: p }) {
+                        Ok(o) => {
+                            self.mark_search_stale();
+                            format!("{} — Ctrl+Z: visszavonás", o.label)
+                        }
+                        Err(e) => format!("Nem törölhető: {e}"),
+                    };
+                    self.flash(msg);
+                }
+                TreeAction::Edit(_)
+                | TreeAction::InsertAfter(_)
+                | TreeAction::InsertInto(_)
+                | TreeAction::Delete(_) => {}
                 TreeAction::CopyPath(p) => {
                     if let Some(s) = d.json_path(&p) {
                         ctx.copy_text(s.clone());
@@ -453,6 +545,332 @@ impl App {
         self.flash(msg);
     }
 
+    // ---------------- Szerkesztés (E1) ----------------
+
+    fn toggle_editing(&mut self) {
+        let Some(d) = &self.doc else { return };
+        if !self.editing
+            && let Some(why) = d.edit_blocker()
+        {
+            self.flash(format!("A szerkesztő mód nem kapcsolható be: {why}"));
+            return;
+        }
+        self.editing = !self.editing;
+        let pending = d.src.map.pending();
+        self.flash(match (self.editing, pending) {
+            (true, _) => "Szerkesztő mód (Enter: szerkesztés)".to_owned(),
+            (false, 0) => "Olvasó mód".to_owned(),
+            (false, n) => format!("Olvasó mód ({n} módosítás a sidecarban)"),
+        });
+    }
+
+    fn undo(&mut self) {
+        let Some(d) = &mut self.doc else { return };
+        let msg = match d.undo_edit() {
+            Some(l) => {
+                let left = d.src.map.pending();
+                let tail = if left == 0 {
+                    " — nincs több módosítás, a sidecar törölve, a fájl zárolása feloldva"
+                        .to_owned()
+                } else {
+                    String::new()
+                };
+                format!("Visszavonva: {l}{tail}")
+            }
+            None => "Nincs mit visszavonni".to_owned(),
+        };
+        self.mark_search_stale();
+        self.flash(msg);
+    }
+
+    fn redo(&mut self) {
+        let Some(d) = &mut self.doc else { return };
+        let msg = match d.redo_edit() {
+            Some(l) => format!("Újra: {l}"),
+            None => "Nincs mit újra végrehajtani".to_owned(),
+        };
+        self.mark_search_stale();
+        self.flash(msg);
+    }
+
+    /// Ctrl+S: a sidecar tartóssá tétele (az E1-ben a .json-hoz nem nyúlunk).
+    fn save_sidecar(&mut self) {
+        let Some(d) = &self.doc else { return };
+        let t = Instant::now();
+        let msg = match d.flush_sidecar() {
+            Ok(true) => format!(
+                "Sidecar lemezre írva ({:.1} ms) — a .json változatlan",
+                t.elapsed().as_secs_f64() * 1000.0
+            ),
+            Ok(false) => "Nincs nem véglegesített módosítás".to_owned(),
+            Err(e) => format!("A sidecar nem írható: {e}"),
+        };
+        self.flash(msg);
+    }
+
+    /// Exportálás / Mentés másként: a logikai tartalom kiírása háttérszálon (`.tmp` → rename).
+    fn start_export(&mut self) {
+        let Some(d) = &self.doc else { return };
+        if self.export.is_some() {
+            return;
+        }
+        let stem = d
+            .path
+            .file_stem()
+            .map_or_else(|| "export".to_owned(), |s| s.to_string_lossy().into_owned());
+        let ext = d
+            .path
+            .extension()
+            .map_or_else(|| "json".to_owned(), |s| s.to_string_lossy().into_owned());
+        let Some(target) = rfd::FileDialog::new()
+            .set_file_name(format!("{stem}.edited.{ext}"))
+            .save_file()
+        else {
+            return;
+        };
+        let same = match (
+            std::fs::canonicalize(&target),
+            std::fs::canonicalize(&d.path),
+        ) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => target == d.path,
+        };
+        if same {
+            self.flash("Az eredeti fájlra nem exportálhatsz — a helyben írás az E2-ben érkezik");
+            return;
+        }
+        let reader = match d.src.reader(&d.path) {
+            Ok(r) => r,
+            Err(e) => {
+                self.flash(format!("Az export nem indítható: {e}"));
+                return;
+            }
+        };
+        let total = reader.total();
+        let done = Arc::new(AtomicU64::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (done2, cancel2, target2, ctx) = (
+            Arc::clone(&done),
+            Arc::clone(&cancel),
+            target.clone(),
+            self.ctx.clone(),
+        );
+        let spawned = std::thread::Builder::new()
+            .name("jv-export".into())
+            .spawn(move || {
+                let mut last = Instant::now();
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    jv_core::edit::reader::export(reader, &target2, &cancel2, |n| {
+                        done2.store(n, Ordering::Relaxed);
+                        if last.elapsed() > Duration::from_millis(100) {
+                            last = Instant::now();
+                            ctx.request_repaint();
+                        }
+                    })
+                }));
+                let r = match r {
+                    Ok(Ok(n)) => Ok(n),
+                    Ok(Err(e)) => Err(e.to_string()),
+                    Err(_) => Err("az export szál pánikolt".to_owned()),
+                };
+                let _ = tx.send(r);
+                ctx.request_repaint();
+            });
+        match spawned {
+            Ok(_) => {
+                self.export = Some(ExportJob {
+                    target,
+                    total,
+                    done,
+                    cancel,
+                    rx,
+                    started: Instant::now(),
+                })
+            }
+            Err(e) => self.flash(format!("Az export nem indítható: {e}")),
+        }
+    }
+
+    fn poll_export(&mut self) {
+        let Some(job) = &self.export else { return };
+        let Ok(r) = job.rx.try_recv() else { return };
+        let msg = match r {
+            Ok(n) => format!(
+                "Exportálva: {} ({}, {:.1} s)",
+                job.target.display(),
+                human_bytes(n),
+                job.started.elapsed().as_secs_f64()
+            ),
+            Err(e) => format!("Export sikertelen: {e}"),
+        };
+        self.export = None;
+        self.flash(msg);
+    }
+
+    /// Narancs sáv a nem véglegesített módosításokról; ütközés- és zárjelzés; export-haladás.
+    fn edit_banner(&mut self, ui: &mut egui::Ui) {
+        let Some(d) = &self.doc else { return };
+        let pending = d.src.map.pending();
+        let conflict = d.edit.conflict.clone().filter(|_| !self.conflict_hidden);
+        let guard_error = d.edit.guard_error.clone();
+        let sidecar = d.edit.sidecar_path().map(|p| p.display().to_string());
+        if pending == 0 && conflict.is_none() && self.export.is_none() {
+            return;
+        }
+        let mut export = false;
+        let mut discard = false;
+        let mut set_aside = false;
+        let mut cancel_export = false;
+        egui::Panel::top("edits").show(ui, |ui| {
+            ui.add_space(2.0);
+            if let Some(c) = &conflict {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(
+                        ui.visuals().error_fg_color,
+                        format!(
+                            "A fájlhoz tartozó sidecar nem alkalmazható ({}): {}.",
+                            c.path.display(),
+                            c.reason
+                        ),
+                    );
+                    set_aside = ui
+                        .button("Sidecar félretétele (.bak)")
+                        .on_hover_text("Átnevezi .jvedit.bak-ra; utána a fájl szerkeszthető")
+                        .clicked();
+                    if ui
+                        .button("Megnyitás nélküle")
+                        .on_hover_text("A sidecar a helyén marad; ebben a munkamenetben nem szerkeszthetsz")
+                        .clicked()
+                    {
+                        self.conflict_hidden = true;
+                    }
+                });
+            }
+            if pending > 0 {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "● {} nem véglegesített módosítás (Sidecar) — A lemezen lévő .json még változatlan.",
+                            group(pending as u64)
+                        ))
+                        .color(PENDING)
+                        .strong(),
+                    )
+                    .on_hover_text(sidecar.unwrap_or_default());
+                    ui.add_enabled(false, egui::Button::new("Véglegesítés a .json-ba"))
+                        .on_disabled_hover_text(
+                            "Az E2-ben érkezik: helyben írás undo-naplóval. Addig: Exportálás új fájlba.",
+                        );
+                    export = ui
+                        .add_enabled(self.export.is_none(), egui::Button::new("Exportálás…"))
+                        .on_hover_text("A módosított tartalom kiírása új fájlba (Mentés másként)")
+                        .clicked();
+                    discard = ui
+                        .button("Sidecar elvetése…")
+                        .on_hover_text("Minden nem véglegesített módosítás eldobása; a .json zárolása feloldódik")
+                        .clicked();
+                });
+                if let Some(g) = &guard_error {
+                    ui.colored_label(ui.visuals().warn_fg_color, format!("⚠ {g}"));
+                }
+            }
+            if let Some(job) = &self.export {
+                ui.horizontal(|ui| {
+                    let n = job.done.load(Ordering::Relaxed);
+                    let frac = n as f32 / job.total.max(1) as f32;
+                    let secs = job.started.elapsed().as_secs_f64().max(0.001);
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .desired_width(240.0)
+                            .text(format!(
+                                "Export: {:.0} % · {:.0} MB/s",
+                                frac * 100.0,
+                                n as f64 / secs / 1e6
+                            )),
+                    );
+                    cancel_export = ui.button("Megszakítás").clicked();
+                });
+            }
+            ui.add_space(2.0);
+        });
+        if cancel_export && let Some(j) = &self.export {
+            j.cancel.store(true, Ordering::Relaxed);
+        }
+        if export {
+            self.start_export();
+        }
+        if discard {
+            self.confirm_discard = true;
+        }
+        if set_aside && let Some(d) = &mut self.doc {
+            match d.discard_sidecar() {
+                Ok(()) => {
+                    self.flash("A sidecar félretéve (.jvedit.bak)");
+                    self.reload();
+                }
+                Err(e) => self.flash(format!("A sidecar nem tehető félre: {e}")),
+            }
+        }
+    }
+
+    fn show_dialogs(&mut self, ctx: &egui::Context) {
+        if let (Some(dlg), Some(d)) = (&mut self.dialog, &mut self.doc) {
+            match dlg.show(ctx, d) {
+                DialogResult::Open => {}
+                DialogResult::Cancelled => self.dialog = None,
+                DialogResult::Committed(labels) => {
+                    self.dialog = None;
+                    self.mark_search_stale();
+                    self.flash(format!("{} — Ctrl+Z: visszavonás", labels.join("; ")));
+                }
+            }
+        }
+        if self.confirm_discard {
+            let n = self.doc.as_ref().map_or(0, |d| d.src.map.pending());
+            let mut close = false;
+            let mut go = false;
+            egui::Window::new("Sidecar elvetése")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label(format!(
+                        "Elveted a(z) {} nem véglegesített módosítást?",
+                        group(n as u64)
+                    ));
+                    ui.label(
+                        "A sidecar törlődik, a .json változatlan marad, a zárolás feloldódik.",
+                    );
+                    ui.label(RichText::new("Ez nem vonható vissza.").strong());
+                    ui.horizontal(|ui| {
+                        go = ui.button("Elvetés").clicked();
+                        close = ui.button("Mégse").clicked();
+                    });
+                });
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                close = true;
+            }
+            if go && let Some(d) = &mut self.doc {
+                let r = d.discard_sidecar();
+                self.confirm_discard = false;
+                match r {
+                    Ok(()) => {
+                        // A nézet (kinyitott ágak, pozíció) megmarad; a tartalom az eredeti.
+                        self.reload();
+                        self.flash(format!(
+                            "{} módosítás elvetve — a sidecar törölve",
+                            group(n as u64)
+                        ));
+                    }
+                    Err(e) => self.flash(format!("Az elvetés nem sikerült: {e}")),
+                }
+            } else if close {
+                self.confirm_discard = false;
+            }
+        }
+    }
+
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             if ui.button("Megnyitás…").clicked()
@@ -503,6 +921,42 @@ impl App {
             {
                 self.search.open = true;
                 self.search.focus = true;
+            }
+            ui.separator();
+            if ui
+                .add_enabled(has_doc, egui::Button::selectable(self.editing, "✏ Szerkesztés"))
+                .on_hover_text(
+                    "Ctrl+E — szerkesztő mód. Enter / F2: szerkesztés, Insert: új elem utána, \
+                     Shift+Insert: új elem a konténer elejére, Delete: törlés, Ctrl+Z / Ctrl+Y: \
+                     visszavonás / újra, Ctrl+S: a sidecar lemezre írása. A módosítások a \
+                     <fájl>.jvedit sidecarba kerülnek, a .json érintetlen marad. Olvasó módban \
+                     semmi nem módosul, és a fájl nincs zárolva.",
+                )
+                .clicked()
+            {
+                self.toggle_editing();
+            }
+            if self.editing
+                && let Some(d) = &self.doc
+            {
+                let (u, r) = (d.src.map.pending() > 0, d.src.map.can_redo());
+                if ui
+                    .add_enabled(u, egui::Button::new("↶"))
+                    .on_hover_text(format!(
+                        "Visszavonás (Ctrl+Z){}",
+                        d.src.map.last_label().map_or(String::new(), |l| format!(": {l}"))
+                    ))
+                    .clicked()
+                {
+                    self.undo();
+                }
+                if ui
+                    .add_enabled(r, egui::Button::new("↷"))
+                    .on_hover_text("Újra (Ctrl+Y)")
+                    .clicked()
+                {
+                    self.redo();
+                }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let label = if self.dark {
@@ -608,7 +1062,7 @@ impl App {
             if self.search.stale {
                 ui.colored_label(
                     ui.visuals().warn_fg_color,
-                    "A fájl újratöltődött — a korábbi találatok elavultak.",
+                    "A tartalom megváltozott (újratöltés / szerkesztés) — a korábbi találatok elavultak.",
                 );
                 if ui.button("Újrakeresés").clicked() {
                     start = true;
@@ -686,11 +1140,11 @@ impl App {
                 };
                 ui.label(RichText::new(mode).weak()).on_hover_text(tip);
                 ui.separator();
-                let root_n = d.skel.root().map_or(0, |r| r.child_count);
+                let root_n = d.ix().root_children();
                 let elems = if d.skel.format == jv_core::Format::Ndjson {
                     format!("{} sor", group(root_n))
                 } else {
-                    let top = d.skel.containers.get(1).filter(|c| c.parent == 0).map(|c| c.child_count);
+                    let top = d.skel.containers.get(1).filter(|c| c.parent == 0).and_then(|_| d.ix().container(1)).map(|c| c.child_count);
                     top.map_or_else(|| format!("{} top-level érték", group(root_n)), |n| format!("{} elem a gyökérben", group(n)))
                 };
                 ui.label(elems);
@@ -711,11 +1165,12 @@ impl App {
                     let first = d.skel.errors.first().copied();
                     let label = format!("(!) {} hiba", group(d.skel.error_count));
                     let hover = first.map_or(String::new(), |e| {
-                        let line = d.skel.line_of(&d.src, e.offset).map_or(String::new(), |l| format!("{}. sor, ", l + 1));
+                        let line = d.skel.line_of(&d.src.base, e.offset).map_or(String::new(), |l| format!("{}. sor, ", l + 1));
                         format!("Első: {}{} — kattints az ugráshoz", line, e)
                     });
                     if ui.add(egui::Button::new(RichText::new(label).color(ui.visuals().error_fg_color))).on_hover_text(hover).clicked() {
-                        jump_error = first.map(|e| e.offset);
+                        // A hibák eredeti offsetek: szerkesztett dokumentumban logikaira fordítjuk.
+                        jump_error = first.map(|e| d.ix().logical_of_orig(e.offset));
                     }
                 }
             } else {
@@ -732,7 +1187,8 @@ impl App {
                 }
                 if let Some((m, at)) = &self.status
                     && at.elapsed() < Duration::from_secs(4) {
-                        ui.label(RichText::new(m).italics());
+                        // Levágva, hogy ne csússzon rá a bal oldali címkékre.
+                        ui.add(egui::Label::new(RichText::new(m).italics()).truncate());
                     }
             });
         });
@@ -769,6 +1225,30 @@ impl eframe::App for App {
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F5)) {
             self.reload();
         }
+        let modal = self.dialog.is_some() || self.confirm_discard;
+        if !modal && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::E)) {
+            self.toggle_editing();
+        }
+        if !modal && !self.search.has_focus {
+            let (redo, undo, save) = ctx.input_mut(|i| {
+                (
+                    i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
+                        || i.consume_key(Modifiers::COMMAND, Key::Y),
+                    i.consume_key(Modifiers::COMMAND, Key::Z),
+                    i.consume_key(Modifiers::COMMAND, Key::S),
+                )
+            });
+            if self.editing && undo {
+                self.undo();
+            }
+            if self.editing && redo {
+                self.redo();
+            }
+            if save {
+                self.save_sidecar();
+            }
+        }
+        self.poll_export();
         // Változásfigyelés: a szál fókuszban 1,5 s-onként ellenőriz, és csak változáskor ébreszt;
         // fókusz nélkül alszik. Itt csak a fókuszt közöljük és átvesszük az eredményt.
         self.watch.set_focused(ctx.input(|i| i.focused));
@@ -791,7 +1271,7 @@ impl eframe::App for App {
             }
         }
         self.pump_search();
-        busy |= self.search.handle.is_some();
+        busy |= self.search.handle.is_some() || self.export.is_some();
 
         egui::Panel::top("toolbar").show(ui, |ui| {
             ui.add_space(2.0);
@@ -826,6 +1306,7 @@ impl eframe::App for App {
                 self.reload();
             }
         }
+        self.edit_banner(ui);
         if self.search.open && self.doc.is_some() {
             egui::Panel::top("search").show(ui, |ui| {
                 ui.add_space(2.0);
@@ -839,7 +1320,8 @@ impl eframe::App for App {
             ui.add_space(2.0);
         });
         let pal = palette(ui.visuals().dark_mode);
-        let keyboard = !self.search.has_focus;
+        let keyboard = !self.search.has_focus && !modal;
+        let editing = self.editing;
         let mut actions = Vec::new();
         egui::CentralPanel::default()
             // Kitöltés nélkül az eframe fix sötét törlőszíne látszana át világos témában is.
@@ -880,7 +1362,7 @@ impl eframe::App for App {
                             self.error = Some(e.to_string());
                         }
                     }
-                    Some(d) => actions = d.show_tree(ui, &pal, keyboard),
+                    Some(d) => actions = d.show_tree(ui, &pal, keyboard, editing),
                     None => {
                         ui.centered_and_justified(|ui| {
                             ui.label(
@@ -895,6 +1377,7 @@ impl eframe::App for App {
                 }
             });
         self.handle_actions(&ctx, actions);
+        self.show_dialogs(&ctx);
 
         if let Some(mut m) = self.measure.take() {
             m.step(self, &ctx);

@@ -165,7 +165,7 @@ fn stage_benches(c: &mut Criterion) {
         let cks: usize = skel.containers.iter().map(|c| c.checkpoints.len()).sum();
         let mem = skel.containers.len() * std::mem::size_of::<jv_core::index::BigContainer>()
             + cks * std::mem::size_of::<jv_core::index::Checkpoint>()
-            + skel.line_table.len() * 8;
+            + skel.line_table.len() * std::mem::size_of::<jv_core::index::LineMark>();
         eprintln!(
             "[{name}] fájl: {:.1} MiB, nagy konténer: {}, checkpoint: {cks}, skeleton ≈ {:.1} KiB ({:.4} %)",
             data.len() as f64 / MIB as f64,

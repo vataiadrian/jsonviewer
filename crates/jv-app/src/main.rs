@@ -12,6 +12,8 @@
 
 mod app;
 mod doc;
+mod edit_ui;
+mod editing;
 mod measure;
 mod restore;
 mod tree;
@@ -23,7 +25,8 @@ use eframe::egui;
 use std::path::PathBuf;
 use std::time::Instant;
 
-const USAGE: &str = "Használat: jsonviewer [FÁJL] [--no-mmap] [--measure KIMENET.json] [--search SZÖVEG] [--screenshot KÉP.png]";
+const USAGE: &str = "Használat: jsonviewer [FÁJL] [--no-mmap] [--measure KIMENET.json] [--search SZÖVEG] [--screenshot KÉP.png]
+           jsonviewer FÁJL --export KIMENET|-   (a .jvedit sidecar módosításaival együtt; '-' = stdout)";
 
 fn parse_args() -> Result<Args, String> {
     let mut args = Args {
@@ -32,6 +35,7 @@ fn parse_args() -> Result<Args, String> {
         measure_search: None,
         screenshot: None,
         no_mmap: false,
+        export: None,
     };
     let mut it = std::env::args_os().skip(1);
     while let Some(a) = it.next() {
@@ -47,6 +51,7 @@ fn parse_args() -> Result<Args, String> {
                 args.screenshot = Some(it.next().map(PathBuf::from).ok_or(USAGE)?)
             }
             Some("--no-mmap") => args.no_mmap = true,
+            Some("--export") => args.export = Some(it.next().ok_or(USAGE)?),
             Some("-h" | "--help") => return Err(USAGE.into()),
             _ if args.file.is_none() => args.file = Some(PathBuf::from(a)),
             _ => return Err(USAGE.into()),
@@ -57,13 +62,31 @@ fn parse_args() -> Result<Args, String> {
 
 fn main() -> eframe::Result {
     let t0 = Instant::now();
-    let args = match parse_args() {
+    let mut args = match parse_args() {
         Ok(a) => a,
         Err(msg) => {
             eprintln!("{msg}");
             std::process::exit(2);
         }
     };
+    if let Some(out) = args.export.take() {
+        let Some(file) = args.file.as_ref() else {
+            eprintln!("{USAGE}");
+            std::process::exit(2);
+        };
+        match editing::export_cli(file, &out) {
+            Ok(n) => {
+                if out != "-" {
+                    eprintln!("Exportálva: {} bájt", n);
+                }
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("Export sikertelen: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
     let measuring = args.measure_out.is_some();
     let title = args.file.as_ref().and_then(|p| p.file_name()).map_or_else(
         || "jsonviewer".to_owned(),

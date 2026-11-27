@@ -61,6 +61,13 @@ pub enum TreeAction {
     CopySubtree(Vec<u64>),
     ExpandAll(Vec<u64>),
     CollapseSubtree(Vec<u64>),
+    /// Szerkesztő mód (E1): érték / kulcs szerkesztése.
+    Edit(Vec<u64>),
+    /// Új testvér a kijelölt után.
+    InsertAfter(Vec<u64>),
+    /// Új gyerek a kijelölt konténer elejére.
+    InsertInto(Vec<u64>),
+    Delete(Vec<u64>),
 }
 
 const ROW_H: f32 = 20.0;
@@ -135,7 +142,7 @@ fn row_job(od: &OpenDoc, row: &RowData, pal: &Palette, font: &FontId) -> LayoutJ
         ParentKind::Root => {
             let single = od.skel.format == Format::Json
                 && od.rows.row_count() > 0
-                && od.skel.root().is_some_and(|r| r.child_count == 1);
+                && od.ix().root_children() == 1;
             if single {
                 push(&mut job, "$  ", pal.dim);
             } else {
@@ -260,7 +267,13 @@ impl OpenDoc {
         }
     }
 
-    fn handle_keys(&mut self, ui: &Ui, full_rows: u64, actions: &mut Vec<TreeAction>) {
+    fn handle_keys(
+        &mut self,
+        ui: &Ui,
+        full_rows: u64,
+        editing: bool,
+        actions: &mut Vec<TreeAction>,
+    ) {
         let total = self.rows.row_count();
         if total == 0 {
             return;
@@ -270,6 +283,21 @@ impl OpenDoc {
             .selected
             .as_ref()
             .and_then(|p| self.rows.row_of(p));
+        // Szerkesztő módban az Enter / F2 szerkeszt, az Insert / Delete módosít; olvasó módban
+        // ezek nem csinálnak semmit (az Enter nyit/zár), így semmi nem módosul véletlenül.
+        let (edit, ins_after, ins_into, del) = if editing {
+            ui.input_mut(|i| {
+                (
+                    i.consume_key(Modifiers::NONE, Key::Enter)
+                        || i.consume_key(Modifiers::NONE, Key::F2),
+                    i.consume_key(Modifiers::NONE, Key::Insert),
+                    i.consume_key(Modifiers::SHIFT, Key::Insert),
+                    i.consume_key(Modifiers::NONE, Key::Delete),
+                )
+            })
+        } else {
+            (false, false, false, false)
+        };
         let (down, up, pgdn, pgup, home, end, right, left, enter, copy) = ui.input_mut(|i| {
             (
                 i.consume_key(Modifiers::NONE, Key::ArrowDown),
@@ -311,8 +339,27 @@ impl OpenDoc {
             return;
         }
         let Some(path) = self.view.selected.clone() else {
+            if ins_after && editing && self.rows.row_count() == 0 {
+                actions.push(TreeAction::InsertInto(Vec::new()));
+            }
             return;
         };
+        if edit {
+            actions.push(TreeAction::Edit(path));
+            return;
+        }
+        if ins_after {
+            actions.push(TreeAction::InsertAfter(path));
+            return;
+        }
+        if ins_into {
+            actions.push(TreeAction::InsertInto(path));
+            return;
+        }
+        if del {
+            actions.push(TreeAction::Delete(path));
+            return;
+        }
         if right {
             if self.rows.is_expanded(&path) {
                 self.select_row(cur + 1, full_rows);
@@ -334,8 +381,15 @@ impl OpenDoc {
         }
     }
 
-    /// A fa kirajzolása. `keyboard`: kezelje-e a billentyűket (nem, ha a keresőmező fókuszban van).
-    pub fn show_tree(&mut self, ui: &mut Ui, pal: &Palette, keyboard: bool) -> Vec<TreeAction> {
+    /// A fa kirajzolása. `keyboard`: kezelje-e a billentyűket (nem, ha a keresőmező fókuszban van);
+    /// `editing`: szerkesztő mód (E1).
+    pub fn show_tree(
+        &mut self,
+        ui: &mut Ui,
+        pal: &Palette,
+        keyboard: bool,
+        editing: bool,
+    ) -> Vec<TreeAction> {
         let mut actions = Vec::new();
         let full = ui.available_rect_before_wrap();
         let list_rect =
@@ -372,7 +426,7 @@ impl OpenDoc {
             self.view.frac = 0.0;
         }
         if keyboard {
-            self.handle_keys(ui, full_rows, &mut actions);
+            self.handle_keys(ui, full_rows, editing, &mut actions);
         }
         if self.view.top_row > max_top {
             self.view.top_row = max_top;
@@ -445,7 +499,9 @@ impl OpenDoc {
             let x = indent_x(list_rect.left(), row.path.len());
             let on_triangle = row.info.kind.is_container() && p.x >= x - 2.0 && p.x <= x + 14.0;
             self.view.selected = Some(row.path.clone());
-            if (resp.clicked() && on_triangle) || resp.double_clicked() {
+            if resp.double_clicked() && editing && !row.info.kind.is_container() {
+                actions.push(TreeAction::Edit(row.path.clone()));
+            } else if (resp.clicked() && on_triangle) || resp.double_clicked() {
                 self.toggle(&row.path);
             }
         }
@@ -472,8 +528,27 @@ impl OpenDoc {
                 ui.close();
             }
             if ui.button("Összecsuk").clicked() {
-                actions.push(TreeAction::CollapseSubtree(path));
+                actions.push(TreeAction::CollapseSubtree(path.clone()));
                 ui.close();
+            }
+            if editing {
+                ui.separator();
+                if ui.button("Szerkesztés (Enter / F2)").clicked() {
+                    actions.push(TreeAction::Edit(path.clone()));
+                    ui.close();
+                }
+                if ui.button("Új elem utána (Insert)").clicked() {
+                    actions.push(TreeAction::InsertAfter(path.clone()));
+                    ui.close();
+                }
+                if ui.button("Új elem az elejére (Shift+Insert)").clicked() {
+                    actions.push(TreeAction::InsertInto(path.clone()));
+                    ui.close();
+                }
+                if ui.button("Törlés (Delete)").clicked() {
+                    actions.push(TreeAction::Delete(path));
+                    ui.close();
+                }
             }
         });
 

@@ -5,7 +5,8 @@
 
 use crate::bytes::{ByteSource, Bytes};
 use crate::config::{Format, IndexConfig};
-use crate::index::{BigContainer, ContainerKind, Skeleton};
+use crate::edit::IndexView;
+use crate::index::{ContainerKind, Skeleton};
 use crate::text::{decode_string, key_segment, value_after_key};
 use crate::window::{Context, Kind, NoBig, Stop, Tape, parse_siblings, parse_value};
 
@@ -52,24 +53,21 @@ const SCAN_BATCH: u64 = 4096;
 /// [`crate::source::Source`] (mmap vagy pread). Minden művelet csak a szükséges ablakot kéri le.
 pub struct Doc<'a, S: ByteSource + ?Sized = [u8]> {
     pub src: &'a S,
-    pub skel: &'a Skeleton,
+    /// Logikai index-nézet (szerkesztés nélkül a Skeleton maga).
+    pub ix: IndexView<'a>,
     pub budget: u32,
-}
-
-/// A `ordinal`-adik gyerek checkpointja, ha van, és a `pos` után esik (előrehaladás garantált).
-fn checkpoint_exactly(c: &BigContainer, ordinal: u64, pos: u64) -> Option<u64> {
-    let i = c
-        .checkpoints
-        .binary_search_by_key(&ordinal, |k| k.ordinal)
-        .ok()?;
-    c.checkpoints.get(i).map(|k| k.offset).filter(|&o| o > pos)
 }
 
 impl<'a, S: ByteSource + ?Sized> Doc<'a, S> {
     pub fn new(src: &'a S, skel: &'a Skeleton, cfg: &IndexConfig) -> Self {
+        Self::with_index(src, IndexView::plain(skel), cfg)
+    }
+
+    /// Szerkesztett dokumentum: a `src` logikai bájtforrás, az `ix` a hozzá tartozó nézet.
+    pub fn with_index(src: &'a S, ix: IndexView<'a>, cfg: &IndexConfig) -> Self {
         Self {
             src,
-            skel,
+            ix,
             budget: cfg.window_budget(),
         }
     }
@@ -96,7 +94,7 @@ impl<'a, S: ByteSource + ?Sized> Doc<'a, S> {
         let mut len = self.win_len();
         loop {
             let w = self.src.window(pos, len);
-            let tape = parse_siblings(w.bytes(), pos, ctx, want, self.budget, self.skel);
+            let tape = parse_siblings(w.bytes(), pos, ctx, want, self.budget, &self.ix);
             let short = !w.bytes().reaches_eof()
                 && tape.stop == Stop::Budget
                 && tape.resume.is_none()
@@ -114,7 +112,7 @@ impl<'a, S: ByteSource + ?Sized> Doc<'a, S> {
     fn context(&self, kind: ContainerKind) -> Context {
         match kind {
             ContainerKind::Root => Context::Root {
-                ndjson: self.skel.format == Format::Ndjson,
+                ndjson: self.ix.format() == Format::Ndjson,
             },
             ContainerKind::Object => Context::Object,
             ContainerKind::Array => Context::Array,
@@ -129,7 +127,7 @@ impl<'a, S: ByteSource + ?Sized> Doc<'a, S> {
 
     pub fn child_count(&self, node: NodeRef) -> u64 {
         match node {
-            NodeRef::Big(i) => self.skel.container(i).map_or(0, |c| c.child_count),
+            NodeRef::Big(i) => self.ix.container(i).map_or(0, |c| c.child_count),
             NodeRef::Small(s) => self
                 .small_tape(s)
                 .1
@@ -153,8 +151,8 @@ impl<'a, S: ByteSource + ?Sized> Doc<'a, S> {
             },
             None => start,
         };
-        let big = node.big().then(|| self.skel.big_at(value)).flatten();
-        let n = match big.and_then(|b| self.skel.container(b)) {
+        let big = node.big().then(|| self.ix.big_at(value)).flatten();
+        let n = match big.and_then(|b| self.ix.container(b)) {
             Some(c) => c.child_count,
             None => u64::from(node.n()),
         };
@@ -188,14 +186,13 @@ impl<'a, S: ByteSource + ?Sized> Doc<'a, S> {
                 }
             }
             NodeRef::Big(idx) => {
-                let Some(c) = self.skel.container(idx) else {
+                let Some(c) = self.ix.container(idx) else {
                     return out;
                 };
-                let Some(ck) = c.checkpoint_for_ordinal(from) else {
+                let Some((mut pos, mut ord)) = self.ix.ck_for_ordinal(idx, from) else {
                     return out;
                 };
                 let ctx = self.context(c.kind);
-                let (mut pos, mut ord) = (ck.offset, ck.ordinal);
                 while out.len() < count && ord < c.child_count {
                     let want = (from.saturating_sub(ord)) + (count - out.len()) as u64;
                     let (w, tape) = self.siblings_adaptive(pos, ctx, want);
@@ -213,7 +210,7 @@ impl<'a, S: ByteSource + ?Sized> Doc<'a, S> {
                         (Stop::Complete, _) => break,
                         // Nem folytatható szalag (túl hosszú elem, korlátos whitespace, ablakvég):
                         // a következő ordinal checkpointjára ugrunk (F4/F5) — a C-szabály szerint van.
-                        _ => match checkpoint_exactly(c, ord, pos) {
+                        _ => match self.ix.ck_exactly(idx, ord, pos) {
                             Some(o) => pos = o,
                             None => break,
                         },
@@ -269,13 +266,12 @@ impl<'a, S: ByteSource + ?Sized> Doc<'a, S> {
     }
 
     fn locate_in_big(&self, idx: u32, offset: u64) -> Option<ChildInfo> {
-        let c = self.skel.container(idx)?;
+        let c = self.ix.container(idx)?;
         if c.kind != ContainerKind::Root && (offset < c.start || offset >= c.end) {
             return None;
         }
-        let ck = c.checkpoint_for_offset(offset)?;
+        let (mut pos, mut ord) = self.ix.ck_for_offset(idx, offset)?;
         let ctx = self.context(c.kind);
-        let (mut pos, mut ord) = (ck.offset, ck.ordinal);
         let mut best: Option<ChildInfo> = None;
         loop {
             let (w, tape) = self.siblings_adaptive(pos, ctx, SCAN_BATCH);
@@ -291,7 +287,7 @@ impl<'a, S: ByteSource + ?Sized> Doc<'a, S> {
             match (tape.stop, tape.resume) {
                 (Stop::Count | Stop::Budget, Some(r)) if r > pos => pos = r,
                 (Stop::Complete, _) => return best.filter(|b| self.contains(b, offset, end)),
-                _ => match checkpoint_exactly(c, ord, pos) {
+                _ => match self.ix.ck_exactly(idx, ord, pos) {
                     // A következő gyerek a cél után kezdődik: a cél az előzőben van.
                     Some(o) if o > offset => {
                         return best.filter(|b| self.contains(b, offset, Some(o)));
@@ -306,7 +302,7 @@ impl<'a, S: ByteSource + ?Sized> Doc<'a, S> {
     /// Tartalmazza-e a gyerek az offsetet. Nagy gyereknél a skeleton vége pontos; kicsinél
     /// a következő testvér eleje (vagy a szülő vége) a felső korlát.
     fn contains(&self, info: &ChildInfo, offset: u64, upper: Option<u64>) -> bool {
-        if let Some(c) = info.big.and_then(|b| self.skel.container(b)) {
+        if let Some(c) = info.big.and_then(|b| self.ix.container(b)) {
             return offset < c.end;
         }
         upper.is_none_or(|u| offset < u)
@@ -340,7 +336,7 @@ impl<'a, S: ByteSource + ?Sized> Doc<'a, S> {
 
     /// Egy érték (részfa) vége: nagy konténernél a skeletonból, kicsinél parse-olva, skalárnál a hossz.
     pub fn value_end(&self, info: &ChildInfo) -> u64 {
-        if let Some(c) = info.big.and_then(|b| self.skel.container(b)) {
+        if let Some(c) = info.big.and_then(|b| self.ix.container(b)) {
             return c.end.min(self.src.len());
         }
         if info.kind.is_container() {
@@ -353,8 +349,7 @@ impl<'a, S: ByteSource + ?Sized> Doc<'a, S> {
     /// NDJSON-ban / több top-level értéknél `$[sor]`.
     pub fn json_path(&self, path: &[ChildInfo]) -> String {
         let mut s = String::from("$");
-        let single_root = self.skel.format == Format::Json
-            && self.skel.root().is_some_and(|r| r.child_count <= 1);
+        let single_root = self.ix.format() == Format::Json && self.ix.root_children() <= 1;
         for (depth, step) in path.iter().enumerate() {
             if depth == 0 {
                 if !single_root {
