@@ -9,7 +9,7 @@ use crate::error::{ErrorKind, ParseError};
 use crate::scan::{ChunkTokens, ScanState, Tok, tok_kind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Expect {
+pub(super) enum Expect {
     ValueOrClose,
     Value,
     CommaOrClose,
@@ -19,21 +19,21 @@ enum Expect {
     MemberValue,
 }
 
-#[derive(Debug)]
-struct Frame {
-    start: u64,
-    kind: ContainerKind,
-    expect: Expect,
-    child_count: u64,
-    first_child: Option<u64>,
-    last_ckpt: u64,
+#[derive(Clone, Debug)]
+pub(super) struct Frame {
+    pub(super) start: u64,
+    pub(super) kind: ContainerKind,
+    pub(super) expect: Expect,
+    pub(super) child_count: u64,
+    pub(super) first_child: Option<u64>,
+    pub(super) last_ckpt: u64,
     /// Előléptetés előtti checkpointok (ordinal > 0). Csak > C span-ű konténernél allokál.
-    ckpts: Vec<Checkpoint>,
-    skel: Option<u32>,
+    pub(super) ckpts: Vec<Checkpoint>,
+    pub(super) skel: Option<u32>,
 }
 
 impl Frame {
-    fn new(start: u64, kind: ContainerKind) -> Self {
+    pub(super) fn new(start: u64, kind: ContainerKind) -> Self {
         let expect = match kind {
             ContainerKind::Object => Expect::KeyOrClose,
             ContainerKind::Array => Expect::ValueOrClose,
@@ -93,11 +93,13 @@ pub struct Builder {
     big_threshold: u64,
     checkpoint_gap: u64,
     max_errors: usize,
+    /// Hibatárolási korlát alapja: a chunk-lokális builder szegmensenként max_errors-t tárol.
+    pub(super) error_floor: usize,
     ndjson: bool,
-    skel: Skeleton,
-    stack: Vec<Frame>,
-    promoted: usize,
-    last_string_start: Option<u64>,
+    pub(super) skel: Skeleton,
+    pub(super) stack: Vec<Frame>,
+    pub(super) promoted: usize,
+    pub(super) last_string_start: Option<u64>,
     newlines_before: u64,
     // publikálási vízjelek a deltákhoz
     pub_containers: usize,
@@ -127,6 +129,7 @@ impl Builder {
             big_threshold: cfg.big_threshold,
             checkpoint_gap: cfg.checkpoint_gap,
             max_errors: cfg.max_errors,
+            error_floor: 0,
             ndjson: cfg.format == Format::Ndjson,
             skel,
             stack: vec![root],
@@ -208,6 +211,10 @@ impl Builder {
         }
     }
 
+    pub(super) fn is_ndjson(&self) -> bool {
+        self.ndjson
+    }
+
     fn top_expect(&self) -> Option<Expect> {
         self.stack.last().map(|f| f.expect)
     }
@@ -218,15 +225,15 @@ impl Builder {
         }
     }
 
-    fn error(&mut self, offset: u64, kind: ErrorKind) {
+    pub(super) fn error(&mut self, offset: u64, kind: ErrorKind) {
         self.skel.error_count += 1;
-        if self.skel.errors.len() < self.max_errors {
+        if self.skel.errors.len() - self.error_floor < self.max_errors {
             self.skel.errors.push(ParseError { offset, kind });
         }
     }
 
     /// A stack alján lévő, T-t már elérő konténerek előléptetése (szülő mindig a gyerek előtt).
-    fn promote(&mut self, pos: u64) {
+    pub(super) fn promote(&mut self, pos: u64) {
         while let Some(f) = self.stack.get(self.promoted) {
             if pos + 1 - f.start < self.big_threshold {
                 break;
@@ -305,7 +312,7 @@ impl Builder {
         }
     }
 
-    fn value_start(&mut self, pos: u64) {
+    pub(super) fn value_start(&mut self, pos: u64) {
         let Some(f) = self.stack.last() else { return };
         let (kind, expect) = (f.kind, f.expect);
         match (kind, expect) {

@@ -1,9 +1,11 @@
 //! Indexelés: szekvenciális és párhuzamos (reader → rayon Pass A/B → sorrendtartó builder) driver.
 
 mod builder;
+mod parallel;
 mod skeleton;
 
 pub use builder::{Builder, LineCounts};
+pub use parallel::{Stage2Chunk, local_stage2};
 pub use skeleton::{
     BigContainer, Checkpoint, ContainerKind, ContainerUpdate, OPEN_END, Skeleton, SkeletonDelta,
 };
@@ -80,11 +82,33 @@ pub fn index_slice(bytes: &[u8], cfg: &IndexConfig) -> Result<Skeleton, CoreErro
     Ok(b.into_skeleton())
 }
 
+/// Ugyanaz, mint a párhuzamos pipeline (chunk-lokális Stage 2 + stitch), de egy szálon,
+/// determinisztikusan — a differenciális tesztekhez és a benchmarkhoz.
+pub fn index_slice_staged(bytes: &[u8], cfg: &IndexConfig) -> Result<Skeleton, CoreError> {
+    cfg.validate()?;
+    let ndjson = cfg.format == Format::Ndjson;
+    let mut b = Builder::new(cfg, bytes.len() as u64);
+    let mut state = ScanState::default();
+    let mut toks = ChunkTokens::default();
+    let mut lines = LineCounts::default();
+    for (s, e) in chunk_bounds(bytes.len(), cfg) {
+        let chunk = bytes.get(s..e).unwrap_or(&[]);
+        toks.clear();
+        state = scan::tokenize(chunk, state, ndjson, &mut toks);
+        LineCounts::compute(chunk, s as u64, cfg.line_stride, &mut lines);
+        let st = local_stage2(chunk, s as u64, &toks, cfg);
+        b.apply_stage2(chunk, s as u64, &toks, &st, &lines);
+    }
+    b.finish(state);
+    Ok(b.into_skeleton())
+}
+
 /// Egy chunk útja a pipeline-ban. A buffer a builderig él → a pool mérete korlátozza a RAM-ot.
 struct Work {
     buf: Vec<u8>,
     toks: ChunkTokens,
     lines: LineCounts,
+    stage2: Stage2Chunk,
 }
 
 enum Msg {
@@ -165,7 +189,7 @@ fn reader_loop<R: Read>(
         }
         let tx = msgs.clone();
         let start = offset;
-        rayon::spawn(move || {
+        crate::pool::spawn(move || {
             let r = catch_unwind(AssertUnwindSafe(|| scan::pass_a(&work.buf, ndjson)));
             let _ = match r {
                 Ok(parity) => tx.send(Msg::PassA {
@@ -201,9 +225,16 @@ pub fn index_stream<R: Read + Send>(
         let (free_tx, free_rx) = bounded::<Work>(cfg.in_flight);
         for _ in 0..cfg.in_flight {
             let work = Work {
-                buf: Vec::with_capacity(cfg.chunk_size.max(cfg.first_chunk_size)),
-                toks: ChunkTokens::default(),
+                // Az első (nagyobb) blokkot olvasó buffer egyszer megnő, a többi a chunk-mérethez igazodik.
+                buf: Vec::with_capacity(cfg.chunk_size),
+                // Előre a várható méretre (JSON-ban tipikusan ~0,27 token/bájt), hogy a duplázódó
+                // növekedés ne foglaljon 2× annyit chunkonként.
+                toks: ChunkTokens {
+                    positions: Vec::with_capacity(cfg.chunk_size / 3),
+                    string_resets: Vec::new(),
+                },
                 lines: LineCounts::default(),
+                stage2: Stage2Chunk::default(),
             };
             if free_tx.send(work).is_err() {
                 return Err(CoreError::Internal("buffer-pool inicializálás".into()));
@@ -253,11 +284,14 @@ pub fn index_stream<R: Read + Send>(
                         let k = next_a;
                         let tx = b_tx.clone();
                         let stride = cfg.line_stride;
-                        rayon::spawn(move || {
+                        let task_cfg = cfg.clone();
+                        crate::pool::spawn(move || {
                             let r = catch_unwind(AssertUnwindSafe(|| {
                                 work.toks.clear();
                                 let exit = scan::tokenize(&work.buf, entry, ndjson, &mut work.toks);
                                 LineCounts::compute(&work.buf, start, stride, &mut work.lines);
+                                // Párhuzamos Stage 2: a chunk lokális építése még itt, a workeren.
+                                work.stage2 = local_stage2(&work.buf, start, &work.toks, &task_cfg);
                                 exit
                             }));
                             let _ = match r {
@@ -281,7 +315,13 @@ pub fn index_stream<R: Read + Send>(
                 } => {
                     pending_b.insert(k, (start, work, exit));
                     while let Some((start, work, _exit)) = pending_b.remove(&next_b) {
-                        builder.feed_chunk(&work.buf, start, &work.toks, &work.lines);
+                        builder.apply_stage2(
+                            &work.buf,
+                            start,
+                            &work.toks,
+                            &work.stage2,
+                            &work.lines,
+                        );
                         since_delta += work.buf.len() as u64;
                         // A buffer visszakerül a poolba; ha a reader már kilépett, nem baj.
                         let _ = free_tx.send(work);
@@ -347,6 +387,7 @@ pub fn spawn_index_file(
     path: &Path,
     file_len: u64,
     cfg: IndexConfig,
+    notify: impl Fn() + Send + 'static,
 ) -> Result<IndexHandle, CoreError> {
     cfg.validate()?;
     let file = open_sequential(path)?;
@@ -360,6 +401,7 @@ pub fn spawn_index_file(
             let r = catch_unwind(AssertUnwindSafe(|| {
                 index_stream(file.take(file_len), file_len, &cfg, &cancel2, |d| {
                     let _ = tx2.send(IndexEvent::Delta(d));
+                    notify();
                 })
             }));
             match r {
@@ -371,6 +413,7 @@ pub fn spawn_index_file(
                     let _ = tx.send(IndexEvent::Failed(panic_message(p.as_ref())));
                 }
             }
+            notify();
         })?;
     Ok(IndexHandle { events: rx, cancel })
 }

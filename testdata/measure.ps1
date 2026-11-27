@@ -7,7 +7,17 @@ $runs = @(
     @{ name = "ndjson1g"; file = "log_1g.jsonl";   search = "u2530000@" },
     @{ name = "json5g";   file = "users_5g.json";  search = "Szeged" }
 )
+function Read-Warm([string]$Path) {
+    # Azonos feltételek: a fájl legyen az OS page cache-ében (különben HDD-n a lemez mér).
+    $fs = [System.IO.File]::OpenRead($Path)
+    try {
+        $buf = New-Object byte[] (16MB)
+        while ($fs.Read($buf, 0, $buf.Length) -gt 0) { }
+    } finally { $fs.Dispose() }
+}
+
 foreach ($r in $runs) {
+    Read-Warm (Join-Path $out $r.file)
     $res = Join-Path $out "m_$($r.name).json"
     $shot = Join-Path $out "shot_$($r.name).png"
     Remove-Item $res, $shot -ErrorAction SilentlyContinue

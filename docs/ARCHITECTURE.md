@@ -213,6 +213,8 @@ lusta ablak-parser validálja.
 
 **Stitcher:** chunk-sorrendben összefűzi a részleges rekordokat a globális stackkel, `IndexDelta`-t küld.
 
+> **4. fázis:** a Stage 2 is párhuzamos lett, a szekvenciális rész csak a tokenek 2–4%-át játssza vissza — lásd 11.
+>
 > **Megvalósítva (2. fázis) — egyszerűbb, mint fent:** Pass B csak tokenpozíciókat ad (`u32`
 > chunk-relatív; a fajtát a bájt maga adja), a skeletont egyetlen szekvenciális `Builder`
 > (stage 2) építi a tokenekből — ez a simdjson stage1/stage2 felosztása. A builder token-
@@ -394,7 +396,7 @@ de működik; ha gond lesz, `--no-default-features --features wgpu`.
 | `locate` egy fájlközépi találatra | 551 µs |
 | Kis objektum ablak-parse | 0,42 µs |
 
-**Következtetés:** a párhuzamos pipeline **builder-korlátos** (~0,5 GB/s): a stage 1 bőven gyorsabb,
+**Következtetés (2. fázis; a 4. fázisban megoldva, lásd 11.):** a párhuzamos pipeline **builder-korlátos** (~0,5 GB/s): a stage 1 bőven gyorsabb,
 de a szekvenciális stage 2 nem. NVMe-n (3+ GB/s) ez 50 GB-ra ~100 s indexelést jelent. A következő
 lépés a párhuzamos stage 2: NDJSON-ban soronkénti (chunk-lokális builder + sorrendi összefűzés),
 JSON-ban chunk-lokális részleges konténer-rekordokkal (4. eredeti terve). A UI-t ez nem blokkolja,
@@ -448,3 +450,73 @@ az OS page cache-ében voltak — hideg lemezről az indexelés és a keresés I
 részre eső találatra ugrás „még nem indexelt” üzenetet ad (az indexelés végén működik); az egui
 alapfontjaiban nincsenek emoji-ikonok, ezért a gombok szövegesek. A Stage 2 párhuzamosítása a
 4. fázis (opcionális gyorsítás).
+
+## 11. 4. fázis: párhuzamos Stage 2
+
+**Ötlet (`jv_core::index::parallel`):** egy chunkon belül megnyitott konténer állapota a nyitásától
+kezdve lokálisan ismert, így a teljes belseje (gyerekszám, checkpointok, `T`-előléptetés, hibák és
+helyreállítás) a workeren, a szekvenciálissal azonos kóddal számolható — ez a **szegmens**. A stitcher
+csak azt játssza vissza a valódi builderen, ami a chunk elején nyitott, ismeretlen külső keretre hat
+(0. relatív mélységű tokenek), és befűzi a szegmensek eredményét:
+1. a külső keretek előléptetése a szegmens utolsó tokenjéig,
+2. a nyitó token `value_start`-ja a külső kereten,
+3. a szegmens konténerei index-, szülő- és mélységeltolással (a pre-order sorrend miatt bitre azonos),
+4. hibák sorrendben a globális korláttal (`error_floor`: szegmensenként legfeljebb `max_errors` tárolva),
+5. farok-szegmensnél a nyitva maradt keretek a globális stackre.
+
+Ahol a lokális döntéshez külső tudás kellene — lokális pár nélküli, nem egyező záró zárójel, illetve
+NDJSON-sorvég nyitott lokális keretben —, ott a szegmens elejétől a chunk végéig **nyers visszajátszás**
+jön: helyes, csak lassabb, és csak hibás bemenetnél fordul elő. NDJSON-ra ugyanez a mechanizmus a
+„chunk-lokális építés + sorrendi összefűzés”: soronként egy szegmens és egy visszajátszott sorvég.
+
+**Ekvivalencia-bizonyíték (tesztek):** `index_slice_staged` (determinisztikus, egyszálú) és
+`index_stream` (valódi párhuzamos) ≡ `index_reference`, a deltákból felépített skeleton is.
+Proptestek: véletlen JSON 1 B–64 KiB chunkokkal, NDJSON, szemét-bemenet 0–5 `max_errors`-szal, elrontott
+és csonkolt valid JSON; célzott tesztek: chunkhatáron átnyúló nem egyező zárójelek (minden vágási pont),
+NDJSON lezáratlan sorok, 3000 szint mély beágyazás 1–7 bájtos chunkokkal, alapértelmezett `T`/`C`
+többmegabájtos dokumentumon, ahol 256 KiB feletti konténerek nyúlnak át chunkhatárokon. Mélyebb futtatás:
+`PROPTEST_CASES=5000 cargo test --release stage2` → 20 000 véletlen eset, 0 eltérés.
+
+**Hangolás (mérve, `examples/index_file.rs`, 1 GiB JSON, meleg cache, 16 szál):**
+
+| Chunk × in_flight | Sebesség | Csúcs RSS (folyamat) |
+|---|---|---|
+| 4 MiB × 6 (3. fázis beállítása) | 1202 MiB/s | 80 MiB |
+| 1 MiB × 18 (globális rayon-pool) | 1673 MiB/s | 67 MiB |
+| **512 KiB × 17 (saját pool, n − 1 szál)** | **1904 MiB/s** | **36 MiB** |
+
+Új alapértékek: `chunk_size` = 512 KiB (az első blokk marad 1 MiB), `in_flight` = worker + 2,
+saját worker-pool `n − 1` szállal (egy mag mindig a UI-é), a token-vektor előre méretezve, tömör
+(36 B-os) szegmensrekord. Az indexelő és a kereső `notify` callbackkel ébreszti a UI-t (nincs polling),
+és a megnyitás legfeljebb 25 ms-ot vár az első deltára, hogy már az első képkocka tartalmat mutasson.
+
+**Benchmark (`cargo bench`, 64 MiB, ugyanazon a gépen):**
+
+| | 3. fázis | 4. fázis |
+|---|---|---|
+| Stage 2, szekvenciális rész (JSON / NDJSON) | 583 / 637 MiB/s (teljes builder) | **6,9 / 5,8 GiB/s** (csak stitch) |
+| Visszajátszott tokenek aránya | 100% | 2,13% / 3,85% |
+| Teljes párhuzamos index (JSON / NDJSON) | 496 / 546 MiB/s | **1,69 / 1,66 GiB/s** |
+
+**Az app mérőmódjában (`testdata/measure.ps1`, meleg page cache, release, Windows 11):**
+
+| | JSON 1 GiB (3. → 4.) | NDJSON 1 GiB (3. → 4.) | JSON 5 GiB (3. → 4.) |
+|---|---|---|---|
+| Megnyitás → első sorok | 48 → **11 ms** | 50 → **9 ms** | 50 → **10 ms** |
+| Folyamatindítás → első sorok | 158 → **127 ms** | 159 → **124 ms** | 158 → **129 ms** |
+| Teljes index | 1,67 → **0,59 s** | 1,33 → **0,48 s** | 8,05 → **2,56 s** |
+| Index-sebesség | 613 → **1733 MiB/s** | 773 → **2156 MiB/s** | 636 → **1998 MiB/s** |
+| Working set csúcs | 140 → **128 MiB** | 137 → **128 MiB** | 143 → **134 MiB** |
+| Working set / privát index után | 90 / 102 → 93 / 108 MiB | 92 / 103 → 93 / 109 MiB | 92 / 108 → 97 / 118 MiB |
+| Görgetés (CPU/képkocka, p95) | 0,56 → 0,76 ms | 0,54 → 0,90 ms | 0,59 → 0,62 ms |
+| Keresés / ugrás | változatlan | változatlan | változatlan |
+
+Megjegyzések:
+- Az első képkocka 10–15 ms-mal később jön (a megnyitás megvárja az első deltát), de már tartalommal;
+  a folyamatindítástól az első látható sorokig összességében ~30 ms-mal gyorsabb.
+- A görgetés p95 enyhe emelkedése mérési zaj a 16 szálas gépen (0,6–0,9 ms a 16,7 ms-os keretből).
+- **Hideg lemez:** a D: egy 7200 rpm-es SATA HDD (~200 MB/s). Cache nélkül az indexelés lemezkorlátos
+  (szekvenciális olvasás, fejugrálás nélkül): az 1–5 GiB-os fájlok 183–187 MiB/s-mal mentek. **Mért, 50 GiB
+  JSON (nagyobb a 32 GiB RAM-nál, tehát valódi hideg olvasás):** 360 s, 142 MiB/s, első delta 4,3 ms,
+  0 hiba, csúcs RSS 73 MiB (`examples/index_file.rs`, még 1 MiB-os chunkokkal; a sebességet a lemez
+  korlátozza, nem a chunk-méret).

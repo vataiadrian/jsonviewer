@@ -1752,6 +1752,7 @@ dependencies = [
  "crossbeam-channel",
  "memchr",
  "memmap2",
+ "memory-stats",
  "proptest",
  "rayon",
  "serde_json",

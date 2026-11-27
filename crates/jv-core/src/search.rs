@@ -154,19 +154,22 @@ pub fn search_reader_with<R: Read>(
             data.len().saturating_sub(overlap)
         };
         let starts: Vec<usize> = (0..limit.div_ceil(sub)).map(|i| i * sub).collect();
-        let mut hits: Vec<u64> = starts
-            .par_iter()
-            .flat_map_iter(|&s| {
-                let e = (s + sub).min(limit);
-                let hay_end = (e + overlap).min(data.len());
-                let hay = data.get(s..hay_end).unwrap_or(&[]);
-                ac.find_overlapping_iter(hay)
-                    .map(move |m| s + m.start())
-                    .filter(move |&p| p < e)
-                    .collect::<Vec<_>>()
-            })
-            .map(|p| buf_abs + p as u64)
-            .collect();
+        let ac = &ac;
+        let mut hits: Vec<u64> = crate::pool::install(|| {
+            starts
+                .par_iter()
+                .flat_map_iter(|&s| {
+                    let e = (s + sub).min(limit);
+                    let hay_end = (e + overlap).min(data.len());
+                    let hay = data.get(s..hay_end).unwrap_or(&[]);
+                    ac.find_overlapping_iter(hay)
+                        .map(move |m| s + m.start())
+                        .filter(move |&p| p < e)
+                        .collect::<Vec<_>>()
+                })
+                .map(|p| buf_abs + p as u64)
+                .collect()
+        });
         hits.sort_unstable();
         hits.dedup();
         total += hits.len() as u64;
@@ -217,6 +220,7 @@ pub fn spawn_search(
     file_len: u64,
     query: SearchQuery,
     max_hits: usize,
+    notify: impl Fn() + Send + 'static,
 ) -> Result<SearchHandle, CoreError> {
     let file = open_sequential(path)?;
     let (tx, rx) = unbounded();
@@ -236,6 +240,7 @@ pub fn spawn_search(
                     &cancel2,
                     |e| {
                         let _ = tx2.send(e);
+                        notify();
                     },
                 )
             }));
@@ -248,6 +253,7 @@ pub fn spawn_search(
                     let _ = tx.send(SearchEvent::Failed("a kereső szál pánikolt".into()));
                 }
             }
+            notify();
         })?;
     Ok(SearchHandle { events: rx, cancel })
 }

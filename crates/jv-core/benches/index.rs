@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group};
-use jv_core::index::{Builder, LineCounts, index_slice, index_stream};
+use jv_core::index::{Builder, LineCounts, index_slice, index_stream, local_stage2};
 use jv_core::nav::Doc;
 use jv_core::scan::{ChunkTokens, ScanState, pass_a, tokenize};
 use jv_core::window::{NoBig, parse_value};
@@ -97,6 +97,46 @@ fn stage_benches(c: &mut Criterion) {
                 for (base, t, l) in &toks {
                     let end = (*base + 4 * MIB).min(data.len());
                     builder.feed_chunk(&data[*base..end], *base as u64, t, l);
+                }
+                builder.finish(ScanState::default());
+                black_box(builder.into_skeleton().containers.len())
+            })
+        });
+        // 4. fázis: chunk-lokális Stage 2 (párhuzamosítható rész) és a stitcher (szekvenciális rész).
+        g.bench_function("stage2_local_1thread", |b| {
+            b.iter(|| {
+                let mut n = 0usize;
+                for (base, t, _) in &toks {
+                    let end = (*base + 4 * MIB).min(data.len());
+                    n += local_stage2(&data[*base..end], *base as u64, t, &cfg)
+                        .replayed_tokens(t.positions.len());
+                }
+                black_box(n)
+            })
+        });
+        let locals: Vec<_> = toks
+            .iter()
+            .map(|(base, t, _)| {
+                let end = (*base + 4 * MIB).min(data.len());
+                local_stage2(&data[*base..end], *base as u64, t, &cfg)
+            })
+            .collect();
+        let replayed: usize = locals
+            .iter()
+            .zip(&toks)
+            .map(|(l, (_, t, _))| l.replayed_tokens(t.positions.len()))
+            .sum();
+        let total: usize = toks.iter().map(|(_, t, _)| t.positions.len()).sum();
+        eprintln!(
+            "[{name}] visszajátszott tokenek: {replayed} / {total} ({:.2} %)",
+            replayed as f64 * 100.0 / total as f64
+        );
+        g.bench_function("stage2_stitch_1thread", |b| {
+            b.iter(|| {
+                let mut builder = Builder::new(&cfg, data.len() as u64);
+                for ((base, t, l), st) in toks.iter().zip(&locals) {
+                    let end = (*base + 4 * MIB).min(data.len());
+                    builder.apply_stage2(&data[*base..end], *base as u64, t, st, l);
                 }
                 builder.finish(ScanState::default());
                 black_box(builder.into_skeleton().containers.len())

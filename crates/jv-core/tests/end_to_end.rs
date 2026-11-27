@@ -21,7 +21,7 @@ fn temp_file(name: &str, bytes: &[u8]) -> std::path::PathBuf {
 }
 
 fn collect(path: &std::path::Path, len: u64, cfg: &IndexConfig) -> Skeleton {
-    let h = spawn_index_file(path, len, cfg.clone()).unwrap();
+    let h = spawn_index_file(path, len, cfg.clone(), || {}).unwrap();
     let mut skel = Skeleton::empty(cfg.format, len, cfg.line_stride);
     let mut deltas = 0;
     for ev in h.events.iter() {

@@ -303,3 +303,202 @@ proptest! {
         prop_assert_eq!(par, reference);
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// 4. fázis: párhuzamos Stage 2 — bitre azonos skeleton a szekvenciális referenciával.
+// ---------------------------------------------------------------------------------------------
+
+fn assert_stage2_equal(bytes: &[u8], cfg: &IndexConfig) {
+    let reference = index_reference(bytes, cfg);
+    let staged = index_slice_staged(bytes, cfg).unwrap();
+    assert_eq!(
+        staged, reference,
+        "index_slice_staged eltér (chunk={})",
+        cfg.chunk_size
+    );
+    let (par, applied) = stream(bytes, cfg);
+    assert_eq!(
+        par, reference,
+        "index_stream eltér (chunk={})",
+        cfg.chunk_size
+    );
+    assert_eq!(
+        applied, reference,
+        "delták eltérnek (chunk={})",
+        cfg.chunk_size
+    );
+}
+
+fn chunk_size_strategy() -> impl Strategy<Value = usize> {
+    prop_oneof![1usize..64, 64usize..4096, 4096usize..=65_536]
+}
+
+#[test]
+fn stage2_mismatched_close_across_chunks_falls_back_exactly() {
+    // A `]` lokálisan nem talál párt (a nyitó `[` előző chunkban van) → nyers visszajátszás.
+    let docs: [&[u8]; 5] = [
+        b"[{\"a\":[1,{\"b\":2]}],{\"c\":3}]",
+        b"[[[{\"x\":1]]]}",
+        b"{\"a\":[{\"b\":[1,2}]},\"z\":0}",
+        b"[1,2]]]}}{\"a\":1}",
+        b"{\"k\":{\"k\":{\"k\":[}}}]",
+    ];
+    for doc in docs {
+        for chunk in 1..doc.len() + 2 {
+            assert_stage2_equal(doc, &small_cfg(Format::Json, chunk));
+        }
+    }
+}
+
+#[test]
+fn stage2_ndjson_unterminated_lines_across_chunks() {
+    let doc = b"{\"a\":[1,2\n{\"b\":{\"c\":\"open\n[1,[2,[3]]]\n{\"d\":1}}\n\"s\"\n{\"e\":[{}]}\n";
+    for chunk in 1..doc.len() + 2 {
+        let mut cfg = small_cfg(Format::Ndjson, chunk);
+        cfg.max_errors = 2;
+        assert_stage2_equal(doc, &cfg);
+    }
+}
+
+#[test]
+fn stage2_deep_nesting_tiny_chunks() {
+    let depth = 3000;
+    let mut doc = String::new();
+    for i in 0..depth {
+        doc.push_str(if i % 2 == 0 { "[" } else { "{\"k\":" });
+    }
+    doc.push('1');
+    for i in (0..depth).rev() {
+        doc.push(if i % 2 == 0 { ']' } else { '}' });
+    }
+    for chunk in [1, 2, 3, 7, 64, 1000, 65_536] {
+        let mut cfg = small_cfg(Format::Json, chunk);
+        cfg.big_threshold = 512;
+        cfg.checkpoint_gap = 128;
+        assert_stage2_equal(doc.as_bytes(), &cfg);
+    }
+    // csonka mély fájl
+    let cut = &doc.as_bytes()[..doc.len() - depth / 2];
+    assert_stage2_equal(cut, &small_cfg(Format::Json, 5));
+}
+
+#[test]
+fn stage2_default_thresholds_on_multi_megabyte_doc() {
+    // Alapértelmezett T = 256 KiB, C = 64 KiB; közben 256 KiB feletti beágyazott konténerek
+    // és hosszú stringek is vannak, hogy a T-határok chunkokon átnyúljanak.
+    let mut s = String::from("{\"meta\":{\"v\":1},\"users\":[");
+    for i in 0..12_000 {
+        if i > 0 {
+            s.push(',');
+        }
+        if i % 3000 == 1500 {
+            // ~300 KiB-os beágyazott tömb
+            s.push_str("{\"big\":[");
+            for j in 0..30_000 {
+                if j > 0 {
+                    s.push(',');
+                }
+                s.push_str(&format!("{{\"j\":{j}}}"));
+            }
+            s.push_str("]}");
+            continue;
+        }
+        s.push_str(&format!(
+            "{{\"id\":{i},\"name\":\"Név \\\"{i}\\\"\",\"tags\":[\"a\",\"b\"],\"bio\":\"{}\"}}",
+            "x".repeat(i % 400)
+        ));
+    }
+    s.push_str("]}");
+    let bytes = s.as_bytes();
+    for chunk in [4093, 65_536, 1 << 20] {
+        let mut cfg = IndexConfig::new(Format::Json);
+        cfg.chunk_size = chunk;
+        cfg.first_chunk_size = chunk / 2 + 1;
+        cfg.delta_bytes = 256 * 1024;
+        let reference = index_reference(bytes, &cfg);
+        assert!(
+            reference.containers.len() >= 6,
+            "{} nagy konténer",
+            reference.containers.len()
+        );
+        assert_stage2_equal(bytes, &cfg);
+    }
+}
+
+#[test]
+fn stage2_replays_only_a_small_fraction_on_valid_records() {
+    let mut s = String::from("[");
+    for i in 0..5000 {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str(&format!(
+            "{{\"id\":{i},\"a\":{{\"b\":[1,2,3]}},\"s\":\"v{i}\"}}"
+        ));
+    }
+    s.push(']');
+    let bytes = s.as_bytes();
+    let cfg = small_cfg(Format::Json, 64 * 1024);
+    let mut toks = crate::scan::ChunkTokens::default();
+    crate::scan::tokenize(bytes, crate::scan::ScanState::default(), false, &mut toks);
+    let st = local_stage2(bytes, 0, &toks, &cfg);
+    let replayed = st.replayed_tokens(toks.positions.len());
+    // elemenként 1 vessző + a záró `]` a ~17 tokenből
+    assert!(
+        replayed * 10 < toks.positions.len(),
+        "{replayed} / {}",
+        toks.positions.len()
+    );
+}
+
+/// Alapból 160 eset; mélyebb ellenőrzéshez: `PROPTEST_CASES=5000 cargo test --release stage2`.
+fn stage2_cases() -> u32 {
+    std::env::var("PROPTEST_CASES")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(160)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(stage2_cases()))]
+
+    #[test]
+    fn stage2_equals_reference_random_chunks(vs in prop::collection::vec(json_value(), 1..60),
+                                            pretty in any::<bool>(), chunk in chunk_size_strategy()) {
+        let v = serde_json::Value::Array(vs);
+        let bytes = if pretty { serde_json::to_vec_pretty(&v).unwrap() } else { serde_json::to_vec(&v).unwrap() };
+        assert_stage2_equal(&bytes, &small_cfg(Format::Json, chunk));
+    }
+
+    #[test]
+    fn stage2_ndjson_equals_reference(vs in prop::collection::vec(json_value(), 0..40), chunk in chunk_size_strategy()) {
+        let mut bytes = Vec::new();
+        for v in &vs {
+            bytes.extend(serde_json::to_vec(v).unwrap());
+            bytes.push(b'\n');
+        }
+        assert_stage2_equal(&bytes, &small_cfg(Format::Ndjson, chunk));
+    }
+
+    #[test]
+    fn stage2_garbage_and_error_cap(bytes in prop::collection::vec(prop::sample::select(b"{}[],:\"\\ \nab1".to_vec()), 0..400),
+                                    chunk in 1usize..64, nd in any::<bool>(), max_errors in 0usize..6) {
+        let mut cfg = small_cfg(if nd { Format::Ndjson } else { Format::Json }, chunk);
+        cfg.max_errors = max_errors;
+        assert_stage2_equal(&bytes, &cfg);
+    }
+
+    #[test]
+    fn stage2_corrupted_valid_json(v in json_value(), cut in any::<prop::sample::Index>(),
+                                   flip in any::<prop::sample::Index>(), chunk in 1usize..48) {
+        // Valid JSON egy helyen elrontva + csonkolva: hibás, de „realisztikus” bemenet.
+        let mut bytes = serde_json::to_vec(&v).unwrap();
+        if !bytes.is_empty() {
+            let i = flip.index(bytes.len());
+            bytes[i] = b"{}[],:\""[i % 7];
+            let c = cut.index(bytes.len() + 1);
+            bytes.truncate(c);
+        }
+        assert_stage2_equal(&bytes, &small_cfg(Format::Json, chunk));
+    }
+}

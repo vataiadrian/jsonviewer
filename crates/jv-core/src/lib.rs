@@ -20,6 +20,7 @@ pub mod config;
 pub mod error;
 pub mod index;
 pub mod nav;
+pub mod pool;
 pub mod rows;
 pub mod scan;
 pub mod search;

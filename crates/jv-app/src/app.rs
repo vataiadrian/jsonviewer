@@ -39,6 +39,7 @@ pub struct SearchUi {
 
 pub struct App {
     pub t0: Instant,
+    ctx: egui::Context,
     pub first_frame_after: Option<Duration>,
     pub doc: Option<OpenDoc>,
     pub error: Option<String>,
@@ -65,6 +66,7 @@ impl App {
         });
         let mut app = Self {
             t0,
+            ctx: cc.egui_ctx.clone(),
             first_frame_after: None,
             doc: None,
             error: None,
@@ -94,7 +96,8 @@ impl App {
             ..Default::default()
         };
         self.doc = None; // a régi indexelő a handle drop-jával leáll
-        match OpenDoc::open(&path) {
+        let ctx = self.ctx.clone();
+        match OpenDoc::open(&path, move || ctx.request_repaint()) {
             Ok(d) => {
                 self.doc = Some(d);
                 self.error = None;
@@ -146,7 +149,10 @@ impl App {
         s.first_hit_after = None;
         s.elapsed = None;
         s.started = Some(Instant::now());
-        match spawn_search(&d.path, d.src.len(), q.clone(), MAX_HITS) {
+        let ctx = self.ctx.clone();
+        match spawn_search(&d.path, d.src.len(), q.clone(), MAX_HITS, move || {
+            ctx.request_repaint()
+        }) {
             Ok(h) => {
                 s.handle = Some(h);
                 s.query = Some(q);
@@ -580,8 +586,8 @@ impl eframe::App for App {
             self.measure = Some(m);
             ctx.request_repaint();
         } else if busy {
-            // Háttérmunka közben 20 Hz-cel nézünk rá a csatornákra; tétlenül 0 % CPU.
-            ctx.request_repaint_after(Duration::from_millis(50));
+            // A háttérszálak minden eseménynél maguk ébresztik a UI-t; ez csak biztonsági szívverés.
+            ctx.request_repaint_after(Duration::from_millis(250));
         }
         self.last_frame_cpu = frame_start.elapsed();
     }

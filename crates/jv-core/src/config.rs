@@ -37,19 +37,19 @@ pub const MAX_THRESHOLD: u64 = 256 * MIB as u64;
 
 impl IndexConfig {
     pub fn new(format: Format) -> Self {
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
         Self {
             format,
-            chunk_size: 4 * MIB,
+            // 512 KiB × (worker + 2): a párhuzamos Stage 2-vel ez gyorsabb ÉS kevesebb RAM, mint 4 MiB × 6
+            // (mérés: ARCHITECTURE.md 11.).
+            chunk_size: 512 * KIB,
             first_chunk_size: MIB,
             big_threshold: 256 * KIB as u64,
             checkpoint_gap: 64 * KIB as u64,
             line_stride: MIB as u64,
             max_errors: 1000,
             delta_bytes: 32 * MIB as u64,
-            // A pipeline builder-korlátos (lásd ARCHITECTURE.md 9.), több chunk a levegőben
-            // csak RAM-ot fogyaszt, sebességet nem ad.
-            in_flight: threads.min(4) + 2,
+            // A Stage 2 is a workereken fut, így a párhuzamosság a levegőben lévő chunkokon múlik.
+            in_flight: crate::pool::worker_threads().min(16) + 2,
         }
     }
 

@@ -58,11 +58,15 @@ pub struct OpenDoc {
     cache: Option<(u64, u64, u64, Vec<RowData>)>,
 }
 
+/// Megnyitáskor legfeljebb ennyit várunk az első index-deltára.
+const FIRST_DELTA_WAIT_MS: u64 = 25;
+
 /// Másolásnál e fölött fájlba mentést ajánlunk vágólap helyett.
 pub const CLIPBOARD_LIMIT: u64 = 64 * 1024 * 1024;
 
 impl OpenDoc {
-    pub fn open(path: &Path) -> Result<Self, CoreError> {
+    /// `notify`: a háttérindexelő minden delta után hívja (UI-ébresztés, nincs polling).
+    pub fn open(path: &Path, notify: impl Fn() + Send + 'static) -> Result<Self, CoreError> {
         let opened_at = Instant::now();
         let src = Source::open(path)?;
         let prefix = src
@@ -72,11 +76,11 @@ impl OpenDoc {
         let ext = path.extension().and_then(|e| e.to_str());
         let format = detect_format(prefix, ext);
         let cfg = IndexConfig::new(format);
-        let index = spawn_index_file(path, src.len(), cfg.clone())?;
+        let index = spawn_index_file(path, src.len(), cfg.clone(), notify)?;
         let skel = Skeleton::empty(format, src.len(), cfg.line_stride);
         let mut refs = HashMap::new();
         refs.insert(Vec::new(), NodeRef::Big(0));
-        Ok(Self {
+        let mut doc = Self {
             path: path.to_path_buf(),
             src,
             cfg,
@@ -93,7 +97,12 @@ impl OpenDoc {
             auto_expanded: false,
             version: 0,
             cache: None,
-        })
+        };
+        // Az első (1 MiB-os) blokk deltája tipikusan ~5 ms alatt kész: legfeljebb ennyit várunk rá,
+        // hogy már az első kirajzolt képkocka tartalmat mutasson. Egyszeri, korlátos várakozás a
+        // megnyitáskor; utána a UI-t semmi nem blokkolja (a delták `notify`-jal ébresztenek).
+        doc.pump_wait(Duration::from_millis(FIRST_DELTA_WAIT_MS));
+        Ok(doc)
     }
 
     pub fn doc(&self) -> Doc<'_> {
@@ -104,12 +113,23 @@ impl OpenDoc {
         self.index.is_some()
     }
 
-    /// Index-delták átvétele. `true`, ha bármi változott.
+    /// Index-delták átvétele (nem blokkol). `true`, ha bármi változott.
     pub fn pump(&mut self) -> bool {
+        self.pump_wait(Duration::ZERO)
+    }
+
+    /// Mint a [`Self::pump`], de az első eseményre legfeljebb `wait` ideig vár.
+    fn pump_wait(&mut self, wait: Duration) -> bool {
         let Some(h) = &self.index else { return false };
         let mut changed = false;
         let mut done = false;
-        while let Ok(ev) = h.events.try_recv() {
+        let first = if wait.is_zero() {
+            None
+        } else {
+            h.events.recv_timeout(wait).ok()
+        };
+        let events: Vec<IndexEvent> = first.into_iter().chain(h.events.try_iter()).collect();
+        for ev in events {
             match ev {
                 IndexEvent::Delta(d) => {
                     done |= d.complete;
@@ -456,7 +476,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join(name);
         std::fs::write(&p, content).unwrap();
-        let mut d = OpenDoc::open(&p).unwrap();
+        let mut d = OpenDoc::open(&p, || {}).unwrap();
         let t = Instant::now();
         while d.indexing() && t.elapsed() < Duration::from_secs(10) {
             d.pump();
