@@ -1,8 +1,11 @@
 use crate::doc::{CLIPBOARD_LIMIT, OpenDoc};
 use crate::measure::Measure;
+use crate::restore::Snapshot;
 use crate::tree::{TreeAction, palette};
 use crate::util::{group, human_bytes, memory};
+use crate::watch::{FileState, FileWatch, WATCH_INTERVAL};
 use eframe::egui::{self, Key, Modifiers, RichText, ThemePreference};
+use jv_core::CoreError;
 use jv_core::search::{SearchEvent, SearchHandle, SearchQuery, spawn_search};
 use jv_core::source::{Content, Mode};
 use std::path::PathBuf;
@@ -41,6 +44,37 @@ pub struct SearchUi {
     pub message: Option<String>,
     /// Az aktuális találat környezete (előtte, találat, utána) — F10.
     pub context: Option<(String, String, String)>,
+    /// Újratöltés után: a korábbi találatok (offsetek) elavultak, újra kell keresni.
+    pub stale: bool,
+}
+
+/// A változásfigyelő jelzése (F5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoticeKind {
+    Changed,
+    Missing,
+    Unreadable,
+}
+
+/// Érthető üzenet megnyitási hibára (zárolt / félig írt / eltűnt fájl).
+pub fn describe_open_error(e: &CoreError) -> String {
+    #[cfg(windows)]
+    const LOCKED: &[i32] = &[32, 33]; // ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
+    #[cfg(not(windows))]
+    const LOCKED: &[i32] = &[];
+    if let CoreError::Io(io) = e {
+        if io.kind() == std::io::ErrorKind::NotFound {
+            return "a fájl nem található (törölték vagy átnevezték?)".into();
+        }
+        if io.raw_os_error().is_some_and(|c| LOCKED.contains(&c)) {
+            return "a fájlt egy másik program zárolja (mentés folyamatban?)".into();
+        }
+        if io.kind() == std::io::ErrorKind::PermissionDenied {
+            return "hozzáférés megtagadva (zárolja egy másik program, vagy törlés alatt áll)"
+                .into();
+        }
+    }
+    e.to_string()
 }
 
 pub struct App {
@@ -60,6 +94,15 @@ pub struct App {
     peak_ws: u64,
     mem_at: Option<Instant>,
     pub last_frame_cpu: Duration,
+    /// Az utoljára megnyitni próbált fájl — sikertelen újratöltés után is ezt próbálja az F5.
+    last_path: Option<PathBuf>,
+    /// Sikertelen újratöltésnél megőrzött nézet: a következő sikeres próbálkozás visszaállítja.
+    pending_snapshot: Option<Snapshot>,
+    watch: FileWatch,
+    pub notice: Option<(NoticeKind, String)>,
+    /// „Elrejtés”: az adott fajtájú jelzés a következő megnyitásig nem jön újra (aktív lognál
+    /// különben 1,5 s-onként visszajönne).
+    muted: Vec<NoticeKind>,
 }
 
 impl App {
@@ -97,6 +140,14 @@ impl App {
             peak_ws: 0,
             mem_at: None,
             last_frame_cpu: Duration::ZERO,
+            last_path: None,
+            pending_snapshot: None,
+            watch: {
+                let ctx = cc.egui_ctx.clone();
+                FileWatch::spawn(WATCH_INTERVAL, move || ctx.request_repaint())
+            },
+            notice: None,
+            muted: Vec::new(),
         };
         if let Some(f) = args.file {
             app.open(f);
@@ -109,7 +160,20 @@ impl App {
             case_insensitive: self.search.case_insensitive,
             ..Default::default()
         };
-        self.doc = None; // a régi indexelő a handle drop-jával leáll
+        self.open_with(path, None);
+    }
+
+    /// Megnyitás tiszta életciklussal: előbb MINDEN régi erőforrás elengedése (keresés és indexelő
+    /// leállítása a cancel flaggel, a régi `Source` — mmap / pread handle — eldobása), csak utána
+    /// az új megnyitás. Az mmap / pread beállítás a felhasználói beállításból jön, így újratöltéskor
+    /// is megmarad.
+    fn open_with(&mut self, path: PathBuf, snap: Option<Snapshot>) -> bool {
+        self.search.handle = None; // Drop → cancel
+        self.doc = None; // IndexHandle Drop → cancel; Source Drop → unmap / handle bezárása
+        self.notice = None;
+        self.muted.clear();
+        self.last_path = Some(path.clone());
+        self.watch.unwatch();
         let ctx = self.ctx.clone();
         let mode = if self.force_pread || self.prefer_pread {
             Mode::Pread
@@ -117,12 +181,93 @@ impl App {
             Mode::Mmap
         };
         match OpenDoc::open(&path, mode, Arc::new(move || ctx.request_repaint())) {
-            Ok(d) => {
+            Ok(mut d) => {
+                if let Some(s) = snap {
+                    d.set_restore(s);
+                }
+                self.watch.watch(d.path.clone(), d.stamp);
                 self.doc = Some(d);
                 self.error = None;
+                self.pending_snapshot = None;
+                true
             }
-            Err(e) => self.error = Some(format!("{}: {e}", path.display())),
+            Err(e) => {
+                self.error = Some(format!(
+                    "Nem sikerült megnyitni: {} — {}",
+                    path.display(),
+                    describe_open_error(&e)
+                ));
+                self.pending_snapshot = snap;
+                false
+            }
         }
+    }
+
+    /// F5: a fájl újraolvasása a nézet (kinyitott ágak, kijelölés, pozíció) megtartásával.
+    pub fn reload(&mut self) {
+        let Some(path) = self
+            .doc
+            .as_ref()
+            .map(|d| d.path.clone())
+            .or_else(|| self.last_path.clone())
+        else {
+            return;
+        };
+        let t = Instant::now();
+        let snap = match &mut self.doc {
+            Some(d) => Some(d.snapshot()),
+            None => self.pending_snapshot.take(),
+        };
+        // A régi találatok offsetjei az új tartalomban értelmetlenek: töröljük, a szöveg marad.
+        let s = &mut self.search;
+        if s.query.is_some() || !s.hits.is_empty() || s.stale {
+            s.handle = None;
+            s.hits.clear();
+            s.total = 0;
+            s.scanned = 0;
+            s.done = false;
+            s.current = None;
+            s.context = None;
+            s.elapsed = None;
+            s.first_hit_after = None;
+            s.query = None;
+            s.message = None;
+            s.stale = true;
+        }
+        if self.open_with(path, snap) {
+            self.flash(format!("Újratöltve ({} ms)", t.elapsed().as_millis()));
+        }
+    }
+
+    /// A változásfigyelő szál jelzésének megjelenítése.
+    fn on_file_state(&mut self, st: FileState) {
+        let Some(d) = &self.doc else { return };
+        let notice = match st {
+            FileState::Unchanged => None,
+            FileState::Modified(s) => {
+                let how = match s.len.cmp(&d.stamp.len) {
+                    std::cmp::Ordering::Greater => {
+                        format!("+{}", human_bytes(s.len - d.stamp.len))
+                    }
+                    std::cmp::Ordering::Less => format!("−{}", human_bytes(d.stamp.len - s.len)),
+                    std::cmp::Ordering::Equal => "azonos méret, új időbélyeg".to_owned(),
+                };
+                Some((
+                    NoticeKind::Changed,
+                    format!("A fájl megváltozott a lemezen ({how})."),
+                ))
+            }
+            FileState::Missing => Some((
+                NoticeKind::Missing,
+                "A fájl törlődött vagy átnevezték a lemezen. A nézet a megnyitáskori tartalmat mutatja."
+                    .to_owned(),
+            )),
+            FileState::Unreadable(e) => Some((
+                NoticeKind::Unreadable,
+                format!("A fájl jelenleg nem érhető el ({e})."),
+            )),
+        };
+        self.notice = notice.filter(|(k, _)| !self.muted.contains(k));
     }
 
     fn flash(&mut self, msg: impl Into<String>) {
@@ -168,6 +313,7 @@ impl App {
         s.context = None;
         s.first_hit_after = None;
         s.elapsed = None;
+        s.stale = false;
         s.started = Some(Instant::now());
         let ctx = self.ctx.clone();
         match spawn_search(&d.path, d.src.len(), q.clone(), MAX_HITS, move || {
@@ -320,6 +466,16 @@ impl App {
             {
                 self.open(p);
             }
+            if ui
+                .add_enabled(
+                    self.last_path.is_some(),
+                    egui::Button::new("🔄 Újratöltés"),
+                )
+                .on_hover_text("F5 — a fájl újraolvasása; a kinyitott ágak, a kijelölés és a pozíció megmarad")
+                .clicked()
+            {
+                self.reload();
+            }
             ui.separator();
             let has_doc = self.doc.is_some();
             if ui
@@ -448,6 +604,15 @@ impl App {
             ui.label(info);
             if let Some(m) = &self.search.message {
                 ui.colored_label(ui.visuals().warn_fg_color, m);
+            }
+            if self.search.stale {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    "A fájl újratöltődött — a korábbi találatok elavultak.",
+                );
+                if ui.button("Újrakeresés").clicked() {
+                    start = true;
+                }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Bezár").on_hover_text("Esc").clicked() {
@@ -601,6 +766,15 @@ impl eframe::App for App {
         {
             self.open(p);
         }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F5)) {
+            self.reload();
+        }
+        // Változásfigyelés: a szál fókuszban 1,5 s-onként ellenőriz, és csak változáskor ébreszt;
+        // fókusz nélkül alszik. Itt csak a fókuszt közöljük és átvesszük az eredményt.
+        self.watch.set_focused(ctx.input(|i| i.focused));
+        if let Some(st) = self.watch.take() {
+            self.on_file_state(st);
+        }
         if self.search.open
             && !self.search.has_focus
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F3))
@@ -612,6 +786,9 @@ impl eframe::App for App {
         if let Some(d) = &mut self.doc {
             d.pump();
             busy |= d.indexing();
+            if d.restoring() {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
         }
         self.pump_search();
         busy |= self.search.handle.is_some();
@@ -621,6 +798,34 @@ impl eframe::App for App {
             self.toolbar(ui);
             ui.add_space(2.0);
         });
+        if let Some((kind, text)) = self.notice.clone() {
+            let mut reload = false;
+            let mut hide = false;
+            egui::Panel::top("notice").show(ui, |ui| {
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    let color = match kind {
+                        NoticeKind::Changed => ui.visuals().warn_fg_color,
+                        _ => ui.visuals().error_fg_color,
+                    };
+                    ui.colored_label(color, text);
+                    let label = match kind {
+                        NoticeKind::Changed => "Újratöltés (F5)",
+                        _ => "Újrapróbálás (F5)",
+                    };
+                    reload = ui.button(label).clicked();
+                    hide = ui.button("Elrejtés").clicked();
+                });
+                ui.add_space(2.0);
+            });
+            if hide {
+                self.notice = None;
+                self.muted.push(kind);
+            }
+            if reload {
+                self.reload();
+            }
+        }
         if self.search.open && self.doc.is_some() {
             egui::Panel::top("search").show(ui, |ui| {
                 ui.add_space(2.0);
@@ -641,7 +846,16 @@ impl eframe::App for App {
             .frame(egui::Frame::NONE.fill(ui.visuals().panel_fill))
             .show(ui, |ui| {
                 if let Some(err) = &self.error {
-                    ui.colored_label(ui.visuals().error_fg_color, err);
+                    let mut retry = false;
+                    ui.horizontal(|ui| {
+                        ui.colored_label(ui.visuals().error_fg_color, err);
+                        if self.doc.is_none() && self.last_path.is_some() {
+                            retry = ui.button("Újrapróbálás (F5)").clicked();
+                        }
+                    });
+                    if retry {
+                        self.reload();
+                    }
                 }
                 match &mut self.doc {
                     // F2: nem szöveges (bináris / UTF-16) fájl — egyértelmű üzenet a 200 000 hiba helyett.

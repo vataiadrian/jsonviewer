@@ -606,3 +606,61 @@ toleráns hibakezelés, tartalom-szimat, LRU-kilakoltatás. Stage 2 ekvivalencia
   tájékoztató sáv. Maradék: a ws_64mib WS-csúcsa 233 MiB — ezek a 64 MiB-os whitespace-futamok mmap-elt,
   megosztott (visszavehető) lapjai, amelyeket egy kulcs és értéke közti whitespace átugrása érint; a
   privát memória ~100 MiB marad.
+## 14. F5: újratöltés és külső változásfigyelés
+
+**Elv:** nincs automatikus újraindexelés (egy félig kiírt mentést nem olvasunk be magunktól, egy aktív
+log nem pörgeti a CPU-t). Változáskor csak egy jelzés jelenik meg; az újraolvasás a felhasználó döntése
+(F5, eszköztár „🔄 Újratöltés”, vagy a sáv gombja).
+
+**Változásfigyelés (`jv-app/src/watch.rs`):**
+- Ujjlenyomat: `metadata()` → méret + `modified()`. A megnyitás **előtt** vesszük, így egy közben
+  történt írás legfeljebb fölösleges jelzést okoz, kimaradót nem. Ismert korlát: azonos méretű átírás
+  az időbélyeg felbontásán belül (NTFS 100 ns, FAT 2 s) nem látszik.
+- `FileWatch`: egy `jv-watch` nevű alvó szál. Fókuszban 1,5 s-onként egy `metadata()`, és **csak
+  változáskor** ébreszti a UI-t (`request_repaint`). Fókusz nélkül a condvaron alszik. Fókusz
+  megszerzésekor azonnal ellenőriz. A `metadata()` a zár nélkül fut (lassú hálózati meghajtó sem fogja meg a UI-t).
+  Az első változatban a képkocka-ciklusból ellenőriztünk, és ehhez 1,5 s-onként újrarajzoltunk:
+  ez fókuszban tétlenül ~140 ms CPU-t vitt el 20 s alatt. A szállal ez **0 ms**.
+- Generáció-számláló: egy újranyitás után a régi fájlra vonatkozó eredmény nem szivárog át.
+- Jelzések: *megváltozott* (+/− méretkülönbséggel), *törölték / átnevezték* (a nézet a megnyitáskori
+  tartalmat mutatja — nyitott handle / mmap mellett az adatok olvashatók maradnak), *nem érhető el*.
+  Az „Elrejtés” az adott fajtát a következő megnyitásig elnémítja (aktív lognál különben visszajönne).
+
+**Életciklus (`App::open_with`):** keresés-handle eldobása (cancel) → `doc = None` (az `IndexHandle`
+Drop-ja cancel; a `Source` Drop-ja unmap / handle-zárás) → **csak utána** az új `Source::open`. Az
+mmap / pread a felhasználói beállításból jön (a `--no-mmap` és a „mmap nélkül” megmarad). Megnyitási
+hiba (zárolás: Windows 32/33, `NotFound`, `PermissionDenied`) → érthető üzenet + „Újrapróbálás (F5)”;
+a mentett nézet ilyenkor is megmarad, és a következő sikeres próbálkozás visszaállítja.
+
+> **Windows-csapda (mmap mód):** amíg a fájl mappelve van, más program nem tudja **csonkítani**
+> (`ERROR_USER_MAPPED_FILE`, os error 1224): az átírva mentő szerkesztők hibát kapnak, a hozzáfűzés
+> működik. Teszt: `dropping_the_doc_releases_the_mapping`. Élő, átírt fájlhoz a pread mód való.
+
+**Nézet-visszaállítás (`jv-app/src/restore.rs`):**
+- **Szemantikus útvonal**: objektumtagnál kulcs + a régi ordinal tippként (duplikált kulcsnál a tipp
+  dönt), tömbelemnél/NDJSON-sornál index. Egy elöl beszúrt kulcs így nem tolja el a nézetet.
+- Mentés: max. **300 kinyitott ág** pre-order sorrendben (`RowModel::expanded_paths`, az eleje mindig
+  ős-zárt), a kijelölt sor és a képernyő tetején lévő sor (+ al-sor pixel-eltolás). Költség: áganként
+  ~1 gyerek-lekérdezés, memoizálva.
+- Kulcskeresés: először a régi hely ±32 környezetében, aztán az elejétől legfeljebb 4096 gyereken.
+  Ennél nagyobb objektumban messzire került kulcsot nem keresünk tovább; ilyenkor a szülőnél áll meg.
+- **Progresszív:** indexelés közben a „még nem indexelt” rész nem jelent „törölt”-et. Egy csomópont
+  gyereklistája akkor végleges, ha lezárt Big konténer, vagy olyan Small, amelynek `start + T` tartománya már
+  indexelt. A függő elemre vár (szülő a gyerek előtt), 150 ms-onként újrapróbál, lépésenként 8 ms
+  időkerettel. Ami végleg eltűnt, annál a **legközelebbi létező szülőnél** áll meg (az kijelölve, középre görgetve).
+- A képernyő teteje a mentett sorhoz horgonyzódik (a fölötte kinyíló ágak nem tolják el). A felhasználó
+  első görgetése / kattintása / ugrása után a visszaállítás leáll: a nézetet nem rángatjuk.
+- Keresés: az új tartalomban a régi offsetek értelmetlenek → a találatok törlődnek, a kifejezés marad,
+  a sáv jelzi, hogy elavultak („Újrakeresés” / Enter). Automatikusan nem keres újra (50 GiB-on ez percekig
+  versenyezne az indexelővel a lemezért).
+
+**Tesztek (jv-app 6 → 15):** módosulás-detektálás (méret, csak-mtime, átnevezés, törlés, újralétrehozás);
+háttérszál: fókusz nélkül 0 ellenőrzés, változás nélkül 0 ébresztés, változásra pontosan 1, generáció-
+izoláció, azonnali leállás; pread F5 külső **átírás** után (elöl beszúrt kulcs → minden ordinal eltolódik:
+ágak, kijelölés és a képernyő teteje visszaáll) és külső **hozzáfűzés** után (NDJSON, +500 sor, pozíció
+megmarad); törölt cél → legközelebbi szülő; függőben maradás 25 MiB-os, még indexelés alatt álló
+fájlon; a 300-as korlát és a görgetésre leálló visszaállítás; a `Source` eldobása feloldja a mappinget.
+
+**Mérés (release, Windows, 2 000 soros NDJSON, pread mód):** F5 újratöltés 11 ms (megnyitás → első sorok
+11 ms). CPU tétlenül 20 s alatt: háttérben **0 ms**, fókuszban **0 ms**. Külső hozzáfűzés után a sáv
+≤ 1,5 s alatt, háttérből visszatérve a fókuszváltáskor azonnal megjelenik.

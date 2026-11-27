@@ -84,6 +84,32 @@ impl RowModel {
         n
     }
 
+    /// A kinyitott csomópontok útvonalai pre-order sorrendben (szülő a gyerekei előtt), legfeljebb
+    /// `limit` darab. Bármely prefixe ős-zárt: minden visszaadott útvonal összes őse is benne van —
+    /// így sorban visszajátszva (újratöltés után) mindig kinyitható.
+    pub fn expanded_paths(&self, limit: usize) -> Vec<Vec<u64>> {
+        let mut out = Vec::new();
+        let mut stack: Vec<(Vec<u64>, &Exp)> = self
+            .root
+            .kids
+            .iter()
+            .rev()
+            .map(|(o, k)| (vec![*o], k))
+            .collect();
+        while let Some((p, e)) = stack.pop() {
+            if out.len() >= limit {
+                break;
+            }
+            for (o, k) in e.kids.iter().rev() {
+                let mut c = p.clone();
+                c.push(*o);
+                stack.push((c, k));
+            }
+            out.push(p);
+        }
+        out
+    }
+
     /// Sor → ordinal-útvonal.
     pub fn resolve(&self, row: u64) -> Option<Vec<u64>> {
         let mut out = Vec::new();
@@ -353,6 +379,27 @@ mod tests {
         let mut out = Vec::new();
         go(&mut Vec::new(), root_n, expanded, &mut out);
         out
+    }
+
+    #[test]
+    fn expanded_paths_are_preorder_and_ancestor_closed() {
+        let mut m = RowModel::new(5);
+        for p in [&[3u64][..], &[1], &[1, 2], &[1, 0], &[1, 2, 4], &[3, 0]] {
+            assert!(m.expand(p, 6), "{p:?}");
+        }
+        let all = m.expanded_paths(usize::MAX);
+        let want: Vec<Vec<u64>> = vec![
+            vec![1],
+            vec![1, 0],
+            vec![1, 2],
+            vec![1, 2, 4],
+            vec![3],
+            vec![3, 0],
+        ];
+        assert_eq!(all, want);
+        // Korlát: a prefix is ős-zárt.
+        assert_eq!(m.expanded_paths(3), want[..3].to_vec());
+        assert!(m.expanded_paths(0).is_empty());
     }
 
     fn check(m: &RowModel, expanded: &BTreeSet<Vec<u64>>, root_n: u64) {
