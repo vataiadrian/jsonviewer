@@ -29,7 +29,8 @@ eframe = { version = "0.37.0", default-features = false, features = [
     "wayland",
     "x11",
 ] }
-rfd = "0.18.0"
+# Linuxon XDG-portál (D-Bus, tiszta Rust) — GTK3 nélkül, hogy a bináris ne függjön a GTK-tól.
+rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal", "wayland"] }
 crossbeam-channel = "0.5.17"
 memory-stats = "1.2.0"
 

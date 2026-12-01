@@ -786,10 +786,10 @@ impl App {
             Ok(()) if ok => {
                 self.commit_note = None;
                 self.flash(format!(
-                    "Mentve reflinkkel ({:.0} ms): {} klón, {} fizikai írás — a sidecar törölve, a zár feloldva",
+                    "Reflink: {:.0} ms · {} írás · {} klón — a .json kész, sidecar törölve, zár feloldva",
                     t.elapsed().as_secs_f64() * 1000.0,
-                    human_bytes(st.cloned),
-                    human_bytes(st.written)
+                    human_bytes(st.written),
+                    human_bytes(st.cloned)
                 ));
             }
             Ok(()) => {}
@@ -834,9 +834,9 @@ impl App {
                 if self.open_with(path, job.snap) {
                     self.commit_note = None;
                     self.flash(format!(
-                        "A .json-ba írva farok-eltolással ({} eltolva, {}) — a sidecar törölve, a zár feloldva",
-                        human_bytes(job.total),
-                        crate::finalize::secs(secs)
+                        "Farok-eltolás: {} · {} eltolva — a .json kész, sidecar törölve, zár feloldva",
+                        crate::finalize::secs(secs),
+                        human_bytes(job.total)
                     ));
                 }
             }
@@ -1440,6 +1440,11 @@ impl App {
                 };
                 ui.label(RichText::new(mode).weak()).on_hover_text(tip);
                 ui.separator();
+                let flash = self
+                    .status
+                    .as_ref()
+                    .filter(|(_, at)| at.elapsed() < Duration::from_secs(4))
+                    .map(|(m, _)| m.clone());
                 let root_n = d.ix().root_children();
                 let elems = if d.skel.format == jv_core::Format::Ndjson {
                     format!("{} sor", group(root_n))
@@ -1447,16 +1452,24 @@ impl App {
                     let top = d.skel.containers.get(1).filter(|c| c.parent == 0).and_then(|_| d.ix().container(1)).map(|c| c.child_count);
                     top.map_or_else(|| format!("{} top-level érték", group(root_n)), |n| format!("{} elem a gyökérben", group(n)))
                 };
-                ui.label(elems);
-                ui.separator();
-                let flash = self
-                    .status
-                    .as_ref()
-                    .filter(|(_, at)| at.elapsed() < Duration::from_secs(4))
-                    .map(|(m, _)| m.clone());
+                // Indexelés közben a (még növekvő) elemszám helyét egy friss üzenet kapja meg.
+                if !(d.indexing() && flash.is_some()) {
+                    ui.label(elems);
+                    ui.separator();
+                }
                 if d.indexing() {
                     let pct = d.skel.indexed_until as f64 * 100.0 / d.src.len().max(1) as f64;
                     ui.add(egui::ProgressBar::new((pct / 100.0) as f32).desired_width(120.0).text(format!("index {pct:.0} %")));
+                    // Egy véglegesítés utáni újranyitás (reflink / farok-eltolás) üzenete az
+                    // újraindexelés alatt is látszódjon.
+                    if let Some(m) = &flash {
+                        let max = (ui.available_width() - 560.0).max(120.0);
+                        ui.add_sized(
+                            [max, ui.spacing().interact_size.y],
+                            egui::Label::new(RichText::new(m).italics()).truncate(),
+                        )
+                        .on_hover_text(m);
+                    }
                 } else if let Some(m) = &flash {
                     // A friss visszajelzés (pl. „Mentve helyben …”) a statikus mérőszámok helyére
                     // kerül; a jobb oldali RAM / UI címkéknek helyet hagyunk.

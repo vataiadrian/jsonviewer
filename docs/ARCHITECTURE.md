@@ -982,8 +982,8 @@ flush** → atomi átnevezés a régire → a sidecar törlése → újranyitás
 Összeomlás: a commit-pont előtt az eredeti érintetlen, az ottmaradt `.jvnew` a következő megnyitáskor
 törlődik; utána a megnyitás **előregörget** (átnevezés + sidecar-törlés).
 
-Korlátok: csak Windows; a valódi blokk-klón ezen a gépen nem futott (a C: és a D: NTFS) — a tesztek
-egy szimulált, klaszter-igazítást ellenőrző klónozóval futnak. Az átnevezés új fájlt tesz a régi helyére:
+Korlátok: csak Windows. A proptestek egy szimulált, klaszter-igazítást ellenőrző klónozóval futnak;
+a valódi blokk-klónt egy ReFS Dev Drive-on élő tesztek és UI-próba igazolja (18.1). Az átnevezés új fájlt tesz a régi helyére:
 az eredeti egyedi ACL-je, alternatív adatfolyamai és hard linkjei nem öröklődnek. Linux (XFS / Btrfs
 `FICLONERANGE`) és macOS: a próba `None`, ott a farok-eltolás fut.
 
@@ -1075,7 +1075,7 @@ indexe újra checkpointot tesz oda (proptest-regresszió).
 
 ### 17.7 Ismert korlátok
 
-- Reflink csak Windowson, valódi ReFS / Dev Drive köteten nem kipróbálva (lásd 17.2).
+- Reflink csak Windowson (ReFS / Dev Drive-on élesben igazolva: 18.1).
 - A farok-eltolás futás közben nem szakítható meg „szépen” — csak bezárással, ilyenkor a következő
   megnyitás folytatja. A fájl közben kizárólagosan zárolt.
 - A becslés durva modell (meghajtó-típus × óvatos MB/s); meleg lapgyorsítótárral a valós idő jóval
@@ -1083,3 +1083,90 @@ indexe újra checkpointot tesz oda (proptest-regresszió).
 - A B osztály legfeljebb 64 KiB-ot lop egy ≤ 4 MiB-os régióban, csak a saját konténerből / ősből.
 - Nincs külön billentyű a teljes véglegesítésre: a Ctrl+Shift+S-t a fejlesztői gépen egy rendszerszintű
   gyorsbillentyű elnyelte (a lenyomás el sem jutott az ablakig), ezért a gomb az egyetlen út.
+
+## 18. E3.2: reflink élesben (ReFS Dev Drive) és egyfájlos hordozható buildek
+
+### 18.1 Reflink valódi ReFS Dev Drive-on (E:, 100 GB)
+
+**Kötet:** ReFS, `DevDrive` címke, **4 KiB-os klaszter** (`Get-Volume … AllocationUnitSize`). A
+képesség-próba (`reflink::probe`) itt `Some(4096)`-ot ad — valódi `FSCTL_DUPLICATE_EXTENTS_TO_FILE`.
+
+**Élő tesztek** (`JV_REFLINK_DIR=<könyvtár egy ReFS / Dev Drive köteten>`; beállítatlanul kihagyódnak,
+csak Windowson fordulnak):
+- `live_reflink_with_real_block_clone`: a reflink-orákulum (véletlen szerkesztések, E2 előtte /
+  nélküle, összeomlás a commit-pont után, mmap / pread) **valódi blokk-klónnal**, 64 eset; 7 ×
+  futtatva, mind zöld;
+- `live_reflink_large_file_clones_almost_everything`: ~3,6 MB-os JSON, **nem klaszter-többszörös
+  hosszal** (részklaszteres farok), mmap és pread: a klón a fájl szinte egésze, a fizikai írás
+  ≤ 4 klaszter, a beiktatás és az újranyitás után a tartalom értékre egyezik.
+
+**UI-próba 1 GiB-os fájlokon** (release exe, a „Véglegesítés a .json-ba” gombbal):
+
+| Fájl | Mód | Szerkesztés | Eredmény |
+|---|---|---|---|
+| minifikált NDJSON, 1 073 741 880 B | pread | 1. rekord +~420 B | reflink, **megerősítő ablak nélkül**; a fájl +4 096 B (a hídvégi kitöltés a klaszterhatárig); 5 060 024 sor, a mintasorok érvényesek |
+| minifikált JSON-tömb, 1 073 741 881 B | **mmap** | `[1]` +~430 B | reflink kérdés nélkül; 5 060 024 elem, az újraindexelés hibátlan, a fej / farok rendben, a nézet (kijelölés) visszaállt |
+| ugyanaz, második kör | mmap | `[2]` +~450 B | **„Reflink: 273 ms · 8,1 KiB írás · 1,0 GiB klón”** (splice + flush + commit-pont + átnevezés + újranyitás együtt) |
+
+**Szabad hely** (`Get-Volume E`, előtte → utána): nettó −120 KiB / +61 KiB / +12 KiB — **nincs
+dupla másolat**. Megfigyelés: közvetlenül a csere után a szabad hely átmenetileg ~1 GiB-tal kevesebb,
+és 6–20 s alatt áll vissza; ugyanez látszik egy sima fájltörlés után is (az 1 GiB-os tesztfájl
+törlése után ~20 s-mal állt vissza a kiinduló 105 316 155 392 B-ra). Következtetés: a ReFS a felszabadult
+(itt: már csak a régi fájlhoz tartozó) klasztereket késleltetve könyveli vissza; a csere nem foglal
+tartósan helyet.
+
+Talált és javított furcsaságok:
+- az újranyitás utáni újraindexelés (hideg cache-en ~8 s) haladásjelzője eltakarta a „Mentve
+  reflinkkel …” üzenetet → indexelés közben az üzenet is látszik (az elemszám helyén), és a számok
+  kerültek előre („Reflink: 273 ms · 8,1 KiB írás · …”);
+- ReFS-specifikus hiba (igazítás, `SetEndOfFile`-sorrend, Dev Drive-szűrő) **nem** jött elő: a
+  `.jvnew` hossza a klónok előtt be van állítva (`set_len`), minden klón-cél klaszterhatáros, a
+  részklaszteres farok fizikailag másolódik.
+
+### 18.2 Egyfájlos, telepítés nélküli buildek
+
+**Windows (kész, mérve).** `.cargo/config.toml`: `+crt-static` (x86_64 és aarch64 MSVC). A
+`tools/pe_imports.py` (függőség nélküli PE-import-olvasó, a CI is futtatja) szerint:
+- előtte: 29 DLL, köztük `VCRUNTIME140.dll` és 6 db `api-ms-win-crt-*` (UCRT);
+- utána: 22 DLL, **csak a Windows részei** (kernel32, user32, gdi32, opengl32, dwrite, combase,
+  uiautomationcore, …); `VCRUNTIME` / `api-ms-win-crt-*` nincs.
+- Méret: 9 149 440 → **9 324 544 B** (+171 KiB).
+- Próba: egyetlen `jsonviewer.exe` egy üres mappában, `PATH=C:\Windows\System32;C:\Windows` mellett,
+  `--measure` / `--search` / `--screenshot`: fut, első sorok 4 ms, keresés + ugrás rendben.
+- Teljesítmény: A/B (ugyanaz a kód `-crt-static`-kal, felváltva mérve) — index 1 GiB JSON
+  562–569 vs 569–574 ms, NDJSON 467–492 vs 464–475 ms, 5 GiB 2 501–2 524 vs 2 555–2 641 ms,
+  keresés azonos: **nincs mérhető különbség** (a futások közti szóráson belül).
+
+**Linux és macOS (előkészítve, helyben NEM fordítva).** Ezen a gépen csak az
+`x86_64-pc-windows-msvc` target van, a WSL-ben csak a `docker-desktop` belső disztró; letöltés
+nélkül nem lehetett Linuxra / macOS-re fordítani. Amit ellenőriztem:
+- minden `windows-sys` / `std::os::windows` használat `#[cfg(windows)]` mögött van, mindegyiknek van
+  `#[cfg(unix)]` / `#[cfg(not(windows))]` párja (pozicionált I/O, fájlazonosító, zár, meghajtó-típus,
+  szabad hely, reflink-próba → `None`); a `windows-sys` csak `cfg(windows)` függőség;
+- az `rfd` explicit `default-features = false, features = ["xdg-portal", "wayland"]` — Linuxon
+  XDG-portál (D-Bus, tiszta Rust), **GTK nélkül**;
+- az eframe `x11` / `wayland` / `glow` ága a rendszerkönyvtárakat (libxkbcommon, libwayland,
+  libX11 / xcb, libEGL / libGL) futásidőben `dlopen`-nel tölti — a bináris link-időben csak a
+  glibc-től függ (következtetés a függőségek feature-jeiből; a CI `ldd`-vel ellenőrzi);
+- az élő reflink-tesztek és a megosztási hibára váró teszt `#[cfg(windows)]`.
+
+`.github/workflows/release.yml` (tag `v*` vagy kézi indítás): teszt + clippy mindhárom OS-en, utána
+- **Windows:** `jsonviewer-windows-x86_64.exe` (`+crt-static`, import-tábla ellenőrzéssel);
+- **Linux:** `ubuntu-22.04`-en fordított `jsonviewer-linux-x86_64` (glibc ≥ 2.35; a log kiírja az
+  `ldd`-t és a legmagasabb igényelt `GLIBC_` szimbólumot) + **AppImage** (`packaging/linux`,
+  `packaging/jsonviewer.png`, `appimagetool` continuous);
+- **macOS:** `aarch64` + `x86_64` → `lipo` **Universal** bináris és `.app` (zip), ad-hoc aláírással
+  (`MACOSX_DEPLOYMENT_TARGET=11.0`);
+- tagnél GitHub Release a fájlokkal.
+
+A workflow-t még nem futtattam (nincs remote); az action-verziók (`checkout@v4`,
+`upload-artifact@v4`, `download-artifact@v4`, `action-gh-release@v2`) és a runner-címkék
+(`ubuntu-22.04`, `macos-14`) az első futás előtt ellenőrizendők.
+
+**A hordozhatóság valós korlátai:**
+
+| Platform | Ami egyfájlos | Ami nem az / korlát |
+|---|---|---|
+| Windows 10+ | a teljes program egy `.exe`, statikus CRT | OpenGL 2+ illesztő kell (`opengl32.dll` a rendszer része; RDP / VM alatt a szoftveres GL lassú lehet); SmartScreen figyelmeztet aláíratlan exe-re |
+| Linux | egy ELF, link-időben csak glibc | **glibc ≥ a build-gépé** (22.04 → 2.35; musl-lel teljesen statikus lehetne, de az OpenGL / X11 / Wayland `dlopen` musl alatt nem működik); futásidőben kell X11 vagy Wayland, libxkbcommon, libEGL / libGL (minden asztali disztróban ott van); a fájl-dialógushoz egy XDG-portál szolgáltatás (`xdg-desktop-portal`) |
+| macOS 11+ | Universal bináris / `.app` | csak rendszer-frameworkök (AppKit, OpenGL — utóbbi elavult, de működik); **Gatekeeper**: ad-hoc aláírással a letöltött app karanténba kerül (jobb klikk → Megnyitás, vagy `xattr -d com.apple.quarantine`); zökkenőmentes indításhoz Developer ID-aláírás + notarizálás kell |

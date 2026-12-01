@@ -1,0 +1,143 @@
+# Egyfájlos, telepítés nélküli buildek mindhárom platformra.
+# Indítás: `v*` tag pusholása (GitHub Release is készül), vagy kézzel (csak artifactok).
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: teszt (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-22.04, macos-14]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Linux build-függőségek
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libxcb1-dev
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace --release
+
+  windows:
+    name: Windows x86_64 (crt-static)
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # A .cargo/config.toml adja a `+crt-static`-ot: nincs VCRUNTIME140 / UCRT függőség.
+      - run: cargo build --release -p jv-app
+      - name: Import-tábla ellenőrzése (nincs VC++ / UCRT DLL)
+        run: python tools/pe_imports.py target/release/jsonviewer.exe
+      - name: Csomag
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/jsonviewer.exe dist/jsonviewer-windows-x86_64.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jsonviewer-windows-x86_64
+          path: dist/jsonviewer-windows-x86_64.exe
+
+  linux:
+    name: Linux x86_64 (glibc 2.35+, AppImage)
+    needs: test
+    # Ubuntu 22.04: a bináris a glibc 2.35-ös és újabb rendszereken fut.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build-függőségek
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libxcb1-dev file
+      - run: cargo build --release -p jv-app
+      - name: Dinamikus függőségek (csak glibc / libgcc legyen)
+        run: |
+          ldd target/release/jsonviewer
+          echo "Legmagasabb igényelt glibc-szimbólum:"
+          objdump -T target/release/jsonviewer | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1
+      - name: Önálló bináris
+        run: |
+          mkdir -p dist
+          cp target/release/jsonviewer dist/jsonviewer-linux-x86_64
+          chmod +x dist/jsonviewer-linux-x86_64
+      - name: AppImage
+        run: |
+          mkdir -p AppDir/usr/bin
+          cp target/release/jsonviewer AppDir/usr/bin/jsonviewer
+          cp packaging/linux/jsonviewer.desktop AppDir/jsonviewer.desktop
+          cp packaging/jsonviewer.png AppDir/jsonviewer.png
+          ln -s usr/bin/jsonviewer AppDir/AppRun
+          curl -fsSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool
+          # A runneren nincs FUSE: kicsomagolva futtatjuk.
+          APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 ./appimagetool AppDir dist/jsonviewer-linux-x86_64.AppImage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jsonviewer-linux-x86_64
+          path: dist/*
+
+  macos:
+    name: macOS Universal (Apple Silicon + Intel)
+    needs: test
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Build mindkét architektúrára
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          cargo build --release -p jv-app --target aarch64-apple-darwin
+          cargo build --release -p jv-app --target x86_64-apple-darwin
+      - name: Universal bináris + .app
+        run: |
+          mkdir -p dist
+          lipo -create -output dist/jsonviewer-macos-universal \
+            target/aarch64-apple-darwin/release/jsonviewer \
+            target/x86_64-apple-darwin/release/jsonviewer
+          lipo -info dist/jsonviewer-macos-universal
+          otool -L dist/jsonviewer-macos-universal
+          VERSION=$(grep -m1 '^version' crates/jv-app/Cargo.toml | cut -d'"' -f2)
+          APP=dist/jsonviewer.app/Contents
+          mkdir -p "$APP/MacOS" "$APP/Resources"
+          cp dist/jsonviewer-macos-universal "$APP/MacOS/jsonviewer"
+          sed "s/VERSION/$VERSION/g" packaging/macos/Info.plist > "$APP/Info.plist"
+          # Ad-hoc aláírás: Apple Siliconon kötelező; Gatekeeper-hez Developer ID + notarizálás kellene.
+          codesign --force --deep --sign - dist/jsonviewer.app
+          codesign --force --sign - dist/jsonviewer-macos-universal
+          (cd dist && ditto -c -k --keepParent jsonviewer.app jsonviewer-macos-universal.app.zip && rm -rf jsonviewer.app)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jsonviewer-macos-universal
+          path: dist/*
+
+  release:
+    name: GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, linux, macos]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: ls -la dist
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*

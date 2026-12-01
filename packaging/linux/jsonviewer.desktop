@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=jsonviewer
+GenericName=JSON / NDJSON viewer
+Comment=Nagy JSON és NDJSON fájlok nézegetése és szerkesztése
+Exec=jsonviewer %f
+Icon=jsonviewer
+Terminal=false
+Categories=Development;Utility;
+MimeType=application/json;application/x-ndjson;

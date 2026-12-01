@@ -1130,8 +1130,55 @@ fn run_reflink_case(
     commit_first: bool,
     crash: bool,
 ) {
+    let cloner = CopyCloner { cluster };
+    run_reflink_case_in(
+        None,
+        &cloner,
+        bytes,
+        format,
+        mode,
+        ops,
+        cluster,
+        commit_first,
+        crash,
+    );
+}
+
+/// Mint az [`open`], de egy adott könyvtárban (élő reflink-teszt egy blokk-klónos köteten).
+fn open_in(dir: Option<&std::path::Path>, bytes: &[u8], format: Format, mode: Mode) -> Case {
+    let Some(d) = dir else {
+        return open(bytes, format, mode);
+    };
+    let cfg = small_cfg(format, 64);
+    let path = d.join(format!(
+        "doc-{}-{}.json",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(&path, bytes).unwrap();
+    let skel = index_slice(bytes, &cfg).unwrap();
+    Case {
+        src: EditedSource::new(Source::open(&path, mode).unwrap()),
+        skel,
+        cfg,
+        path,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_reflink_case_in(
+    dir: Option<&std::path::Path>,
+    cloner: &dyn reflink::Cloner,
+    bytes: &[u8],
+    format: Format,
+    mode: Mode,
+    ops: &[(usize, usize, usize)],
+    cluster: u64,
+    commit_first: bool,
+    crash: bool,
+) {
     let ndjson = format == Format::Ndjson;
-    let mut c = open(bytes, format, mode);
+    let mut c = open_in(dir, bytes, format, mode);
     let side = tmp("reflink.jvedit", b"");
     let _ = std::fs::remove_file(&side);
     let header = header_for(&c.path, format);
@@ -1165,7 +1212,7 @@ fn run_reflink_case(
         &c.path,
         &reflink::new_path(&c.path),
         cluster,
-        &CopyCloner { cluster },
+        cloner,
     )
     .unwrap();
     assert!(st.padding < cluster.max(1) * (c.src.map.pieces.pieces().len() as u64 + 1));
@@ -1282,4 +1329,104 @@ fn exclusive_open_waits_for_a_closing_handle() {
     t.join().unwrap();
     drop(f);
     let _ = std::fs::remove_file(&p);
+}
+
+// ---------------- E3: élő reflink valódi blokk-klónnal (JV_REFLINK_DIR) ----------------
+
+/// Egy ReFS / Dev Drive köteten lévő könyvtár; beállítatlanul az élő tesztek kihagyódnak.
+#[cfg(windows)]
+fn live_dir() -> Option<PathBuf> {
+    let d = PathBuf::from(std::env::var_os("JV_REFLINK_DIR")?);
+    std::fs::create_dir_all(&d).ok()?;
+    Some(d)
+}
+
+/// A valódi `FSCTL_DUPLICATE_EXTENTS_TO_FILE` a teljes orákulummal: véletlen szerkesztések,
+/// E2 előtte / nélküle, összeomlás a commit-pont után, mmap és pread — a klaszterméret a próbából.
+#[cfg(windows)]
+#[test]
+fn live_reflink_with_real_block_clone() {
+    let Some(dir) = live_dir() else { return };
+    let cluster = reflink::probe(&dir).expect("a JV_REFLINK_DIR kötete tud blokk-klónt");
+    let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig::with_cases(64));
+    let strat = (
+        json_value(),
+        any::<bool>(),
+        any::<bool>(),
+        shift_ops(),
+        any::<bool>(),
+        any::<bool>(),
+    );
+    runner
+        .run(&strat, |(v, pretty, mmap, ops, commit_first, crash)| {
+            let v = match v {
+                Value::Object(_) | Value::Array(_) => v,
+                other => Value::Array(vec![other]),
+            };
+            let bytes = if pretty {
+                serde_json::to_vec_pretty(&v)
+            } else {
+                serde_json::to_vec(&v)
+            }
+            .unwrap();
+            let mode = if mmap { Mode::Mmap } else { Mode::Pread };
+            run_reflink_case_in(
+                Some(&dir),
+                &reflink::BlockClone,
+                &bytes,
+                Format::Json,
+                mode,
+                &ops,
+                cluster,
+                commit_first,
+                crash,
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// Nagyobb fájl (több MiB, nem klaszter-többszörös hossz) valódi klónnal: a klónozott rész a
+/// fájl szinte egésze, a farok részklasztere fizikailag íródik, a klón-célok igazítottak.
+#[cfg(windows)]
+#[test]
+fn live_reflink_large_file_clones_almost_everything() {
+    let Some(dir) = live_dir() else { return };
+    let cluster = reflink::probe(&dir).expect("a JV_REFLINK_DIR kötete tud blokk-klónt");
+    let doc = format!(
+        "[{}]",
+        (0..400_000)
+            .map(|i| format!("\"e{i}\""))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    assert!(
+        !(doc.len() as u64).is_multiple_of(cluster),
+        "a farok részklaszter legyen"
+    );
+    for mode in [Mode::Mmap, Mode::Pread] {
+        let mut c = open_in(Some(&dir), doc.as_bytes(), Format::Json, mode);
+        c.apply(&Op::Replace {
+            path: vec![0, 3],
+            value: format!("\"{}\"", "h".repeat(400)),
+        })
+        .unwrap();
+        let want = serde_values(&c.bytes(), false);
+        let out = reflink::new_path(&c.path);
+        let st = reflink::splice(&c.src, &c.path, &out, cluster, &reflink::BlockClone).unwrap();
+        assert!(st.cloned >= doc.len() as u64 - 3 * cluster, "{st:?}");
+        assert!(st.written <= 4 * cluster, "{st:?}");
+        let side = c.path.with_extension("jvedit");
+        let header = header_for(&c.path, Format::Json);
+        drop(SidecarWriter::create(&side, &header).unwrap());
+        drop(c.src);
+        reflink::install(&c.path, &side, st.new_len, false).unwrap();
+        let disk = std::fs::read(&c.path).unwrap();
+        assert_eq!(disk.len() as u64, st.new_len);
+        assert_eq!(serde_values(&disk, false), want);
+        let r = Source::open(&c.path, mode).unwrap();
+        assert_eq!(r.len(), st.new_len);
+        drop(r);
+        let _ = std::fs::remove_file(&c.path);
+    }
 }
