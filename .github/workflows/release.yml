@@ -1,4 +1,6 @@
-# Egyfájlos, telepítés nélküli buildek mindhárom platformra.
+# Egyfájlos, telepítés nélküli buildek Windowsra és Linuxra.
+# A macOS-build helyben készül: packaging/macos/build-universal.sh (a hosztolt macOS-runnerre
+# sokat kellett várni).
 # Indítás: `v*` tag pusholása (GitHub Release is készül), vagy kézzel (csak artifactok).
 name: release
 
@@ -19,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-22.04, macos-15]
+        os: [windows-latest, ubuntu-22.04]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -92,48 +94,10 @@ jobs:
           name: jsonviewer-linux-x86_64
           path: dist/*
 
-  macos:
-    name: macOS Universal (Apple Silicon + Intel)
-    needs: test
-    # macos-15 = Apple Silicon (arm64); az x86_64 szelet keresztfordítással készül ugyanitt.
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
-      - name: Build mindkét architektúrára
-        env:
-          MACOSX_DEPLOYMENT_TARGET: "11.0"
-        run: |
-          cargo build --release -p jv-app --target aarch64-apple-darwin
-          cargo build --release -p jv-app --target x86_64-apple-darwin
-      - name: Universal bináris + .app
-        run: |
-          mkdir -p dist
-          lipo -create -output dist/jsonviewer-macos-universal \
-            target/aarch64-apple-darwin/release/jsonviewer \
-            target/x86_64-apple-darwin/release/jsonviewer
-          lipo -info dist/jsonviewer-macos-universal
-          otool -L dist/jsonviewer-macos-universal
-          VERSION=$(grep -m1 '^version' crates/jv-app/Cargo.toml | cut -d'"' -f2)
-          APP=dist/jsonviewer.app/Contents
-          mkdir -p "$APP/MacOS" "$APP/Resources"
-          cp dist/jsonviewer-macos-universal "$APP/MacOS/jsonviewer"
-          sed "s/VERSION/$VERSION/g" packaging/macos/Info.plist > "$APP/Info.plist"
-          # Ad-hoc aláírás: Apple Siliconon kötelező; Gatekeeper-hez Developer ID + notarizálás kellene.
-          codesign --force --deep --sign - dist/jsonviewer.app
-          codesign --force --sign - dist/jsonviewer-macos-universal
-          (cd dist && ditto -c -k --keepParent jsonviewer.app jsonviewer-macos-universal.app.zip && rm -rf jsonviewer.app)
-      - uses: actions/upload-artifact@v7
-        with:
-          name: jsonviewer-macos-universal
-          path: dist/*
-
   release:
     name: GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [windows, linux, macos]
+    needs: [windows, linux]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/download-artifact@v8
