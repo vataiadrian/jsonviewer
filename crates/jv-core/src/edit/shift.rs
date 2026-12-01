@@ -597,8 +597,8 @@ mod linux {
 
     /// glibc `major()` / `minor()` for a 64-bit `dev_t`.
     pub fn dev_split(dev: u64) -> (u64, u64) {
-        let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
-        let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
+        let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & 0xffff_f000);
+        let minor = (dev & 0xff) | ((dev >> 12) & 0xffff_ff00);
         (major, minor)
     }
 
@@ -684,7 +684,10 @@ mod linux {
         fn dev_split_matches_glibc() {
             // glibc makedev()
             let makedev = |ma: u64, mi: u64| {
-                ((ma & 0xfff) << 8) | ((ma & !0xfff) << 32) | (mi & 0xff) | ((mi & !0xff) << 12)
+                ((ma & 0xfff) << 8)
+                    | ((ma & 0xffff_f000) << 32)
+                    | (mi & 0xff)
+                    | ((mi & 0xffff_ff00) << 12)
             };
             assert_eq!(super::dev_split(0x0803), (8, 3));
             for (ma, mi) in [(259, 65537), (4099, 7), (0, 42)] {
