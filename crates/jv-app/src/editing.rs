@@ -478,6 +478,16 @@ impl OpenDoc {
     }
 }
 
+/// Streams to a pipe. The reader closing early (`--export - | head -3`) is the reader's choice,
+/// not a failure: `BrokenPipe` ends the export quietly (exit 0, nothing on stderr). Rust ignores
+/// SIGPIPE, so on Unix the closed pipe arrives here as `EPIPE`; on Windows as `ERROR_NO_DATA`.
+fn pipe_out(reader: impl std::io::Read, w: &mut impl std::io::Write) -> Result<u64, String> {
+    match jv_core::edit::reader::pipe(reader, w) {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(0),
+        r => r.map_err(|e| e.to_string()),
+    }
+}
+
 /// `--export`: writes the logical content of the file + its (valid) sidecar to a file
 /// (`.tmp` → rename), or to stdout for `-`. No GUI, pread mode.
 pub fn export_cli(file: &std::path::Path, out: &std::ffi::OsStr) -> Result<u64, String> {
@@ -514,7 +524,7 @@ pub fn export_cli(file: &std::path::Path, out: &std::ffi::OsStr) -> Result<u64, 
     if out == "-" {
         let stdout = std::io::stdout();
         let mut lock = stdout.lock();
-        jv_core::edit::reader::pipe(reader, &mut lock).map_err(|e| e.to_string())
+        pipe_out(reader, &mut lock)
     } else {
         let target = std::path::Path::new(out);
         if std::fs::canonicalize(target).ok() == std::fs::canonicalize(file).ok() {
@@ -532,6 +542,45 @@ mod tests {
     use jv_core::source::Mode;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
+
+    /// Accepts `room` bytes, then behaves like a pipe whose reader has gone away.
+    struct ClosingPipe {
+        room: usize,
+        got: usize,
+    }
+
+    impl std::io::Write for ClosingPipe {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.got >= self.room {
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            let n = buf.len().min(self.room - self.got);
+            self.got += n;
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn export_to_a_closed_pipe_is_not_an_error() {
+        let data = vec![b'x'; 1 << 20];
+        let mut w = ClosingPipe { room: 100, got: 0 };
+        assert!(pipe_out(&data[..], &mut w).is_ok());
+        assert_eq!(w.got, 100);
+        // Other write errors still fail.
+        struct Full;
+        impl std::io::Write for Full {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("disk full"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        assert!(pipe_out(&data[..], &mut Full).is_err());
+    }
 
     fn dir() -> PathBuf {
         let d = std::env::temp_dir().join(format!("jv-app-edit-{}", std::process::id()));

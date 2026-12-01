@@ -14,6 +14,41 @@ pub fn group(n: u64) -> String {
     out
 }
 
+/// Byte range `[start, end)` of `s` with whole UTF-8 characters only, for a slice cut out of a
+/// larger text: when `cut_start`, leading continuation bytes (`10xxxxxx`) are skipped; when
+/// `cut_end`, a trailing incomplete sequence is dropped. At most 3 bytes are dropped at each end.
+pub fn utf8_bounds(s: &[u8], cut_start: bool, cut_end: bool) -> (usize, usize) {
+    let cont = |b: u8| b & 0xC0 == 0x80;
+    let mut start = 0;
+    if cut_start {
+        while start < 3 && s.get(start).copied().is_some_and(cont) {
+            start += 1;
+        }
+    }
+    let mut end = s.len();
+    if cut_end {
+        // Find the last lead byte within the final 4 bytes and check that its sequence fits.
+        for back in 1..=4.min(s.len().saturating_sub(start)) {
+            let i = s.len() - back;
+            let Some(&b) = s.get(i) else { break };
+            if cont(b) {
+                continue;
+            }
+            let need = match b {
+                0x00..=0x7F => 1,
+                0xC0..=0xDF => 2,
+                0xE0..=0xEF => 3,
+                _ => 4,
+            };
+            if back < need {
+                end = i;
+            }
+            break;
+        }
+    }
+    (start, end.max(start))
+}
+
 /// A count with its noun in the right number: `count(1, "row")` → "1 row", 1204 → "1,204 rows".
 pub fn count(n: u64, noun: &str) -> String {
     if n == 1 {
@@ -39,10 +74,41 @@ pub fn human_bytes(b: u64) -> String {
     }
 }
 
-/// `(physical, private)` in bytes: physical = RSS / Windows working set, private = virtual size on
-/// Linux/macOS, pagefile/commit on Windows.
+/// `(physical, private)` in bytes. physical = RSS / Windows working set. private = memory that
+/// belongs to this process only: Windows pagefile/commit; Linux the anonymous pages
+/// (`/proc/self/smaps_rollup` `Anonymous`, falling back to `/proc/self/status` `RssAnon`) —
+/// not the virtual size, which counts the whole file mapping (1–2 GiB for nothing).
+/// `Private_Clean` is not used: it also counts mapped file pages only we touched.
 pub fn memory() -> Option<(u64, u64)> {
-    memory_stats::memory_stats().map(|m| (m.physical_mem as u64, m.virtual_mem as u64))
+    let m = memory_stats::memory_stats()?;
+    #[cfg(target_os = "linux")]
+    let private = linux_anon_bytes().unwrap_or(m.virtual_mem as u64);
+    #[cfg(not(target_os = "linux"))]
+    let private = m.virtual_mem as u64;
+    Some((m.physical_mem as u64, private))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_anon_bytes() -> Option<u64> {
+    let rollup = std::fs::read_to_string("/proc/self/smaps_rollup").ok();
+    let status = || std::fs::read_to_string("/proc/self/status").ok();
+    rollup
+        .as_deref()
+        .and_then(|s| kib_field(s, "Anonymous:"))
+        .or_else(|| status().as_deref().and_then(|s| kib_field(s, "RssAnon:")))
+}
+
+/// The value of a `Name:   1234 kB` line, in bytes.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn kib_field(text: &str, name: &str) -> Option<u64> {
+    let line = text.lines().find(|l| l.starts_with(name))?;
+    let kib: u64 = line
+        .get(name.len()..)?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    Some(kib * 1024)
 }
 
 fn crc32(data: &[u8], mut crc: u32) -> u32 {
@@ -124,6 +190,23 @@ mod tests {
         assert_eq!(group(1_204_331), "1,204,331");
         assert_eq!(human_bytes(1536), "1.5 KiB");
         assert_eq!(count(1, "row"), "1 row");
+        // 日 = E6 97 A5, é = C3 A9, 😀 = F0 9F 98 80
+        let s = "日本é😀".as_bytes();
+        assert_eq!(utf8_bounds(s, true, true), (0, s.len()));
+        for a in 0..s.len() {
+            for b in a..=s.len() {
+                let sub = &s[a..b];
+                let (x, y) = utf8_bounds(sub, a > 0, b < s.len());
+                let text = std::str::from_utf8(&sub[x..y]).expect("whole characters only");
+                assert!(sub.len() - (y - x) <= 6, "at most 3 bytes dropped per side");
+                assert!("日本é😀".contains(text));
+            }
+        }
+        // A cut in the middle of 本 at both ends leaves only whole characters.
+        assert_eq!(utf8_bounds(&s[1..7], true, true), (2, 5));
+        let rollup = "Rss:      94208 kB\nAnonymous:          23552 kB\nLazyFree: 0 kB\n";
+        assert_eq!(kib_field(rollup, "Anonymous:"), Some(23552 * 1024));
+        assert_eq!(kib_field(rollup, "RssAnon:"), None);
         assert_eq!(count(0, "hit"), "0 hits");
         assert_eq!(
             count(1_204, "uncommitted modification"),

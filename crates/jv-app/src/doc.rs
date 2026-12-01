@@ -530,11 +530,18 @@ impl OpenDoc {
                 .map(|c| if c.is_control() { '·' } else { c })
                 .collect()
         };
-        let m0 = usize::try_from(offset - a).unwrap_or(0).min(raw.len());
+        // `a` / `b` are byte offsets and may split a multi-byte character: trim to whole ones.
+        let (s0, s1) = crate::util::utf8_bounds(&raw, a > 0, b < self.src.len());
+        let raw = raw.get(s0..s1).unwrap_or(&[]);
+        let m0 = usize::try_from(offset - a)
+            .unwrap_or(0)
+            .saturating_sub(s0)
+            .min(raw.len());
         let m1 = usize::try_from(offset + len - a)
             .unwrap_or(0)
-            .min(raw.len());
-        // The edges may split a UTF-8 character; lossy decoding replaces the fragments.
+            .saturating_sub(s0)
+            .min(raw.len())
+            .max(m0);
         (
             cut(raw.get(..m0).unwrap_or(&[])),
             cut(raw.get(m0..m1).unwrap_or(&[])),
@@ -572,6 +579,24 @@ mod tests {
         }
         assert!(!d.indexing(), "indexing did not finish");
         d
+    }
+
+    /// The ± context window is cut at byte offsets; with multi-byte text on both sides every
+    /// cut position must still yield whole characters (no U+FFFD from a split sequence).
+    #[test]
+    fn hit_context_never_splits_utf8() {
+        let text = "日本語のテキスト😀éé日本語";
+        let content = format!("{{\"a\":\"{text}NEEDLE{text}\"}}");
+        let d = open_mode(&content, "utf8ctx.json", Mode::Pread);
+        let hit = content.find("NEEDLE").unwrap() as u64;
+        for around in 0..40u64 {
+            let (before, m, after) = d.context_at(hit, 6, around);
+            assert_eq!(m, "NEEDLE");
+            for part in [&before, &after] {
+                assert!(!part.contains('\u{FFFD}'), "around={around}: {part:?}");
+            }
+            assert!(content.contains(&before) && content.contains(&after));
+        }
     }
 
     #[test]

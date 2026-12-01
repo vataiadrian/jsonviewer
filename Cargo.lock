@@ -1791,6 +1791,7 @@ dependencies = [
  "crc32fast",
  "criterion",
  "crossbeam-channel",
+ "libc",
  "memchr",
  "memmap2",
  "memory-stats",

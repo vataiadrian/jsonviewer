@@ -1176,3 +1176,32 @@ is still available, but there are at most two GA images, so its retirement is ex
 | Windows 10+ | the whole program is one `.exe`, static CRT | needs an OpenGL 2+ driver (`opengl32.dll` is part of the system; under RDP / VM software GL can be slow); SmartScreen warns about an unsigned exe |
 | Linux | one ELF, only glibc at link time | **glibc ≥ that of the build machine** (22.04 → 2.35; with musl it could be fully static, but the OpenGL / X11 / Wayland `dlopen` does not work under musl); at runtime needs X11 or Wayland, libxkbcommon, libEGL / libGL (present in every desktop distro); the file dialog needs an XDG portal service (`xdg-desktop-portal`) |
 | macOS 11+ | Universal binary / `.app` | only system frameworks (AppKit, OpenGL — the latter deprecated but working); **Gatekeeper**: with ad-hoc signing the downloaded app is quarantined (right-click → Open, or `xattr -d com.apple.quarantine`); a smooth launch needs Developer ID signing + notarization |
+
+## 19. Linux field test and fixes
+
+**Setup.** The first green CI build of the Linux x86_64 binary / AppImage on an old Dell Latitude:
+Fedora 44, KDE Plasma (Wayland), Intel HD 4000, 5400 rpm HDD.
+
+**What worked as-is:** native Wayland, the AppImage without FUSE2 (extract-and-run), file dialogs
+through the XDG portal (no GTK), `--export -` into a pipe, and editing classes A / B / C / D
+(in place, whitespace borrowing, tail shift, append).
+
+**Findings and fixes:**
+
+| # | Finding | Fix |
+|---|---|---|
+| 4.1 | With mmap, another process truncating the open file killed the app with SIGBUS (exit 135). With `--no-mmap` it survived, at practically the same speed (open 102 ms, scroll frame 7.78 ms). | **pread is the default on Unix**; mmap only by explicit request (`--mmap`, or unticking "No mmap", which warns about SIGBUS). Windows keeps mmap: it refuses to truncate a mapped file (ERROR_USER_MAPPED_FILE), so the risk doesn't exist there. If mmap is in use on Unix and the change watcher sees the file shrink, the mapping is released at once and the file reopened in pread for the rest of the session. The Unix preference uses a new storage key (`pread_unix`), so an older stored `false` doesn't keep mmap. |
+| 4.2 | "private" in the status bar showed 1–2 GiB: `memory_stats().virtual_mem` (VmSize) counts the whole file mapping; the real anonymous memory was ~23–52 MiB. | Linux reads `Anonymous` from `/proc/self/smaps_rollup` (fallback: `RssAnon` from `/proc/self/status`, then the old value). `Private_Clean` is deliberately not used: it also counts mapped file pages touched only by this process. |
+| 4.3 | Tail-shift dialog on Linux: drive type always "unknown", free space missing, and the "nobody else can read or write it" lock claim was Windows-only. | `drive_of`: `st_dev` → `/sys/dev/block/<major>:<minor>`; if that isn't a block device (btrfs — Fedora's default — reports major 0), the mount source from `/proc/self/mountinfo` → `/sys/class/block/<name>`; partitions are resolved to the parent's `queue/`, device-mapper / md devices to their first slave; `rotational` 1 = HDD, `nvme*` = NVMe, otherwise SSD. `free_space`: `statvfs` (`f_bavail × f_frsize`). Lock: `flock(LOCK_EX \| LOCK_NB)` after opening; the dialog and progress window say it is advisory on Unix. `retry_busy` now uses per-platform error codes (on Unix the old Windows codes 5 / 32 / 33 meant EIO / EPIPE / EDOM). |
+| 4.4 | The search hit context (`context_at`, offset ± N bytes) could cut a multi-byte character (`"日本…"` rendered with U+FFFD). | `util::utf8_bounds` trims the cut slice to whole characters (skips leading continuation bytes, drops a trailing incomplete sequence; at most 3 bytes per side). Tests: every sub-slice of a mixed CJK / accented / emoji string; `context_at` with every window size around a hit inside CJK text (fails without the fix). |
+| 4.5 | `--export - \| head -3` printed "Export failed: Broken pipe" and exited 1. | A closed pipe (`BrokenPipe`: `EPIPE` on Unix — Rust ignores SIGPIPE —, `ERROR_NO_DATA` on Windows) ends the export quietly with exit 0. Tests: a writer that fails with `BrokenPipe` after 100 bytes; an integration test that runs the real binary, reads 64 bytes and hangs up (fails without the fix with "os error 232" on Windows). |
+
+**XWayland note.** With winit 0.30, `WINIT_UNIX_BACKEND=x11` no longer has any effect. To run
+under XWayland, unset the Wayland display: `env -u WAYLAND_DISPLAY jsonviewer file.json`.
+
+**Verification of these fixes.** Unit and integration tests above; `cargo clippy --workspace
+--all-targets -D warnings` for `x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu` and
+`aarch64-apple-darwin`; the Linux-only unit tests (`dev_split`, mountinfo unescaping,
+`smaps_rollup` parsing) run in the CI's ubuntu-22.04 job. Not yet re-run on the laptop: the
+SIGBUS scenario with the new default, `drive_of` on its btrfs-on-HDD setup, `statvfs` and
+`flock` in the tail-shift dialog.

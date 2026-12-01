@@ -267,8 +267,10 @@ impl Ring {
     }
 }
 
-/// Opens for writing with EXCLUSIVE sharing (no other program can even read during the shift —
-/// the file is invalid JSON meanwhile).
+/// Opens for writing, as exclusively as the platform allows (the file is invalid JSON while the
+/// tail is being shifted). Windows: share mode 0 — no other program can even read it. Unix:
+/// an advisory `flock(LOCK_EX)`; it only stops programs that also use `flock` (e.g. a second
+/// jsonviewer), others can still read or write — the confirmation dialog says so.
 fn open_exclusive(path: &Path) -> io::Result<File> {
     let mut o = OpenOptions::new();
     o.read(true).write(true);
@@ -277,14 +279,32 @@ fn open_exclusive(path: &Path) -> io::Result<File> {
         use std::os::windows::fs::OpenOptionsExt;
         o.share_mode(0);
     }
-    retry_busy(|| o.open(path))
+    retry_busy(|| {
+        let f = o.open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            // SAFETY: a valid, open file descriptor; the lock is released when `f` is closed.
+            if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(f)
+    })
 }
+
+/// "Busy" error codes worth a short retry: the file is held by a process that is about to let go.
+#[cfg(windows)]
+const BUSY: &[i32] = &[5, 32, 33]; // ACCESS_DENIED (rename), SHARING_VIOLATION, LOCK_VIOLATION
+#[cfg(unix)]
+const BUSY: &[i32] = &[libc::EWOULDBLOCK]; // flock held by another holder
+#[cfg(not(any(windows, unix)))]
+const BUSY: &[i32] = &[];
 
 /// One of our own threads that is just shutting down (the background `jv-unmap` of an E2
 /// commit, a search being stopped) may hold the file for a few more ms: on a sharing / lock
 /// error, wait briefly and retry (max. 5 s). Only for operations that changed nothing on error.
 pub fn retry_busy<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    const BUSY: [i32; 3] = [5, 32, 33]; // ACCESS_DENIED (rename), SHARING_VIOLATION, LOCK_VIOLATION
     let mut tries = 0;
     loop {
         match f() {
@@ -549,7 +569,137 @@ pub fn drive_of(path: &Path) -> Drive {
     }
 }
 
-#[cfg(not(windows))]
+/// Linux: `queue/rotational` of the block device that holds the file (1 = HDD). The device is
+/// found from `st_dev`; when that is not a block device (btrfs, overlay: major 0), from the
+/// mount source in `/proc/self/mountinfo`. Partitions and device-mapper devices are resolved to
+/// the device that has a `queue` directory.
+#[cfg(target_os = "linux")]
+pub fn drive_of(path: &Path) -> Drive {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(dev) = std::fs::metadata(path).map(|m| m.dev()) else {
+        return Drive::Unknown;
+    };
+    let (major, minor) = linux::dev_split(dev);
+    let mut cands = vec![PathBuf::from(format!("/sys/dev/block/{major}:{minor}"))];
+    if let Some(src) = linux::mount_source(path) {
+        cands.extend(linux::sys_block_of_dev_node(&src));
+    }
+    cands
+        .iter()
+        .find_map(|c| linux::classify(c))
+        .unwrap_or(Drive::Unknown)
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::Drive;
+    use std::path::{Path, PathBuf};
+
+    /// glibc `major()` / `minor()` for a 64-bit `dev_t`.
+    pub fn dev_split(dev: u64) -> (u64, u64) {
+        let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
+        let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
+        (major, minor)
+    }
+
+    /// `queue/rotational` of a `/sys/dev/block/..` or `/sys/class/block/..` entry, looking at the
+    /// parent device for a partition, and at the first slave for device-mapper / md devices.
+    pub fn classify(sys: &Path) -> Option<Drive> {
+        let dir = std::fs::canonicalize(sys).ok()?;
+        let name = dir.file_name()?.to_string_lossy().into_owned();
+        let queue = [
+            dir.join("queue/rotational"),
+            dir.join("../queue/rotational"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file())?;
+        let rot = std::fs::read_to_string(&queue).ok()?.trim() == "1";
+        // dm-crypt / LVM / md often report 0 on their own: trust the underlying device.
+        if let Ok(mut slaves) = std::fs::read_dir(dir.join("slaves"))
+            && let Some(Ok(s)) = slaves.next()
+            && let Some(d) = classify(&s.path())
+        {
+            return Some(d);
+        }
+        let real = queue
+            .parent()?
+            .parent()?
+            .file_name()?
+            .to_string_lossy()
+            .into_owned();
+        if name.starts_with("nvme") || real.starts_with("nvme") {
+            return Some(Drive::Nvme);
+        }
+        Some(if rot { Drive::Hdd } else { Drive::Ssd })
+    }
+
+    /// The mount source (e.g. `/dev/sda3`) of the longest mount point that contains `path`.
+    pub fn mount_source(path: &Path) -> Option<PathBuf> {
+        let abs = std::fs::canonicalize(path).ok()?;
+        let info = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+        let mut best: Option<(usize, PathBuf)> = None;
+        for line in info.lines() {
+            let mut fields = line.split(' ');
+            let mount_point = fields.nth(4)?;
+            let source = line.split(" - ").nth(1)?.split(' ').nth(1)?;
+            let mp = PathBuf::from(unescape(mount_point));
+            if abs.starts_with(&mp) && best.as_ref().is_none_or(|(l, _)| mp.as_os_str().len() > *l)
+            {
+                best = Some((mp.as_os_str().len(), PathBuf::from(unescape(source))));
+            }
+        }
+        best.map(|(_, s)| s).filter(|s| s.starts_with("/dev/"))
+    }
+
+    /// `/dev/sda3` or `/dev/mapper/luks-…` → `/sys/class/block/<kernel name>`.
+    pub fn sys_block_of_dev_node(node: &Path) -> Option<PathBuf> {
+        let real = std::fs::canonicalize(node).ok()?;
+        Some(Path::new("/sys/class/block").join(real.file_name()?))
+    }
+
+    /// mountinfo escapes spaces etc. as `\040`-style octal.
+    fn unescape(s: &str) -> String {
+        let b = s.as_bytes();
+        let mut out = Vec::with_capacity(b.len());
+        let mut i = 0;
+        while i < b.len() {
+            match (b.get(i), b.get(i + 1..i + 4)) {
+                (Some(b'\\'), Some(o)) if o.iter().all(|c| (b'0'..=b'7').contains(c)) => {
+                    out.push(o.iter().fold(0u8, |a, c| a.wrapping_mul(8) + (c - b'0')));
+                    i += 4;
+                }
+                (Some(&c), _) => {
+                    out.push(c);
+                    i += 1;
+                }
+                (None, _) => break,
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn dev_split_matches_glibc() {
+            // glibc makedev()
+            let makedev = |ma: u64, mi: u64| {
+                ((ma & 0xfff) << 8) | ((ma & !0xfff) << 32) | (mi & 0xff) | ((mi & !0xff) << 12)
+            };
+            assert_eq!(super::dev_split(0x0803), (8, 3));
+            for (ma, mi) in [(259, 65537), (4099, 7), (0, 42)] {
+                assert_eq!(super::dev_split(makedev(ma, mi)), (ma, mi));
+            }
+        }
+
+        #[test]
+        fn mountinfo_octal_unescape() {
+            assert_eq!(super::unescape("/mnt/my\\040disk"), "/mnt/my disk");
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn drive_of(_: &Path) -> Drive {
     Drive::Unknown
 }
@@ -574,7 +724,24 @@ pub fn free_space(path: &Path) -> Option<u64> {
     (ok != 0).then_some(free)
 }
 
-#[cfg(not(windows))]
+/// Free space available to unprivileged users (`f_bavail × f_frsize`) on the file's volume.
+#[cfg(unix)]
+pub fn free_space(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = std::fs::canonicalize(path).ok()?.parent()?.to_path_buf();
+    let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `statvfs` is plain old data; zero-initialisation is a valid value for it.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: NUL-terminated path and a valid out-pointer.
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    #[allow(clippy::unnecessary_cast)] // the field types differ between Linux and macOS
+    let free = (st.f_bavail as u64).saturating_mul(st.f_frsize as u64);
+    Some(free)
+}
+
+#[cfg(not(any(windows, unix)))]
 pub fn free_space(_: &Path) -> Option<u64> {
     None
 }

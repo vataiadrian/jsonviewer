@@ -102,6 +102,22 @@ fn row(ui: &mut egui::Ui, k: &str, v: impl Into<RichText>) {
     ui.end_row();
 }
 
+/// How strongly the file is locked during the shift differs by platform (`shift::open_exclusive`).
+#[cfg(windows)]
+const LOCK_WARNING: &str = "Meanwhile the .json is exclusively locked: no other program can read \
+     or write it; its contents are temporarily inconsistent (invalid JSON) until the operation \
+     completes.";
+#[cfg(not(windows))]
+const LOCK_WARNING: &str = "Meanwhile the .json has only an advisory lock (flock): it stops \
+     programs that also use flock, but others can still read it — seeing temporarily inconsistent \
+     (invalid JSON) content — or even write it. Leave the file alone until the operation completes.";
+#[cfg(windows)]
+const PROGRESS_NOTE: &str = "The .json is exclusively locked and inconsistent until the operation \
+     ends. When done it reopens automatically and the view is preserved.";
+#[cfg(not(windows))]
+const PROGRESS_NOTE: &str = "The .json is inconsistent until the operation ends (advisory lock \
+     only — don't open it elsewhere). When done it reopens automatically and the view is preserved.";
+
 /// The confirmation dialog (modal, centered). When resuming, only "Continue" / "Not now" are
 /// offered.
 pub fn show_offer(ctx: &egui::Context, o: &ShiftOffer) -> OfferChoice {
@@ -241,9 +257,7 @@ pub fn show_offer(ctx: &egui::Context, o: &ShiftOffer) -> OfferChoice {
             for w in [
                 "Don't turn off the computer or let the battery run out during the operation. If \
                  it is interrupted anyway, it resumes from the journal on the next open.",
-                "Meanwhile the .json is exclusively locked: no other program can read or write it; \
-                 its contents are temporarily inconsistent (invalid JSON) until the operation \
-                 completes.",
+                LOCK_WARNING,
                 "Closing the window during the operation requires confirmation; the back-to-front \
                  write is durable block by block.",
             ] {
@@ -403,10 +417,7 @@ pub fn show_progress(ctx: &egui::Context, job: &mut ShiftJob) -> bool {
                 human_bytes(n),
                 human_bytes(job.total)
             ));
-            ui.label(RichText::new(
-                "The .json is exclusively locked and inconsistent until the operation ends. \
-                     When done it reopens automatically and the view is preserved.",
-            ));
+            ui.label(RichText::new(PROGRESS_NOTE));
             if job.close_asked {
                 ui.add_space(6.0);
                 ui.colored_label(

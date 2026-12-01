@@ -26,7 +26,7 @@ use eframe::egui;
 use std::path::PathBuf;
 use std::time::Instant;
 
-const USAGE: &str = "Usage: jsonviewer [FILE] [--no-mmap] [--measure OUT.json] [--search TEXT] [--screenshot IMAGE.png]
+const USAGE: &str = "Usage: jsonviewer [FILE] [--mmap | --no-mmap] [--measure OUT.json] [--search TEXT] [--screenshot IMAGE.png]
        jsonviewer FILE --export OUT|-   (including the .jvedit sidecar's modifications; '-' = stdout)";
 
 fn parse_args() -> Result<Args, String> {
@@ -36,6 +36,7 @@ fn parse_args() -> Result<Args, String> {
         measure_search: None,
         screenshot: None,
         no_mmap: false,
+        mmap: false,
         export: None,
     };
     let mut it = std::env::args_os().skip(1);
@@ -52,11 +53,17 @@ fn parse_args() -> Result<Args, String> {
                 args.screenshot = Some(it.next().map(PathBuf::from).ok_or(USAGE)?)
             }
             Some("--no-mmap") => args.no_mmap = true,
+            Some("--mmap") => args.mmap = true,
             Some("--export") => args.export = Some(it.next().ok_or(USAGE)?),
             Some("-h" | "--help") => return Err(USAGE.into()),
             _ if args.file.is_none() => args.file = Some(PathBuf::from(a)),
             _ => return Err(USAGE.into()),
         }
+    }
+    if args.mmap && args.no_mmap {
+        return Err(format!(
+            "--mmap and --no-mmap are mutually exclusive\n{USAGE}"
+        ));
     }
     Ok(args)
 }

@@ -29,6 +29,26 @@ struct ExportJob {
     started: Instant,
 }
 
+/// Default read mode. Unix: pread — a file truncated by another program while it is mapped
+/// kills the process with SIGBUS, and there is no Rust-safe way to recover from it; pread costs
+/// next to nothing here (measured on Linux: 102 ms open, 7.78 ms scroll frames). Windows: mmap —
+/// Windows refuses to truncate a mapped file (ERROR_USER_MAPPED_FILE), so there is no such risk.
+const PREAD_DEFAULT: bool = cfg!(unix);
+/// The Unix key is new, so an older stored `false` (from when mmap was the default everywhere)
+/// doesn't keep the risky mode.
+const PREAD_KEY: &str = if cfg!(unix) { "pread_unix" } else { "pread" };
+
+const MMAP_HELP: &str = if cfg!(unix) {
+    "Positioned reads (pread) with a small page cache — the default here. Unticked, the file is \
+     memory-mapped: navigation is a little faster, but if another program truncates the file while \
+     it is open, the app is killed by SIGBUS. Takes effect from the next open (command line: \
+     --mmap / --no-mmap)."
+} else {
+    "Positioned reads with a small page cache. The file is not kept mapped: other programs can \
+     truncate / delete it, and it is reliable on network drives too. Slightly slower navigation. \
+     Takes effect from the next open (command line: --no-mmap / --mmap)."
+};
+
 pub struct Args {
     pub file: Option<PathBuf>,
     pub measure_out: Option<PathBuf>,
@@ -36,6 +56,8 @@ pub struct Args {
     pub screenshot: Option<PathBuf>,
     /// `--no-mmap`: pread mode (F11) for this run.
     pub no_mmap: bool,
+    /// `--mmap`: memory-mapped mode for this run (on Unix only by explicit request).
+    pub mmap: bool,
     /// `--export OUTPUT|-`: headless materialization (including the sidecar), no GUI.
     pub export: Option<std::ffi::OsString>,
 }
@@ -103,9 +125,13 @@ pub struct App {
     pub error: Option<String>,
     pub status: Option<(String, Instant)>,
     pub dark: bool,
-    /// User setting: pread mode instead of mmap (persisted). `--no-mmap` overrides it.
+    /// User setting: pread mode instead of mmap (persisted; default per platform, see
+    /// [`PREAD_DEFAULT`]). `--no-mmap` / `--mmap` override it for one run.
     pub prefer_pread: bool,
     force_pread: bool,
+    force_mmap: bool,
+    /// The mapped file shrank on disk while open (Unix): pread for the rest of the session.
+    session_pread: bool,
     pub search: SearchUi,
     pub measure: Option<Measure>,
     mem: Option<(u64, u64)>,
@@ -161,9 +187,11 @@ impl App {
             dark,
             prefer_pread: cc
                 .storage
-                .and_then(|s| eframe::get_value::<bool>(s, "pread"))
-                .unwrap_or(false),
+                .and_then(|s| eframe::get_value::<bool>(s, PREAD_KEY))
+                .unwrap_or(PREAD_DEFAULT),
             force_pread: args.no_mmap,
+            force_mmap: args.mmap,
+            session_pread: false,
             search: SearchUi {
                 case_insensitive: true,
                 ..Default::default()
@@ -242,11 +270,9 @@ impl App {
             return false;
         }
         let ctx = self.ctx.clone();
-        let mode = if self.force_pread || self.prefer_pread {
-            Mode::Pread
-        } else {
-            Mode::Mmap
-        };
+        let pread =
+            self.session_pread || (!self.force_mmap && (self.force_pread || self.prefer_pread));
+        let mode = if pread { Mode::Pread } else { Mode::Mmap };
         match OpenDoc::open(&path, mode, Arc::new(move || ctx.request_repaint())) {
             Ok(mut d) => {
                 if let Some(s) = snap {
@@ -332,6 +358,20 @@ impl App {
     /// Shows the change-watcher thread's notice.
     fn on_file_state(&mut self, st: FileState) {
         let Some(d) = &self.doc else { return };
+        // Unix: touching a page of a mapping beyond the new end of a truncated file raises
+        // SIGBUS, which cannot be caught safely in Rust (a longjmp out of the handler would skip
+        // destructors). Release the mapping right away and reopen in pread mode.
+        if cfg!(unix)
+            && d.src.mode() == Mode::Mmap
+            && matches!(&st, FileState::Modified(s) if s.len < d.stamp.len)
+        {
+            self.session_pread = true;
+            self.reload();
+            self.flash(
+                "The file shrank on disk — the memory mapping was released, reopened in pread mode",
+            );
+            return;
+        }
         let notice = match st {
             FileState::Unchanged => None,
             FileState::Modified(s) => {
@@ -1205,11 +1245,10 @@ impl App {
             // No emoji in the toolbar: a missing glyph on the FIRST frame loads a system emoji font
             // (system_fonts), which delayed the first rows by 3–6 ms (measured, since F5).
             if ui
-                .add_enabled(
-                    self.last_path.is_some(),
-                    egui::Button::new("Reload"),
+                .add_enabled(self.last_path.is_some(), egui::Button::new("Reload"))
+                .on_hover_text(
+                    "F5 — re-read the file; expanded branches, selection and position are kept",
                 )
-                .on_hover_text("F5 — re-read the file; expanded branches, selection and position are kept")
                 .clicked()
             {
                 self.reload();
@@ -1218,7 +1257,9 @@ impl App {
             let has_doc = self.doc.is_some();
             if ui
                 .add_enabled(has_doc, egui::Button::new("Expand"))
-                .on_hover_text("Under the selection (or the root), max 10,000 containers / 5 levels")
+                .on_hover_text(
+                    "Under the selection (or the root), max 10,000 containers / 5 levels",
+                )
                 .clicked()
                 && let Some(d) = &mut self.doc
             {
@@ -1264,7 +1305,10 @@ impl App {
                     .add_enabled(u, egui::Button::new("↶"))
                     .on_hover_text(format!(
                         "Undo (Ctrl+Z){}",
-                        d.src.map.last_label().map_or(String::new(), |l| format!(": {l}"))
+                        d.src
+                            .map
+                            .last_label()
+                            .map_or(String::new(), |l| format!(": {l}"))
                     ))
                     .clicked()
                 {
@@ -1294,14 +1338,18 @@ impl App {
                 }
                 // F11: pread mode (no mmap) — takes effect from the next open.
                 let resp = ui
-                    .add_enabled(!self.force_pread, egui::Checkbox::new(&mut self.prefer_pread, "No mmap"))
-                    .on_hover_text(
-                        "Positioned reads with a small page cache. The file is not kept mapped: other \
-                         programs can truncate / delete it, and it is reliable on network drives too. \
-                         Slightly slower navigation. Takes effect from the next open (command line: --no-mmap).",
-                    );
+                    .add_enabled(
+                        !self.force_pread && !self.force_mmap,
+                        egui::Checkbox::new(&mut self.prefer_pread, "No mmap"),
+                    )
+                    .on_hover_text(MMAP_HELP);
                 if resp.changed() {
-                    self.flash("The setting takes effect from the next open");
+                    self.flash(if cfg!(unix) && !self.prefer_pread {
+                        "mmap from the next open — if another program truncates the file, the app \
+                         crashes (SIGBUS)"
+                    } else {
+                        "The setting takes effect from the next open"
+                    });
                 }
             });
         });
@@ -1752,7 +1800,7 @@ impl eframe::App for App {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, "dark", &self.dark);
-        eframe::set_value(storage, "pread", &self.prefer_pread);
+        eframe::set_value(storage, PREAD_KEY, &self.prefer_pread);
     }
 
     /// The window clear color follows the theme (fixed dark by default).
