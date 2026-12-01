@@ -1,11 +1,12 @@
-//! jv-core: memóriatakarékos JSON / NDJSON indexelő és navigációs motor.
+//! jv-core: memory-efficient JSON / NDJSON indexing and navigation engine.
 //!
-//! Felépítés (lásd `docs/ARCHITECTURE.md`):
-//! - [`scan`]: 64 bájtos blokkos strukturális osztályozó (Pass A paritás, Pass B tokenek)
-//! - [`index`]: token-állapotgép → [`index::Skeleton`] (nagy konténerek + checkpointok), párhuzamos driver
-//! - [`window`]: lusta ablak-parser → 12 bájtos [`window::Node`] tape
-//! - [`nav`]: gyerek-elérés, `locate(offset)`, JSON Path
-//! - [`rows`]: virtualizált sor-modell (kinyitott csomópontok fája)
+//! Layout (see `docs/ARCHITECTURE.md`):
+//! - [`scan`]: 64-byte block structural classifier (Pass A parity, Pass B tokens)
+//! - [`index`]: token state machine → [`index::Skeleton`] (big containers + checkpoints),
+//!   parallel driver
+//! - [`window`]: lazy window parser → 12-byte [`window::Node`] tape
+//! - [`nav`]: child access, `locate(offset)`, JSON Path
+//! - [`rows`]: virtualized row model (tree of expanded nodes)
 #![cfg_attr(
     test,
     allow(

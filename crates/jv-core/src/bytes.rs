@@ -1,10 +1,10 @@
-//! Bájtnézet abszolút fájl-offsetekkel. A parser és a szövegkiolvasás ezen keresztül éri el az
-//! adatot, így ugyanaz a kód fut mmap-en (a teljes fájl zero-copy nézete) és pread-en (a fájl
-//! egy beolvasott ablaka) — lásd [`ByteSource`].
+//! Byte view with absolute file offsets. The parser and text extraction access data through
+//! this, so the same code runs on mmap (zero-copy view of the whole file) and on pread (a
+//! window read from the file) — see [`ByteSource`].
 
 use std::ops::{Bound, Range, RangeBounds};
 
-/// A fájl egy összefüggő szelete, abszolút offsetekkel címezve.
+/// A contiguous slice of the file, addressed by absolute offsets.
 #[derive(Clone, Copy, Debug)]
 pub struct Bytes<'a> {
     data: &'a [u8],
@@ -13,7 +13,7 @@ pub struct Bytes<'a> {
 }
 
 impl<'a> Bytes<'a> {
-    /// A teljes fájl (mmap / memóriában lévő adat).
+    /// The whole file (mmap / in-memory data).
     pub fn whole(data: &'a [u8]) -> Self {
         Self {
             data,
@@ -22,7 +22,7 @@ impl<'a> Bytes<'a> {
         }
     }
 
-    /// A fájl `[base, base + data.len())` szelete.
+    /// The `[base, base + data.len())` slice of the file.
     pub fn window(data: &'a [u8], base: u64, file_len: u64) -> Self {
         Self {
             data,
@@ -31,14 +31,14 @@ impl<'a> Bytes<'a> {
         }
     }
 
-    /// Abszolút offseten lévő bájt (a nézeten kívül `None`).
+    /// Byte at an absolute offset (`None` outside the view).
     #[inline(always)]
     pub fn get(&self, abs: usize) -> Option<&'a u8> {
-        // Egyetlen határellenőrzés: a nézet előtti offset a wrapping kivonással óriási lesz.
+        // Single bounds check: an offset before the view becomes huge via wrapping subtraction.
         self.data.get(abs.wrapping_sub(self.base))
     }
 
-    /// Abszolút tartomány; a nézet végén levágva (a nézet elé eső kezdetnél `None`).
+    /// Absolute range, clipped at the end of the view (`None` if it starts before the view).
     #[inline(always)]
     pub fn range<R: RangeBounds<usize>>(&self, r: R) -> Option<&'a [u8]> {
         let start = match r.start_bound() {
@@ -57,7 +57,7 @@ impl<'a> Bytes<'a> {
         self.data.get(s..e.max(s))
     }
 
-    /// A nézet utáni első abszolút offset.
+    /// First absolute offset after the view.
     #[inline(always)]
     pub fn end(&self) -> usize {
         self.base + self.data.len()
@@ -71,13 +71,13 @@ impl<'a> Bytes<'a> {
         self.file_len
     }
 
-    /// A nézet vége egyben a fájl vége is.
+    /// The end of the view is also the end of the file.
     #[inline]
     pub fn reaches_eof(&self) -> bool {
         self.end() as u64 >= self.file_len
     }
 
-    /// Szelet a tartományból (`range` levágott változata, üres, ha kívül esik).
+    /// Slice of the range (clipped `range`; empty if outside the view).
     pub fn slice(&self, r: Range<usize>) -> &'a [u8] {
         self.range(r).unwrap_or(&[])
     }
@@ -101,7 +101,7 @@ impl<'a, const N: usize> From<&'a [u8; N]> for Bytes<'a> {
     }
 }
 
-/// Egy [`ByteSource`] által adott ablak: kölcsönzött (mmap) vagy saját (pread).
+/// A window returned by a [`ByteSource`]: borrowed (mmap) or owned (pread).
 pub enum Win<'a> {
     Borrowed(Bytes<'a>),
     Owned {
@@ -124,8 +124,8 @@ impl Win<'_> {
     }
 }
 
-/// Bájtforrás a navigációhoz. A `window(start, len)` legalább a `[start, start + len)`
-/// tartományt adja (a fájl végén levágva); mmap-en a teljes fájlt, másolás nélkül.
+/// Byte source for navigation. `window(start, len)` returns at least the `[start, start + len)`
+/// range (clipped at end of file); on mmap, the whole file without copying.
 pub trait ByteSource {
     fn len(&self) -> u64;
     fn window(&self, start: u64, len: usize) -> Win<'_>;

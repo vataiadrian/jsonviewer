@@ -1,6 +1,6 @@
-//! Fő orákulum (EDITING-PLAN §6/3): véletlen érték-szintű szerkesztések után a navigáció az
-//! `EditedSource + IndexView` fölött ≡ ugyanez a materializált bájtokon frissen indexelve, és
-//! a materializált bájtok érvényes JSON-t adnak. Plusz undo/redo és sidecar-újrajátszás.
+//! Main oracle (EDITING-PLAN §6/3): after random value-level edits, navigation over
+//! `EditedSource + IndexView` ≡ the same on the materialized bytes freshly indexed, and the
+//! materialized bytes are valid JSON. Plus undo/redo and sidecar replay.
 
 use super::ops::Op;
 use super::sidecar::{self, Fingerprint, Header, SidecarWriter};
@@ -30,7 +30,7 @@ fn tmp(name: &str, bytes: &[u8]) -> PathBuf {
     p
 }
 
-/// A teljes logikai fa serde-értékként a navigáción át (a nagy/overlay konténerek is).
+/// The whole logical tree as a serde value, via navigation (large/overlay containers included).
 fn tree<S: ByteSource + ?Sized>(doc: &Doc<'_, S>, node: NodeRef, kind: Kind) -> Value {
     let n = doc.child_count(node);
     let kids = doc.children(node, 0, n as usize);
@@ -70,7 +70,7 @@ fn root_tree<S: ByteSource + ?Sized>(doc: &Doc<'_, S>) -> Value {
     tree(doc, NodeRef::Big(0), Kind::Array)
 }
 
-/// Minden csomópont útvonala (kulcsos-e a szülő) — a műveletek célpontjai.
+/// Path of every node (and whether its parent is keyed) — the targets of the operations.
 fn paths(v: &Value, prefix: &mut Vec<u64>, out: &mut Vec<(Vec<u64>, bool, bool)>, in_obj: bool) {
     out.push((prefix.clone(), in_obj, v.is_object() || v.is_array()));
     let kids: Vec<&Value> = match v {
@@ -93,7 +93,7 @@ fn snippet(i: usize) -> String {
         3 => "[1, [2, 3]]".into(),
         4 => "{\"x\": [true, {}]}".into(),
         5 => "[]".into(),
-        // nagy (≥ T=48) konténerek: előléptetés / mini-index
+        // large (≥ T=48) containers: promotion / mini-index
         6 => format!(
             "[{}]",
             (0..40).map(|j| j.to_string()).collect::<Vec<_>>().join(",")
@@ -133,7 +133,7 @@ impl Case {
         self.src.read_range(0, self.src.len()).into_owned()
     }
 
-    /// Az orákulum: szerkesztett nézet ≡ friss index a materializált bájtokon.
+    /// The oracle: edited view ≡ fresh index on the materialized bytes.
     fn check(&self) -> Value {
         let bytes = self.bytes();
         let fresh = index_slice(&bytes, &self.cfg).unwrap();
@@ -147,10 +147,10 @@ impl Case {
         let doc = Doc::with_index(&self.src, self.src.index(&self.skel), &self.cfg);
         let got = root_tree(&doc);
         assert_eq!(got, want, "dokumentum: {}", String::from_utf8_lossy(&bytes));
-        // locate: minden érték-kezdet a megfelelő útvonalra mutat.
+        // locate: every value start points to the matching path.
         let fdoc = Doc::new(&bytes[..], &fresh, &self.cfg);
-        // Záró zárójelre / elválasztóra a nagy és a kis konténer `locate`-je eltérően (de
-        // mindkettő elfogadhatóan) felel — ezért csak érték-bájtokon hasonlítunk.
+        // On a closing bracket / separator, `locate` of a large and a small container answers
+        // differently (both acceptably) — so only value bytes are compared.
         for off in (0..bytes.len() as u64).step_by(3) {
             if matches!(
                 bytes[off as usize],
@@ -205,7 +205,7 @@ fn random_op(v: &Value, ndjson: bool, pick: usize, kind: usize, snip: usize) -> 
             key: format!("r{snip}\"é"),
         },
         2 if is_container || (ndjson && path.len() == 1) => {
-            // a konténer gyerekei közé (NDJSON-gyökérnél a gyökérbe)
+            // among the container's children (into the root for an NDJSON root)
             let (parent, is_obj) = if is_container {
                 let node = path.iter().fold(v, |acc, &i| match acc {
                     Value::Array(a) => &a[i as usize],
@@ -261,7 +261,7 @@ fn run_case(bytes: &[u8], format: Format, mode: Mode, ops: &[(usize, usize, usiz
         }
     }
     let last = c.check();
-    // Sidecar-újrajátszás egy friss forráson ≡ ugyanaz az állapot.
+    // Sidecar replay on a fresh source ≡ the same state.
     let loaded = sidecar::read(&side).unwrap().unwrap();
     assert!(!loaded.torn);
     let mut fresh = open(bytes, format, mode);
@@ -269,7 +269,7 @@ fn run_case(bytes: &[u8], format: Format, mode: Mode, ops: &[(usize, usize, usiz
     assert_eq!((n, err), (loaded.records.len(), None));
     assert_eq!(fresh.bytes(), c.bytes());
     assert_eq!(fresh.check(), last);
-    // Undo végig: minden közbülső állapot visszajön, a végén identitás.
+    // Undo all the way: every intermediate state comes back, identity at the end.
     let mut k = states.len() - 1;
     while c.src.undo().is_some() {
         k -= 1;
@@ -278,7 +278,7 @@ fn run_case(bytes: &[u8], format: Format, mode: Mode, ops: &[(usize, usize, usiz
     }
     assert!(c.src.map.is_identity());
     assert_eq!(c.check(), original);
-    // Redo végig.
+    // Redo all the way.
     while c.src.redo().is_some() {
         k += 1;
         assert_eq!(c.bytes(), states[k]);
@@ -316,7 +316,7 @@ proptest! {
 
 #[test]
 fn deleting_first_child_of_big_container_keeps_navigation() {
-    // Nagy tömb (T=48): a 0. checkpoint törlése után a `start + 1` fallback viszi a parse-t.
+    // Large array (T=48): after deleting checkpoint 0 the `start + 1` fallback carries the parse.
     let doc = format!(
         "[{}]",
         (0..60)
@@ -365,7 +365,8 @@ fn torn_sidecar_tail_is_cut_at_last_good_record() {
     let full = std::fs::read(&side).unwrap();
     let good = sidecar::read(&side).unwrap().unwrap();
     assert_eq!(good.records.len(), 6); // 3 × (Add + Txn)
-    // Minden csonkolási pont és minden egybájtos rontás: az utolsó ép rekordig áll helyre.
+    // Every truncation point and every single-byte corruption: recovers up to the last intact
+    // record.
     for cut in (8192..full.len()).step_by(3) {
         for corrupt in [false, true] {
             let mut b = full.clone();
@@ -402,8 +403,8 @@ fn fingerprint_detects_same_size_rewrite() {
 }
 
 #[test]
-/// Regresszió (proptest): két törlés ugyanott egy nagy objektumban — a halott checkpointok
-/// kulcsa nem lehet kisebb az előző élőénél (`d_strict`).
+/// Regression (proptest): two deletions at the same spot in a large object — a dead checkpoint's
+/// key must not be smaller than the previous live one's (`d_strict`).
 fn two_deletes_at_the_same_point_keep_checkpoint_order() {
     let recs = vec![
         serde_json::json!([null, {"": null, "\\": null, "a": null, "b": null}]),
@@ -429,7 +430,7 @@ fn two_deletes_at_the_same_point_keep_checkpoint_order() {
     c.check();
 }
 
-// ---------------- E2: helyben írás ----------------
+// ---------------- E2: in-place write ----------------
 
 use super::inplace::{self, CommitError, Lock};
 
@@ -459,7 +460,7 @@ fn serde_values(bytes: &[u8], ndjson: bool) -> Vec<Value> {
     }
 }
 
-/// Újranyitás: friss index a lemezen lévő fájlon + a sidecar (ha van) újrajátszása.
+/// Reopen: fresh index on the file on disk + replay of the sidecar (if any).
 fn reopen(c: &Case, side: &std::path::Path, mode: Mode) -> Case {
     let disk = std::fs::read(&c.path).unwrap();
     let skel = index_slice(&disk, &c.cfg).unwrap();
@@ -510,11 +511,11 @@ fn run_commit_case(bytes: &[u8], format: Format, mode: Mode, ops: &[(usize, usiz
         let logical = c.bytes();
         let rep = inplace::commit(&mut c.src, &c.path, &mut writer, &header, &mut NoLock, None)
             .unwrap_or_else(|e| panic!("{e}"));
-        // A logikai tartalom nem változhat (csak whitespace-kitöltés kerülhet bele).
+        // The logical content must not change (only whitespace padding may be added).
         let after = c.bytes();
         assert_eq!(serde_values(&after, ndjson), serde_values(&logical, ndjson));
         let disk = std::fs::read(&c.path).unwrap();
-        // A lemez mindig érvényes JSON / NDJSON.
+        // The disk is always valid JSON / NDJSON.
         let _ = serde_values(&disk, ndjson);
         if !rep.pending_left {
             assert_eq!(disk, after, "minden beírva: a lemez = a logikai nézet");
@@ -523,9 +524,9 @@ fn run_commit_case(bytes: &[u8], format: Format, mode: Mode, ops: &[(usize, usiz
             assert!(side.exists() && writer.is_some());
         }
         assert_eq!(rep.remaining.is_empty(), !rep.pending_left);
-        // Munkameneten belül (régi Skeleton + véglegesített tények) is helyes a navigáció…
+        // Navigation is correct within the session (old Skeleton + committed facts)…
         c.check();
-        // …és újranyitva (friss index + a sidecar pillanatképe) is ugyanaz.
+        // …and the same after reopening (fresh index + the sidecar snapshot).
         let r = reopen(&c, &side, mode);
         assert_eq!(r.bytes(), after);
         assert_eq!(r.check(), c.check());
@@ -570,7 +571,7 @@ proptest! {
     }
 }
 
-/// Pretty JSON-ban a rövidülő érték kitöltése a vessző UTÁN, az LF elé kerül.
+/// In pretty JSON the padding for a shrunk value goes AFTER the comma, before the LF.
 #[test]
 fn padding_goes_after_the_comma_before_lf() {
     let doc = b"{\n  \"a\": \"hosszu ertek\",\n  \"b\": 2\n}";
@@ -592,8 +593,8 @@ fn padding_goes_after_the_comma_before_lf() {
     c.check();
 }
 
-/// NDJSON: törlés középen → a sor és LF-je szóköz (nincs üres sor); utolsó sor törlése és
-/// hozzáfűzés a fájl végén → csonkolás / bővítés.
+/// NDJSON: deleting in the middle → the line and its LF become spaces (no empty line); deleting
+/// the last line and appending at the end of the file → truncate / extend.
 #[test]
 fn ndjson_delete_blanks_record_and_tail_ops_resize() {
     let doc = b"{\"n\":0}\n{\"n\":1}\n{\"n\":2}\n";
@@ -608,7 +609,7 @@ fn ndjson_delete_blanks_record_and_tail_ops_resize() {
         b"{\"n\":0}\n        {\"n\":2}\n"
     );
     c.check();
-    // Utolsó sor törlése: csonkolás (nem marad csak-szóköz sor).
+    // Deleting the last line: truncation (no spaces-only line left behind).
     let header = header_for(&c.path, Format::Ndjson);
     let mut writer = Some(SidecarWriter::create(&side, &header).unwrap());
     c.apply(&Op::Delete { path: vec![1] }).unwrap();
@@ -630,7 +631,8 @@ fn ndjson_delete_blanks_record_and_tail_ops_resize() {
     let _ = std::fs::remove_file(&side);
 }
 
-/// Hosszabb érték középen: nem írható helyben, a sidecarban marad (jelölve), a többi beíródik.
+/// Longer value in the middle: cannot be written in place, stays in the sidecar (marked), the
+/// rest is written.
 #[test]
 fn growth_stays_in_sidecar_while_others_are_written() {
     let doc = b"[\"aaaa\", 1, \"bbbb\", 2]";
@@ -665,8 +667,8 @@ fn growth_stays_in_sidecar_while_others_are_written() {
     let _ = std::fs::remove_file(&side);
 }
 
-/// Összeomlás a .json írása közben (fél blokk): megnyitáskor a pre-image-ek visszaíródnak,
-/// a .json a régi, a módosítások a sidecarban — semmi nem vész el.
+/// Crash while writing the .json (half a block): on open the pre-images are written back, the
+/// .json is the old one, the edits are in the sidecar — nothing is lost.
 #[test]
 fn crash_during_write_is_rolled_back_on_open() {
     let mut doc = String::from("[");
@@ -682,7 +684,7 @@ fn crash_during_write_is_rolled_back_on_open() {
         let side = tmp("crash.jvedit", b"");
         let header = header_for(&c.path, Format::Json);
         let mut writer = Some(SidecarWriter::create(&side, &header).unwrap());
-        // Három, egymástól távoli (külön blokkba eső) rövidítés.
+        // Three shortenings far apart (in separate blocks).
         for i in [10u64, 1500, 2900] {
             c.apply(&Op::Replace {
                 path: vec![0, i],
@@ -706,7 +708,7 @@ fn crash_during_write_is_rolled_back_on_open() {
             Some(fail_at),
         );
         assert!(matches!(r, Err(CommitError::Interrupted(_))));
-        drop(c.src); // a „folyamat halála”
+        drop(c.src); // "process death"
         drop(writer);
         assert_ne!(
             std::fs::read(&c.path).unwrap(),
@@ -720,7 +722,7 @@ fn crash_during_write_is_rolled_back_on_open() {
             doc.as_bytes(),
             "visszagörgetve"
         );
-        // A sidecar a régi módosításokat tartalmazza, és az új ujjlenyomattal alkalmazható.
+        // The sidecar holds the old edits and applies under the new fingerprint.
         let skel = index_slice(doc.as_bytes(), &c.cfg).unwrap();
         let mut f = Case {
             src: EditedSource::new(Source::open(&c.path, Mode::Mmap).unwrap()),
@@ -740,7 +742,8 @@ fn crash_during_write_is_rolled_back_on_open() {
     }
 }
 
-/// Idegen író a .json-on: a commit nem ír (és nem is kezd bele), minden marad a sidecarban.
+/// Foreign writer on the .json: commit does not write (nor start to), everything stays in the
+/// sidecar.
 #[test]
 #[cfg(windows)]
 fn foreign_writer_blocks_commit_without_writing() {
@@ -767,7 +770,7 @@ fn foreign_writer_blocks_commit_without_writing() {
     assert!(matches!(r, Err(CommitError::NotWritten(ref e)) if e.contains("más program")));
     drop(foreign);
     assert_eq!(std::fs::read(&c.path).unwrap(), b"[\"hosszu\", 2]");
-    // A szándék kikerült a naplóból: a sidecar változatlanul visszajátszható.
+    // The intent was removed from the journal: the sidecar replays unchanged.
     let l = sidecar::read(&side).unwrap().unwrap();
     assert!(
         !l.records
@@ -778,7 +781,7 @@ fn foreign_writer_blocks_commit_without_writing() {
     let _ = std::fs::remove_file(&side);
 }
 
-/// Regresszió: a véglegesítés után megmaradt függő szerkesztés újranyitáskor is megvan.
+/// Regression: a pending edit left over after commit is still there after reopening.
 #[test]
 fn pending_edit_survives_commit_and_reopen() {
     let doc = format!(
@@ -805,8 +808,8 @@ fn pending_edit_survives_commit_and_reopen() {
     let _ = std::fs::remove_file(&side);
 }
 
-/// Regresszió: egy előléptetett (overlay) konténer halott checkpointja a véglegesítés után sem
-/// éledhet fel a felülírt régió elején.
+/// Regression: a dead checkpoint of a promoted (overlay) container must not come back to life
+/// at the start of the overwritten region after commit.
 #[test]
 fn dead_overlay_checkpoint_is_not_revived_by_commit() {
     let bytes = b"{\"\":null}
@@ -830,7 +833,7 @@ null
     let _ = std::fs::remove_file(&side);
 }
 
-// ---------------- E3: B osztály (whitespace-kölcsönzés) ----------------
+// ---------------- E3: class B (whitespace borrowing) ----------------
 
 fn pretty_users(n: usize) -> String {
     let v = Value::Array(
@@ -841,9 +844,9 @@ fn pretty_users(n: usize) -> String {
     serde_json::to_string_pretty(&serde_json::json!({ "users": v })).unwrap()
 }
 
-/// Hosszabb érték pretty JSON-ban: a közeli behúzásból / szóközökből lopva helyben íródik
-/// (a fájl hossza nem változik), a régi Skeleton nagy konténerei / checkpointjai a relokációval
-/// munkameneten belül is helyesek, és újranyitva is.
+/// Longer value in pretty JSON: written in place by stealing nearby indentation / spaces (the
+/// file length does not change); the old Skeleton's large containers / checkpoints stay correct
+/// within the session via relocation, and after reopening too.
 #[test]
 fn growth_borrows_whitespace_and_relocates_skeleton() {
     let doc = pretty_users(40);
@@ -854,7 +857,7 @@ fn growth_borrows_whitespace_and_relocates_skeleton() {
         let header = header_for(&c.path, Format::Json);
         let mut writer = Some(SidecarWriter::create(&side, &header).unwrap());
         c.apply(&Op::Replace {
-            path: vec![0, 0, 3, 0], // a kulcsok ábécérendben: email, id, tags
+            path: vec![0, 0, 3, 0], // keys in alphabetical order: email, id, tags
             value: "\"sokkal-hosszabb-email@pelda.hu\"".into(),
         })
         .unwrap();
@@ -883,7 +886,7 @@ fn growth_borrows_whitespace_and_relocates_skeleton() {
     }
 }
 
-/// Összeomlás egy B osztályú (többblokkos) régió írása közben: visszagörgetés, semmi nem vész el.
+/// Crash while writing a class B (multi-block) region: rollback, nothing is lost.
 #[test]
 fn crash_during_slack_write_is_rolled_back() {
     let doc = pretty_users(400);
@@ -938,13 +941,13 @@ fn crash_during_slack_write_is_rolled_back() {
     }
 }
 
-// ---------------- E3: C osztály (farok-eltolás) ----------------
+// ---------------- E3: class C (tail shift) ----------------
 
 use super::shift::{self, ShiftPlan};
 
-/// Növekvő szerkesztések → E2-véglegesítés (A/D/B) → farok-eltolás a maradékra, opcionálisan
-/// „összeomlással” az n. lépésnél és folytatással. A végén a lemez bájtra a logikai dokumentum,
-/// nincs sidecar, és a friss index navigációja ugyanazt adja.
+/// Growing edits → E2 commit (A/D/B) → tail shift for the rest, optionally with a "crash" at
+/// step n and resumption. At the end the disk is byte-for-byte the logical document, there is
+/// no sidecar, and navigation on a fresh index gives the same result.
 fn run_shift_case(
     bytes: &[u8],
     format: Format,
@@ -961,7 +964,7 @@ fn run_shift_case(
     let mut writer = Some(SidecarWriter::create(&side, &header).unwrap());
     for &(pick, kind, snip) in ops {
         let v = c.check();
-        // Inkább növekedés: csere nagyobb értékre / beszúrás.
+        // Bias towards growth: replace with a larger value / insert.
         let op = random_op(&v, ndjson, pick, if kind % 2 == 0 { 0 } else { 2 }, snip);
         if c.apply(&op).is_ok() {
             let t = c.src.map.applied().last().unwrap().clone();
@@ -992,12 +995,12 @@ fn run_shift_case(
     );
     let add = c.src.map.add.clone();
     drop(writer);
-    drop(c.src); // a leképezés és minden handle el (az eltolás kizárólagosan nyit)
+    drop(c.src); // drop the mapping and every handle (the shift opens exclusively)
     let done = std::sync::atomic::AtomicU64::new(0);
     match shift::run(&c.path, &side, &plan, &add, None, &done, crash) {
         Ok(()) => assert!(crash.is_none_or(|k| k >= plan.steps().len())),
         Err(_) => {
-            // „Összeomlás”: a következő indítás a naplóból folytatja.
+            // "Crash": the next start resumes from the journal.
             let r = shift::pending_at(&side).expect("a sidecar a megszakadt eltolást jelzi");
             assert_eq!(r.plan, plan);
             shift::run(
@@ -1016,7 +1019,7 @@ fn run_shift_case(
     assert!(shift::pending_at(&side).is_none());
     let disk = std::fs::read(&c.path).unwrap();
     assert_eq!(disk, logical, "a lemez bájtra a logikai dokumentum");
-    // Újranyitás (friss index, nincs sidecar): ugyanaz a fa.
+    // Reopen (fresh index, no sidecar): the same tree.
     let skel = index_slice(&disk, &c.cfg).unwrap();
     let r = Case {
         src: EditedSource::new(Source::open(&c.path, mode).unwrap()),
@@ -1065,7 +1068,7 @@ proptest! {
     }
 }
 
-/// Kis eltolás (Δ < chunk): a lépések naplózottak (≈ 2× írás); nagy eltolás (Δ ≥ chunk): nem.
+/// Small shift (Δ < chunk): steps are journaled (≈ 2× writes); large shift (Δ ≥ chunk): not.
 #[test]
 fn journal_only_when_source_overlaps_target() {
     let doc = format!(
@@ -1087,11 +1090,12 @@ fn journal_only_when_source_overlaps_target() {
     assert_eq!(big.journal, 0, "Δ ≥ chunk: nincs átfedés, nincs napló");
     let (lo, hi) = shift::estimate_secs(&small, shift::Drive::Hdd);
     assert!(lo > 0.0 && hi > lo);
-    // A meghajtó-felismerés nem pánikol (az eredmény gépfüggő).
+    // Drive detection does not panic (the result depends on the machine).
     let _ = shift::drive_of(&c.path);
 }
 
-/// Folytatás egy naplózott lépés közepén megszakadt írás után (Δ < chunk), több helyről.
+/// Resume after a write interrupted in the middle of a journaled step (Δ < chunk), from several
+/// points.
 #[test]
 fn interrupted_journaled_step_resumes_from_the_ring() {
     let doc = format!(
@@ -1113,14 +1117,14 @@ fn interrupted_journaled_step_resumes_from_the_ring() {
     }
 }
 
-// ---------------- E3: C osztály gyorsút (reflink-splice, szimulált klónnal) ----------------
+// ---------------- E3: class C fast path (reflink splice, simulated clone) ----------------
 
 use super::reflink::{self, CopyCloner};
 
-/// Növekvő szerkesztések → (opcionálisan E2-véglegesítés) → splice szimulált klónnal (ellenőrzi a
-/// klaszter-igazítást) → beiktatás, opcionális összeomlással a commit-pont után → helyreállítás.
-/// A végén nincs sidecar, nincs `.jvnew`, a fájl értékre a logikai dokumentum, és a friss index
-/// navigációja ugyanazt adja.
+/// Growing edits → (optional E2 commit) → splice with a simulated clone (checks cluster
+/// alignment) → commit, optionally crashing after the commit point → recovery. At the end there
+/// is no sidecar, no `.jvnew`, the file is value-equal to the logical document, and navigation
+/// on a fresh index gives the same result.
 fn run_reflink_case(
     bytes: &[u8],
     format: Format,
@@ -1144,7 +1148,7 @@ fn run_reflink_case(
     );
 }
 
-/// Mint az [`open`], de egy adott könyvtárban (élő reflink-teszt egy blokk-klónos köteten).
+/// Like [`open`], but in a given directory (live reflink test on a block-cloning volume).
 fn open_in(dir: Option<&std::path::Path>, bytes: &[u8], format: Format, mode: Mode) -> Case {
     let Some(d) = dir else {
         return open(bytes, format, mode);
@@ -1275,7 +1279,7 @@ proptest! {
     }
 }
 
-/// Nagy fájl, kevés szerkesztés: szinte minden klón (metaadat), csak a hidak íródnak.
+/// Large file, few edits: almost everything is cloned (metadata), only the bridges are written.
 #[test]
 fn reflink_clones_almost_everything() {
     let doc = format!(
@@ -1298,19 +1302,20 @@ fn reflink_clones_almost_everything() {
     }
     let out = reflink::new_path(&c.path);
     let st = reflink::splice(&c.src, &c.path, &out, 4096, &CopyCloner { cluster: 4096 }).unwrap();
-    // Hidanként ≤ 2 klaszter + kitöltés (< 1 klaszter), plusz a farok nem teljes klasztere.
+    // Per bridge ≤ 2 clusters + padding (< 1 cluster), plus the tail's partial cluster.
     assert!(st.written <= 7 * 4096, "{st:?}");
     assert!(st.padding < 2 * 4096, "{st:?}");
     assert!(st.cloned >= doc.len() as u64 - 5 * 4096, "{st:?}");
     let disk = std::fs::read(&out).unwrap();
     assert_eq!(serde_values(&disk, false), serde_values(&c.bytes(), false));
-    // Valódi képesség-próba: a teszt-gép köteténél az eredmény gépfüggő, de nem pánikol.
+    // Real capability probe: on the test machine's volume the result varies, but must not panic.
     let _ = reflink::probe(c.path.parent().unwrap());
     let _ = std::fs::remove_file(out);
 }
 
-/// Egy épp leálló saját szál (pl. a háttérbeli unmap) még tartja a fájlt: a farok-eltolás
-/// kizárólagos megnyitása kivárja, ahelyett hogy „összeomlásnak” venné (3000-es proptest-lelet).
+/// One of our own threads that is shutting down (e.g. the background unmap) still holds the
+/// file: the tail shift's exclusive open waits it out instead of treating it as a "crash"
+/// (found by a 3000-case proptest run).
 #[cfg(windows)]
 #[test]
 fn exclusive_open_waits_for_a_closing_handle() {
@@ -1331,9 +1336,9 @@ fn exclusive_open_waits_for_a_closing_handle() {
     let _ = std::fs::remove_file(&p);
 }
 
-// ---------------- E3: élő reflink valódi blokk-klónnal (JV_REFLINK_DIR) ----------------
+// ---------------- E3: live reflink with a real block clone (JV_REFLINK_DIR) ----------------
 
-/// Egy ReFS / Dev Drive köteten lévő könyvtár; beállítatlanul az élő tesztek kihagyódnak.
+/// A directory on a ReFS / Dev Drive volume; when unset, the live tests are skipped.
 #[cfg(windows)]
 fn live_dir() -> Option<PathBuf> {
     let d = PathBuf::from(std::env::var_os("JV_REFLINK_DIR")?);
@@ -1341,8 +1346,8 @@ fn live_dir() -> Option<PathBuf> {
     Some(d)
 }
 
-/// A valódi `FSCTL_DUPLICATE_EXTENTS_TO_FILE` a teljes orákulummal: véletlen szerkesztések,
-/// E2 előtte / nélküle, összeomlás a commit-pont után, mmap és pread — a klaszterméret a próbából.
+/// The real `FSCTL_DUPLICATE_EXTENTS_TO_FILE` with the full oracle: random edits, with / without
+/// E2 first, crash after the commit point, mmap and pread — cluster size comes from the probe.
 #[cfg(windows)]
 #[test]
 fn live_reflink_with_real_block_clone() {
@@ -1386,8 +1391,9 @@ fn live_reflink_with_real_block_clone() {
         .unwrap();
 }
 
-/// Nagyobb fájl (több MiB, nem klaszter-többszörös hossz) valódi klónnal: a klónozott rész a
-/// fájl szinte egésze, a farok részklasztere fizikailag íródik, a klón-célok igazítottak.
+/// Larger file (several MiB, length not a cluster multiple) with a real clone: the cloned part
+/// is almost the whole file, the tail's partial cluster is written physically, clone targets
+/// are aligned.
 #[cfg(windows)]
 #[test]
 fn live_reflink_large_file_clones_almost_everything() {

@@ -1,9 +1,9 @@
-//! EditMap mikrobenchmark (EDITING-PLAN §6, kötelező E1-mérés):
-//! - logikai ↔ anchor fordítás 1 000 és 10 000 darabbal;
-//! - egy görgetési képkocka magja (`children(…, 50)` egy szerkesztett nagy tömbben), mmap és pread;
-//! - darabhatáron átnyúló 704 KiB-os ablak materializálása.
+//! EditMap microbenchmark (EDITING-PLAN §6, the mandatory E1 measurement):
+//! - logical ↔ anchor translation with 1,000 and 10,000 pieces;
+//! - the core of one scroll frame (`children(…, 50)` in a large edited array), mmap and pread;
+//! - materializing a 704 KiB window that spans a piece boundary.
 //!
-//! Futtatás: `cargo bench -p jv-core --bench editmap`.
+//! Run: `cargo bench -p jv-core --bench editmap`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use criterion::{BenchmarkId, Criterion, criterion_group};
@@ -21,7 +21,7 @@ use std::time::Duration;
 const MIB: usize = 1024 * 1024;
 const WINDOW: usize = 704 * 1024;
 
-/// ~`target` bájtos `{"meta":…,"users":[{…}, …]}` — a users nagy konténer.
+/// ~`target`-byte `{"meta":…,"users":[{…}, …]}` — users is the large container.
 fn gen_json(target: usize) -> (Vec<u8>, u64) {
     let mut s = String::with_capacity(target + 1024);
     s.push_str("{\"meta\":{\"v\":1},\"users\":[");
@@ -53,7 +53,7 @@ fn fixture(path: &PathBuf, users: u64, mode: Mode, edits: u64) -> Fixture {
     let cfg = IndexConfig::new(Format::Json);
     let skel = index_slice(&bytes, &cfg).unwrap();
     let mut src = EditedSource::new(Source::open(path, mode).unwrap());
-    // Egyenletesen szórt értékcserék: mindegyik +2 darab (a régi darab kettéválik + az új).
+    // Evenly spread value replacements: each adds 2 pieces (the old piece splits + the new one).
     for k in 0..edits {
         let i = (k * users) / edits.max(1);
         src.edit(
@@ -85,7 +85,7 @@ fn editmap_benches(c: &mut Criterion) {
     std::fs::write(&path, &bytes).unwrap();
     drop(bytes);
 
-    // 1) Fordítás.
+    // 1) Translation.
     {
         let mut g = c.benchmark_group("editmap/translate");
         for edits in [500u64, 5000] {
@@ -113,7 +113,7 @@ fn editmap_benches(c: &mut Criterion) {
         g.finish();
     }
 
-    // 2) Görgetési képkocka magja: 50 látható sor egy (szerkesztett) nagy tömbben.
+    // 2) Scroll-frame core: 50 visible rows in a large (edited) array.
     {
         let mut g = c.benchmark_group("editmap/children50");
         g.measurement_time(Duration::from_secs(4));
@@ -137,13 +137,13 @@ fn editmap_benches(c: &mut Criterion) {
         g.finish();
     }
 
-    // 3) Darabhatáron átnyúló 704 KiB-os ablak.
+    // 3) A 704 KiB window spanning a piece boundary.
     {
         let mut g = c.benchmark_group("editmap/window704k");
         for mode in [Mode::Mmap, Mode::Pread] {
             let f = fixture(&path, users, mode, 5000);
             let p = f.src.map.pieces.pieces();
-            // egy darabhatár a fájl közepén
+            // a piece boundary in the middle of the file
             let mut acc = 0u64;
             let mut boundary = 0u64;
             for piece in p.iter().take(p.len() / 2) {
@@ -163,7 +163,7 @@ fn editmap_benches(c: &mut Criterion) {
     }
     let _ = std::fs::remove_file(&path);
 
-    // 4) Vázlat-validálás: a legnagyobb megengedett (16 MiB) vázlat szinkron ideje.
+    // 4) Draft validation: synchronous time of the largest allowed (16 MiB) draft.
     {
         let (draft, _) = gen_json(16 * MIB);
         let mut g = c.benchmark_group("editmap/validate");

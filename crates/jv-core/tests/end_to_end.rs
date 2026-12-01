@@ -1,4 +1,4 @@
-//! Végponttól végpontig: fájl → háttérindexelés (deltákkal) → mmap → navigáció → keresési ugrás.
+//! End to end: file → background indexing (with deltas) → mmap → navigation → search jump.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -68,7 +68,7 @@ fn json_file_end_to_end() {
     assert_eq!(skel.error_count, 0);
 
     let doc = Doc::new(bytes, &skel, &cfg);
-    // Keresési találat → útvonal → csak az ősök nyílnak ki → sor → vissza ugyanaz az útvonal.
+    // Search hit → path → only the ancestors expand → row → the same path comes back.
     let hit = memchr::memmem::find(bytes, b"user42424@").unwrap() as u64;
     let located = doc.locate(hit);
     assert_eq!(doc.json_path(&located), "$.users[42424].email");
@@ -80,9 +80,9 @@ fn json_file_end_to_end() {
             doc.child_count(infos.last().unwrap().node_ref().unwrap())
         })
         .unwrap();
-    assert_eq!(rows.expanded_count(), 3); // gyökér-objektum, users, users[42424]
+    assert_eq!(rows.expanded_count(), 3); // root object, users, users[42424]
     assert_eq!(rows.resolve(row).unwrap(), path_ords);
-    // A sor tartalma visszaolvasható a mmap-ből.
+    // The row's content can be read back from the mmap.
     let info = *doc.resolve(&path_ords).unwrap().last().unwrap();
     let (text, _) = jv_core::text::decode_string(bytes, info.value, 100);
     assert_eq!(text, "user42424@pelda.hu");

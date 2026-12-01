@@ -1,5 +1,5 @@
-# Egyfájlos, telepítés nélküli Windows-build: a C runtime (VCRUNTIME140 / UCRT) statikusan
-# linkelve, így a jsonviewer.exe-nek nem kell a Visual C++ Redistributable.
+# Single-file, install-free Windows build: the C runtime (VCRUNTIME140 / UCRT) is linked
+# statically, so jsonviewer.exe does not need the Visual C++ Redistributable.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
 

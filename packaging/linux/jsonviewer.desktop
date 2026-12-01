@@ -2,7 +2,7 @@
 Type=Application
 Name=jsonviewer
 GenericName=JSON / NDJSON viewer
-Comment=Nagy JSON és NDJSON fájlok nézegetése és szerkesztése
+Comment=View and edit large JSON and NDJSON files
 Exec=jsonviewer %f
 Icon=jsonviewer
 Terminal=false

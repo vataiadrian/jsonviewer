@@ -16,10 +16,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-/// Narancs: nem véglegesített (csak a sidecarban lévő) módosítások jelzése.
+/// Orange: marks uncommitted modifications (those living only in the sidecar).
 const PENDING: egui::Color32 = egui::Color32::from_rgb(0xF0, 0x8C, 0x1A);
 
-/// Háttérszálas export (Mentés másként) állapota.
+/// State of a background export („Mentés másként” ("Save as")).
 struct ExportJob {
     target: PathBuf,
     total: u64,
@@ -34,13 +34,13 @@ pub struct Args {
     pub measure_out: Option<PathBuf>,
     pub measure_search: Option<String>,
     pub screenshot: Option<PathBuf>,
-    /// `--no-mmap`: pread mód (F11) erre a futásra.
+    /// `--no-mmap`: pread mode (F11) for this run.
     pub no_mmap: bool,
-    /// `--export KIMENET|-`: fej nélküli materializálás (sidecarral együtt), GUI nélkül.
+    /// `--export OUTPUT|-`: headless materialization (including the sidecar), no GUI.
     pub export: Option<std::ffi::OsString>,
 }
 
-/// Ennyi találat offsetjét tároljuk (80 KB); a darabszám tovább számolódik.
+/// Store the offsets of this many hits (80 KB); the count keeps going beyond that.
 const MAX_HITS: usize = 10_000;
 
 #[derive(Default)]
@@ -61,13 +61,13 @@ pub struct SearchUi {
     pub focus: bool,
     pub has_focus: bool,
     pub message: Option<String>,
-    /// Az aktuális találat környezete (előtte, találat, utána) — F10.
+    /// Context of the current hit (before, hit, after) — F10.
     pub context: Option<(String, String, String)>,
-    /// Újratöltés után: a korábbi találatok (offsetek) elavultak, újra kell keresni.
+    /// After a reload: the previous hits (offsets) are stale, the search must be rerun.
     pub stale: bool,
 }
 
-/// A változásfigyelő jelzése (F5).
+/// Change-watcher notice (F5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoticeKind {
     Changed,
@@ -75,7 +75,7 @@ pub enum NoticeKind {
     Unreadable,
 }
 
-/// Érthető üzenet megnyitási hibára (zárolt / félig írt / eltűnt fájl).
+/// Human-readable message for an open error (locked / half-written / vanished file).
 pub fn describe_open_error(e: &CoreError) -> String {
     #[cfg(windows)]
     const LOCKED: &[i32] = &[32, 33]; // ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
@@ -104,7 +104,7 @@ pub struct App {
     pub error: Option<String>,
     pub status: Option<(String, Instant)>,
     pub dark: bool,
-    /// Felhasználói beállítás: pread mód mmap helyett (perzisztálva). A `--no-mmap` felülírja.
+    /// User setting: pread mode instead of mmap (persisted). `--no-mmap` overrides it.
     pub prefer_pread: bool,
     force_pread: bool,
     pub search: SearchUi,
@@ -113,31 +113,31 @@ pub struct App {
     peak_ws: u64,
     mem_at: Option<Instant>,
     pub last_frame_cpu: Duration,
-    /// Az utoljára megnyitni próbált fájl — sikertelen újratöltés után is ezt próbálja az F5.
+    /// The file last attempted to open — F5 retries this one even after a failed reload.
     last_path: Option<PathBuf>,
-    /// Sikertelen újratöltésnél megőrzött nézet: a következő sikeres próbálkozás visszaállítja.
+    /// View kept from a failed reload: the next successful attempt restores it.
     pending_snapshot: Option<Snapshot>,
     watch: FileWatch,
     pub notice: Option<(NoticeKind, String)>,
-    /// „Elrejtés”: az adott fajtájú jelzés a következő megnyitásig nem jön újra (aktív lognál
-    /// különben 1,5 s-onként visszajönne).
+    /// „Elrejtés” ("Hide"): a notice of that kind does not come back until the next open (with an
+    /// active log it would otherwise return every 1.5 s).
     muted: Vec<NoticeKind>,
-    /// Szerkesztő mód (Ctrl+E). Alapból olvasó mód: az Enter navigál, semmi nem módosul, a
-    /// fájl nincs zárolva.
+    /// Editor mode (Ctrl+E). Viewer mode by default: Enter navigates, nothing is modified, the file
+    /// is not locked.
     pub editing: bool,
     dialog: Option<EditDialog>,
     confirm_discard: bool,
-    /// A nem alkalmazható sidecar sávja elrejtve („Megnyitás nélküle”).
+    /// The inapplicable-sidecar bar is hidden („Megnyitás nélküle” ("Open without it")).
     conflict_hidden: bool,
     export: Option<ExportJob>,
-    /// Az utolsó véglegesítés (vagy helyreállítás) megjegyzése a narancs sávban: mi maradt a
-    /// sidecarban és miért.
+    /// Note from the last commit (or recovery) shown in the orange bar: what stayed in the sidecar
+    /// and why.
     commit_note: Option<String>,
-    /// E3: a farok-eltolás megerősítő ablaka (új ajánlat vagy megszakadt eltolás folytatása).
+    /// E3: the tail-shift confirmation dialog (new offer or resumption of an interrupted shift).
     shift_offer: Option<ShiftOffer>,
-    /// E3: a futó farok-eltolás (közben nincs megnyitott dokumentum).
+    /// E3: the running tail shift (no document is open meanwhile).
     shift_job: Option<ShiftJob>,
-    /// A felhasználó a futó eltolás alatt is bezárást kért, megerősítve.
+    /// The user asked to close during a running shift too, and confirmed it.
     allow_close: bool,
 }
 
@@ -208,10 +208,11 @@ impl App {
         self.open_with(path, None);
     }
 
-    /// Megnyitás tiszta életciklussal: előbb MINDEN régi erőforrás elengedése (keresés és indexelő
-    /// leállítása a cancel flaggel, a régi `Source` — mmap / pread handle — eldobása), csak utána
-    /// az új megnyitás. Az mmap / pread beállítás a felhasználói beállításból jön, így újratöltéskor
-    /// is megmarad.
+    /// Open with a clean lifecycle: first release EVERY old resource (stop search and indexer via
+    /// the
+    /// cancel flag, drop the old `Source` — mmap / pread handle), only then open the new one. mmap
+    /// vs
+    /// pread comes from the user setting, so it survives a reload too.
     fn open_with(&mut self, path: PathBuf, snap: Option<Snapshot>) -> bool {
         if self.shift_job.is_some() {
             self.flash("Farok-eltolás folyamatban — várd meg a végét");
@@ -222,13 +223,16 @@ impl App {
         self.dialog = None;
         self.confirm_discard = false;
         self.conflict_hidden = false;
-        self.doc = None; // IndexHandle Drop → cancel; Source Drop → unmap / handle bezárása; sidecar flush, zár el
+        // IndexHandle Drop → cancel; Source Drop → unmap / close handle; sidecar flushed, lock
+        // released
+        self.doc = None;
         self.notice = None;
         self.muted.clear();
         self.last_path = Some(path.clone());
         self.watch.unwatch();
-        // E3: megszakadt farok-eltolás — a fájl belseje inkonzisztens, csak a folytatás után
-        // nyitható meg (a megerősítő ablak „Folytatás” gombja).
+        // E3: interrupted tail shift — the file's interior is inconsistent and can be opened only
+        // after
+        // resuming (the „Folytatás” ("Continue") button of the confirmation dialog).
         if let Some(r) = jv_core::edit::shift::pending(&path) {
             self.error = Some(format!(
                 "{}: egy farok-eltolás korábban megszakadt — a fájl a folytatásig nem nyitható meg",
@@ -259,7 +263,7 @@ impl App {
                 if conflict {
                     self.editing = false;
                 } else if let Some((n, torn)) = loaded {
-                    // Meglévő sidecar: automatikusan szerkesztő módba lépünk.
+                    // Existing sidecar: switch to editor mode automatically.
                     self.editing = true;
                     self.flash(format!(
                         "Sidecar betöltve: {n} nem véglegesített módosítás — szerkesztő mód{}",
@@ -284,7 +288,7 @@ impl App {
         }
     }
 
-    /// F5: a fájl újraolvasása a nézet (kinyitott ágak, kijelölés, pozíció) megtartásával.
+    /// F5: re-reads the file, keeping the view (expanded branches, selection, position).
     pub fn reload(&mut self) {
         let Some(path) = self
             .doc
@@ -305,8 +309,8 @@ impl App {
         }
     }
 
-    /// A tartalom megváltozott (újratöltés, szerkesztés): a régi találatok offsetjei
-    /// értelmetlenek — töröljük őket, a keresett szöveg marad.
+    /// Content changed (reload, edit): the old hit offsets are meaningless — clear them, keep the
+    /// search text.
     fn mark_search_stale(&mut self) {
         let s = &mut self.search;
         if s.query.is_some() || !s.hits.is_empty() || s.stale {
@@ -325,7 +329,7 @@ impl App {
         }
     }
 
-    /// A változásfigyelő szál jelzésének megjelenítése.
+    /// Shows the change-watcher thread's notice.
     fn on_file_state(&mut self, st: FileState) {
         let Some(d) = &self.doc else { return };
         let notice = match st {
@@ -389,7 +393,7 @@ impl App {
             return;
         }
         let s = &mut self.search;
-        s.handle = None; // az előző keresés leáll
+        s.handle = None; // stops the previous search
         s.hits.clear();
         s.total = 0;
         s.scanned = 0;
@@ -403,7 +407,7 @@ impl App {
         s.started = Some(Instant::now());
         let ctx = self.ctx.clone();
         let notify = move || ctx.request_repaint();
-        // Szerkesztett dokumentumban a logikai tartalomban keresünk (a találatok logikai offsetek).
+        // In an edited document, search the logical content (hits are logical offsets).
         let h = if d.src.map.is_identity() {
             spawn_search(&d.path, d.src.len(), q.clone(), MAX_HITS, notify)
         } else {
@@ -421,7 +425,7 @@ impl App {
         }
     }
 
-    /// Keresési események átvétele (nem blokkol). Az első találatra automatikusan ráugrik.
+    /// Takes search events (non-blocking). Jumps to the first hit automatically.
     fn pump_search(&mut self) {
         let Some(h) = &self.search.handle else { return };
         let mut first_new = false;
@@ -464,7 +468,7 @@ impl App {
         self.search.current = Some(i);
         if let Some(d) = &mut self.doc {
             self.search.message = d.jump_to_offset(off).err();
-            // F10: a találat környezete — egy 50 MB-os string belsejében is látszik, mi talált.
+            // F10: hit context — shows what matched even inside a 50 MB string.
             let len = self.search.query.as_ref().map_or(0, |q| {
                 let probe = d.src.read_range(off, off + 64 * 1024);
                 jv_core::search::match_len_at(&probe, q) as u64
@@ -548,7 +552,7 @@ impl App {
         }
     }
 
-    /// 64 MiB feletti részfa: vágólap helyett fájlba mentés.
+    /// Subtree above 64 MiB: save to a file instead of the clipboard.
     fn save_subtree(&mut self, path: &[u64]) {
         let Some(d) = &self.doc else { return };
         let Some(info) = d.info_at(path) else { return };
@@ -559,7 +563,7 @@ impl App {
         else {
             return;
         };
-        // Darabonként írjuk (pread módban sem tölt be több GB-ot egyben).
+        // Written in chunks (even pread mode never loads several GB at once).
         let res = std::fs::File::create(&target).and_then(|f| {
             let mut w = std::io::BufWriter::new(f);
             d.src.copy_range_to(a, b, &mut w)?;
@@ -576,7 +580,7 @@ impl App {
         self.flash(msg);
     }
 
-    // ---------------- Szerkesztés (E1) ----------------
+    // ---------------- Editing (E1) ----------------
 
     fn toggle_editing(&mut self) {
         let Some(d) = &self.doc else { return };
@@ -629,8 +633,8 @@ impl App {
         self.flash(msg);
     }
 
-    /// Ctrl+S: a sidecar tartóssá tétele, majd (szerkesztő módban, kész indexnél) a helyben
-    /// írható módosítások beírása a .json-ba (E2).
+    /// Ctrl+S: makes the sidecar durable, then (in editor mode, with a finished index) writes the
+    /// in-place-writable modifications into the .json (E2).
     fn save_sidecar(&mut self) {
         let Some(d) = &self.doc else { return };
         let t = Instant::now();
@@ -652,15 +656,16 @@ impl App {
         self.flash(msg);
     }
 
-    /// „Véglegesítés a .json-ba” (E2): A / D osztály helyben, undo-naplóval. A változásfigyelő
-    /// a saját írást nem jelzi külső változásként (előtte leválasztjuk, utána az új
-    /// ujjlenyomattal figyelünk tovább).
+    /// „Véglegesítés a .json-ba” ("Commit to .json", E2): classes A / D in place, with an undo
+    /// journal.
+    /// The change watcher does not report our own write as an external change (detached before,
+    /// re-armed with the new fingerprint afterwards).
     fn commit_in_place(&mut self) -> bool {
         if self.export.is_some() {
             self.flash("Export közben nem írunk a .json-ba — várd meg a végét");
             return false;
         }
-        // A futó keresés a régi bájtokat olvasná: leállítjuk, a találatok elavultak.
+        // A running search would read the old bytes: stop it, the hits are stale.
         self.search.handle = None;
         self.mark_search_stale();
         let Some(d) = &mut self.doc else { return false };
@@ -711,9 +716,11 @@ impl App {
         }
     }
 
-    /// „Véglegesítés a .json-ba” gomb (E2 + E3): előbb minden helyben írható (A / D / B osztály),
-    /// a maradék hosszabb lett szakaszokra reflink-gyorsút (ha a kötet tud blokk-klónt), különben
-    /// a farok-eltolás megerősítő ablaka. A Ctrl+S csak az első lépést végzi.
+    /// „Véglegesítés a .json-ba” ("Commit to .json") button (E2 + E3): first everything writable in
+    /// place (classes A / D / B); for the remaining grown spans the reflink fast path (if the
+    /// volume
+    /// supports block cloning), otherwise the tail-shift confirmation dialog. Ctrl+S does only the
+    /// first step.
     fn finalize(&mut self) {
         if !self.commit_in_place() {
             return;
@@ -752,8 +759,9 @@ impl App {
         }
     }
 
-    /// C osztály gyorsút: `.jvnew` klónokból + hidakból → commit-pont a sidecarban → atomi csere
-    /// → újranyitás (a nézet megmarad). `false`: nem sikerült, jöhet a farok-eltolás ajánlata.
+    /// Class C fast path: `.jvnew` from clones + bridges → commit point in the sidecar → atomic
+    /// swap
+    /// → reopen (the view is kept). `false`: failed, the tail-shift offer may follow.
     fn finalize_reflink(&mut self, cluster: u64, side: &std::path::Path) -> bool {
         use jv_core::edit::reflink;
         let Some(d) = &mut self.doc else { return false };
@@ -779,7 +787,7 @@ impl App {
         self.search.handle = None;
         self.mark_search_stale();
         self.watch.unwatch();
-        self.doc = None; // leképezés, zár, sidecar-író el — az átnevezés előtt
+        self.doc = None; // mapping, lock, sidecar writer gone — before the rename
         let r = reflink::install(&path, side, st.new_len, false);
         let ok = self.open_with(path, Some(snap));
         match r {
@@ -798,8 +806,9 @@ impl App {
         true
     }
 
-    /// A megerősített farok-eltolás indítása: a dokumentum (leképezés, zár, sidecar-író) el,
-    /// háttérszál indul; befejezéskor újranyitás a nézet megtartásával.
+    /// Starts the confirmed tail shift: the document (mapping, lock, sidecar writer) is dropped and
+    /// a
+    /// background thread starts; on completion the file is reopened, keeping the view.
     fn start_shift(&mut self, o: ShiftOffer) {
         let path = o.path.clone();
         let snap = match &mut self.doc {
@@ -849,7 +858,7 @@ impl App {
         }
     }
 
-    /// Az E3 ablakai: megerősítés / folytatás, haladás, bezárás-védelem.
+    /// E3 windows: confirmation / resume, progress, close protection.
     fn shift_windows(&mut self, ctx: &egui::Context) {
         if let Some(job) = &mut self.shift_job {
             if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
@@ -885,7 +894,8 @@ impl App {
         }
     }
 
-    /// Exportálás / Mentés másként: a logikai tartalom kiírása háttérszálon (`.tmp` → rename).
+    /// Export / „Mentés másként” ("Save as"): writes the logical content on a background thread
+    /// (`.tmp` → rename).
     fn start_export(&mut self) {
         let Some(d) = &self.doc else { return };
         if self.export.is_some() {
@@ -985,7 +995,7 @@ impl App {
         self.flash(msg);
     }
 
-    /// Narancs sáv a nem véglegesített módosításokról; ütközés- és zárjelzés; export-haladás.
+    /// Orange bar for uncommitted modifications; conflict and lock notices; export progress.
     fn edit_banner(&mut self, ui: &mut egui::Ui) {
         let Some(d) = &self.doc else { return };
         let pending = d.src.map.pending();
@@ -1154,7 +1164,8 @@ impl App {
                 self.confirm_discard = false;
                 match r {
                     Ok(()) => {
-                        // A nézet (kinyitott ágak, pozíció) megmarad; a tartalom az eredeti.
+                        // The view (expanded branches, position) is kept; the content is the
+                        // original.
                         self.reload();
                         self.flash(format!(
                             "{} módosítás elvetve — a sidecar törölve",
@@ -1182,8 +1193,8 @@ impl App {
             {
                 self.open(p);
             }
-            // Az eszköztárban nincs emoji: egy hiányzó glif az ELSŐ képkockán rendszer-emojifontot
-            // tölt be (system_fonts), ami 3–6 ms-mal késleltette az első sorokat (mérve, F5 óta).
+            // No emoji in the toolbar: a missing glyph on the FIRST frame loads a system emoji font
+            // (system_fonts), which delayed the first rows by 3–6 ms (measured, since F5).
             if ui
                 .add_enabled(
                     self.last_path.is_some(),
@@ -1272,7 +1283,7 @@ impl App {
                         ThemePreference::Light
                     });
                 }
-                // F11: pread mód (mmap nélkül) — a következő megnyitástól érvényes.
+                // F11: pread mode (no mmap) — takes effect from the next open.
                 let resp = ui
                     .add_enabled(!self.force_pread, egui::Checkbox::new(&mut self.prefer_pread, "mmap nélkül"))
                     .on_hover_text(
@@ -1374,7 +1385,7 @@ impl App {
                 }
             });
         });
-        // F10: a találat környezete saját sorban (keskeny ablakban se vágódjon le a találat).
+        // F10: hit context on its own line (so the hit is not cut off even in a narrow window).
         ui.horizontal(|ui| {
             if let Some((pre, hit, post)) = &self.search.context {
                 let mono = egui::FontId::monospace(12.0);
@@ -1452,7 +1463,8 @@ impl App {
                     let top = d.skel.containers.get(1).filter(|c| c.parent == 0).and_then(|_| d.ix().container(1)).map(|c| c.child_count);
                     top.map_or_else(|| format!("{} top-level érték", group(root_n)), |n| format!("{} elem a gyökérben", group(n)))
                 };
-                // Indexelés közben a (még növekvő) elemszám helyét egy friss üzenet kapja meg.
+                // While indexing, a fresh message takes the place of the (still growing) element
+                // count.
                 if !(d.indexing() && flash.is_some()) {
                     ui.label(elems);
                     ui.separator();
@@ -1460,8 +1472,9 @@ impl App {
                 if d.indexing() {
                     let pct = d.skel.indexed_until as f64 * 100.0 / d.src.len().max(1) as f64;
                     ui.add(egui::ProgressBar::new((pct / 100.0) as f32).desired_width(120.0).text(format!("index {pct:.0} %")));
-                    // Egy véglegesítés utáni újranyitás (reflink / farok-eltolás) üzenete az
-                    // újraindexelés alatt is látszódjon.
+                    // A message from a reopen after a commit (reflink / tail shift) must stay
+                    // visible during
+                    // reindexing too.
                     if let Some(m) = &flash {
                         let max = (ui.available_width() - 560.0).max(120.0);
                         ui.add_sized(
@@ -1471,8 +1484,9 @@ impl App {
                         .on_hover_text(m);
                     }
                 } else if let Some(m) = &flash {
-                    // A friss visszajelzés (pl. „Mentve helyben …”) a statikus mérőszámok helyére
-                    // kerül; a jobb oldali RAM / UI címkéknek helyet hagyunk.
+                    // Fresh feedback (e.g. „Mentve helyben …” ("Saved in place …")) replaces the
+                    // static metrics;
+                    // room is left for the RAM / UI labels on the right.
                     let max = (ui.available_width() - 560.0).max(120.0);
                     ui.add_sized(
                         [max, ui.spacing().interact_size.y],
@@ -1496,7 +1510,8 @@ impl App {
                         format!("Első: {}{} — kattints az ugráshoz", line, e)
                     });
                     if ui.add(egui::Button::new(RichText::new(label).color(ui.visuals().error_fg_color))).on_hover_text(hover).clicked() {
-                        // A hibák eredeti offsetek: szerkesztett dokumentumban logikaira fordítjuk.
+                        // Error offsets are original offsets: translate them to logical ones in an
+                        // edited document.
                         jump_error = first.map(|e| d.ix().logical_of_orig(e.offset));
                     }
                 }
@@ -1581,8 +1596,8 @@ impl eframe::App for App {
         }
         self.poll_export();
         self.poll_shift();
-        // Változásfigyelés: a szál fókuszban 1,5 s-onként ellenőriz, és csak változáskor ébreszt;
-        // fókusz nélkül alszik. Itt csak a fókuszt közöljük és átvesszük az eredményt.
+        // Change watching: the thread checks every 1.5 s while focused and wakes us only on change;
+        // without focus it sleeps. Here we only report focus and pick up the result.
         self.watch.set_focused(ctx.input(|i| i.focused));
         if let Some(st) = self.watch.take() {
             self.on_file_state(st);
@@ -1656,7 +1671,8 @@ impl eframe::App for App {
         let editing = self.editing;
         let mut actions = Vec::new();
         egui::CentralPanel::default()
-            // Kitöltés nélkül az eframe fix sötét törlőszíne látszana át világos témában is.
+            // Without a fill, eframe's fixed dark clear color would show through even in the light
+            // theme.
             .frame(egui::Frame::NONE.fill(ui.visuals().panel_fill))
             .show(ui, |ui| {
                 if let Some(err) = &self.error {
@@ -1672,7 +1688,8 @@ impl eframe::App for App {
                     }
                 }
                 match &mut self.doc {
-                    // F2: nem szöveges (bináris / UTF-16) fájl — egyértelmű üzenet a 200 000 hiba helyett.
+                    // F2: non-text (binary / UTF-16) file — a clear message instead of 200 000
+                    // errors.
                     Some(d) if d.content != Content::Text && !d.indexing() && d.indexed_after.is_none() => {
                         let what = match d.content {
                             Content::Utf16Le => "UTF-16LE kódolású szöveg",
@@ -1717,7 +1734,8 @@ impl eframe::App for App {
             self.measure = Some(m);
             ctx.request_repaint();
         } else if busy {
-            // A háttérszálak minden eseménynél maguk ébresztik a UI-t; ez csak biztonsági szívverés.
+            // Background threads wake the UI themselves on every event; this is just a safety
+            // heartbeat.
             ctx.request_repaint_after(Duration::from_millis(250));
         }
         self.last_frame_cpu = frame_start.elapsed();
@@ -1728,7 +1746,7 @@ impl eframe::App for App {
         eframe::set_value(storage, "pread", &self.prefer_pread);
     }
 
-    /// Az ablak törlőszíne kövesse a témát (alapból fix sötét).
+    /// The window clear color follows the theme (fixed dark by default).
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
         visuals.panel_fill.to_normalized_gamma_f32()
     }

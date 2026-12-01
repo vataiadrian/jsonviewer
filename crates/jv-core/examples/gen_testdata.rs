@@ -1,11 +1,11 @@
-//! Szintetikus tesztadat nagy fájlokhoz.
+//! Synthetic test data for large files.
 //!
 //! ```text
 //! cargo run --release -p jv-core --example gen_testdata -- json 1024 testdata/users_1g.json
 //! cargo run --release -p jv-core --example gen_testdata -- ndjson 1024 testdata/log_1g.jsonl
 //! ```
-//! JSON: `{"meta":{...},"users":[{...}, ...]}` — egy óriási tömb vegyes, beágyazott elemekkel.
-//! NDJSON: soronként egy naplóesemény. Az `u{i}@pelda.hu` e-mail egyedi → pontos keresési cél.
+//! JSON: `{"meta":{...},"users":[{...}, ...]}` — one huge array of mixed, nested elements.
+//! NDJSON: one log event per line. The `u{i}@pelda.hu` e-mail is unique → an exact search target.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use std::io::{BufWriter, Write};

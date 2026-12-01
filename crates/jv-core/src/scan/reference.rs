@@ -1,9 +1,9 @@
-//! Bájtonkénti referencia-tokenizáló: lassú, de nyilvánvalóan helyes. Teszt-orákulum a
-//! blokkos/SIMD útvonalhoz, és a [`crate::index::index_reference`] alapja.
+//! Byte-by-byte reference tokenizer: slow but obviously correct. Test oracle for the
+//! block/SIMD path, and the basis of [`crate::index::index_reference`].
 
 use super::{ScanState, is_scalar_byte};
 
-/// Tokenek abszolút pozíciói + NDJSON string-resetek + végállapot.
+/// Absolute token positions + NDJSON string resets + final state.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RefTokens {
     pub positions: Vec<u64>,
@@ -19,7 +19,7 @@ pub fn tokenize_reference(input: &[u8], entry: ScanState, ndjson: bool) -> RefTo
     for (i, &b) in input.iter().enumerate() {
         let pos = i as u64;
         let is_escaped = escaped;
-        // Escape-szemantika a string-állapottól függetlenül (mint a bitmaszkos változatban).
+        // Escape semantics independent of string state (as in the bitmask version).
         escaped = b == b'\\' && !is_escaped;
         if b == b'"' && !is_escaped {
             if !in_string {

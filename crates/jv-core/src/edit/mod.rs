@@ -1,6 +1,6 @@
-//! Szerkesztés (E1): darablista + szerkezeti folt a változatlan Skeleton és fizikai `Source`
-//! fölött, szigorú vázlat-validálás, érték-szintű műveletek, tartós sidecar-napló.
-//! Lásd `docs/EDITING-PLAN.md` és `docs/ARCHITECTURE.md` 15. fejezet.
+//! Editing (E1): piece table + structural patch over the unchanged Skeleton and physical
+//! `Source`, strict draft validation, value-level operations, durable sidecar journal.
+//! See `docs/EDITING-PLAN.md` and `docs/ARCHITECTURE.md` chapter 15.
 
 pub mod guard;
 pub mod inplace;

@@ -1,9 +1,10 @@
-//! Háttérkeresés: szekvenciális `read` nagy blokkokban (a working set nem hízik, HDD-barát),
-//! blokkon belül rayon-párhuzamos aho-corasick (SIMD Teddy / memmem prefilter).
+//! Background search: sequential `read` in large blocks (the working set doesn't grow,
+//! HDD-friendly), with rayon-parallel aho-corasick within a block (SIMD Teddy / memmem
+//! prefilter).
 //!
-//! A tűt több alakban keressük, mert a fájlban bármelyikben előfordulhat:
-//! nyersen (pl. `"email":` szerkezetre is), JSON-string-escape-elve (`"` → `\"`), és
-//! ASCII-escape-elve (`é` → `é`, pl. Python `json.dumps` alapértelmezése).
+//! The needle is searched in several forms, since the file may contain any of them:
+//! raw (also matching structure like `"email":`), JSON-string-escaped (`"` → `\"`), and
+//! ASCII-escaped (`é` → `\u00e9`, e.g. the default of Python's `json.dumps`).
 
 use crate::error::CoreError;
 use crate::index::open_sequential;
@@ -20,13 +21,13 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchQuery {
     pub text: String,
-    /// ASCII kis-nagybetű-érzéketlen (az ékezetes betűket nem hajtja össze).
+    /// ASCII case-insensitive (does not fold accented letters).
     pub case_insensitive: bool,
 }
 
 #[derive(Debug)]
 pub enum SearchEvent {
-    /// Új találatok (abszolút offsetek, növekvő sorrendben).
+    /// New hits (absolute offsets, ascending).
     Hits(Vec<u64>),
     Progress {
         scanned: u64,
@@ -67,9 +68,9 @@ fn json_escape(s: &str, ascii: bool, upper_hex: bool) -> String {
     out
 }
 
-/// A keresett minták: nyers, JSON-escape-elt, ASCII-escape-elt (duplikátumok nélkül).
+/// The search patterns: raw, JSON-escaped, ASCII-escaped (deduplicated).
 pub fn patterns_for(text: &str) -> Vec<Vec<u8>> {
-    // Az ASCII-escape hexa jegyei kis- és nagybetűsek is lehetnek.
+    // The hex digits of an ASCII escape may be lower- or uppercase.
     let mut v: Vec<Vec<u8>> = vec![
         text.as_bytes().to_vec(),
         json_escape(text, false, false).into_bytes(),
@@ -82,8 +83,8 @@ pub fn patterns_for(text: &str) -> Vec<Vec<u8>> {
     v
 }
 
-/// A találat helyén (a `bytes` elején) illeszkedő leghosszabb minta hossza — a találat
-/// környezetének kiemeléséhez (F10). 0, ha egyik sem illeszkedik.
+/// Length of the longest pattern matching at the hit (start of `bytes`) — for highlighting the
+/// hit's context (F10). 0 if none matches.
 pub fn match_len_at(bytes: &[u8], query: &SearchQuery) -> usize {
     patterns_for(&query.text)
         .iter()
@@ -106,14 +107,14 @@ fn build(query: &SearchQuery) -> Result<(AhoCorasick, usize), CoreError> {
     let max_len = pats.iter().map(Vec::len).max().unwrap_or(0);
     let ac = AhoCorasickBuilder::new()
         .ascii_case_insensitive(query.case_insensitive)
-        // Átfedő találatok: így az eredmény független a blokk- és részszelet-határoktól.
+        // Overlapping matches: makes the result independent of block and sub-slice boundaries.
         .match_kind(MatchKind::Standard)
         .build(&pats)
         .map_err(|e| CoreError::Internal(e.to_string()))?;
     Ok((ac, max_len))
 }
 
-/// Keresés egy olvasóban. `block`/`sub`: blokkméret és párhuzamos részszelet (tesztekhez állítható).
+/// Searches a reader. `block`/`sub`: block size and parallel sub-slice (adjustable for tests).
 #[allow(clippy::too_many_arguments)]
 pub fn search_reader_with<R: Read>(
     mut reader: R,
@@ -137,7 +138,8 @@ pub fn search_reader_with<R: Read>(
     let block = block.max(overlap + 1);
     let sub = sub.max(1);
     let mut buf: Vec<u8> = Vec::with_capacity(block + overlap);
-    // `buf` eleje: az előző blokk utolsó `overlap` bájtja; `buf_abs` a buf[0] abszolút offsetje.
+    // Start of `buf`: the last `overlap` bytes of the previous block; `buf_abs` is the absolute
+    // offset of buf[0].
     let mut buf_abs = 0u64;
     let mut carried = 0usize;
     let mut scanned = 0u64;
@@ -165,8 +167,8 @@ pub fn search_reader_with<R: Read>(
         let fresh = filled - carried;
         let eof = filled < carried + block;
         let data = buf.as_slice();
-        // Ebben a körben csak a `limit` előtt KEZDŐDŐ találatokat fogadjuk el; a farok
-        // (utolsó `overlap` bájt) a következő kör elejére kerül, így semmi sem számít kétszer.
+        // This round only accepts hits STARTING before `limit`; the tail (last `overlap`
+        // bytes) moves to the start of the next round, so nothing is counted twice.
         let limit = if eof {
             data.len()
         } else {
@@ -202,7 +204,7 @@ pub fn search_reader_with<R: Read>(
         if eof {
             break;
         }
-        // A nem vizsgált farok (utolsó `overlap` bájt) átkerül a következő kör elejére.
+        // The unexamined tail (last `overlap` bytes) moves to the start of the next round.
         let keep_from = limit;
         buf_abs += keep_from as u64;
         buf.drain(..keep_from);
@@ -232,8 +234,8 @@ impl Drop for SearchHandle {
     }
 }
 
-/// Háttérszálon keres a fájlban (legfeljebb `file_len` bájtig); legfeljebb `max_hits` offsetet küld,
-/// de a teljes darabszámot végigszámolja.
+/// Searches the file on a background thread (up to `file_len` bytes); sends at most `max_hits`
+/// offsets, but counts the full total.
 pub fn spawn_search(
     path: &Path,
     file_len: u64,
@@ -245,8 +247,8 @@ pub fn spawn_search(
     spawn_search_in(file.take(file_len), query, max_hits, notify)
 }
 
-/// Háttérszálas keresés tetszőleges olvasóban (pl. a szerkesztett dokumentum logikai
-/// olvasójában, [`crate::edit::reader::PieceReader`]) — a találatok az olvasó offsetjei.
+/// Background search over an arbitrary reader (e.g. the edited document's logical reader,
+/// [`crate::edit::reader::PieceReader`]) — hits are offsets in that reader.
 pub fn spawn_search_in<R: Read + Send + 'static>(
     reader: R,
     query: SearchQuery,
@@ -343,11 +345,11 @@ mod tests {
     #[test]
     fn escaped_variants_and_case() {
         let data = "{\"név\":\"Árvíz \\\"q\\\" \\u00e1rv\\u00edz\"}".as_bytes();
-        // nyers UTF-8 kulcs
+        // raw UTF-8 key
         assert_eq!(run(data, "név", false, 7, 3, 10).0.len(), 1);
-        // a tű idézőjelet tartalmaz → a fájlban \" alakban van
+        // the needle contains a quote → it appears as \" in the file
         assert_eq!(run(data, "\"q\"", false, 7, 3, 10).0.len(), 1);
-        // ékezetes tű → á alakban is megtalálja
+        // accented needle → also found in \u00e1 form
         assert_eq!(run(data, "árvíz", false, 7, 3, 10).0.len(), 1);
         // ASCII case-insensitive
         assert_eq!(run(b"Email EMAIL email", "email", true, 4, 2, 10).1, 3);

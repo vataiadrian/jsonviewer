@@ -1,24 +1,25 @@
-//! Strukturális scanner, 64 bájtos blokkokban (simdjson stage-1 technika).
+//! Structural scanner in 64-byte blocks (simdjson stage-1 technique).
 //!
-//! - [`classify`]: bájtosztályok bitmaszkként (SSE2 x86_64-en, hordozható fallback máshol)
-//! - [`EscapeScanner`]: backslash-futamok paritása blokkhatáron átívelően
-//! - [`pass_a`]: chunk-lokális idézőjel-paritás MINDKÉT belépő escape-állapotra (4 állapot)
-//! - [`tokenize`]: Pass B — ismert belépő állapotból tokenpozíciók
+//! - [`classify`]: byte classes as bitmasks (SSE2 on x86_64, portable fallback elsewhere)
+//! - [`EscapeScanner`]: backslash-run parity across block boundaries
+//! - [`pass_a`]: chunk-local quote parity for BOTH entry escape states (4 states)
+//! - [`tokenize`]: Pass B — token positions from a known entry state
 //!
-//! Token = `u32` chunk-relatív pozíció; a token fajtáját a bájt maga adja meg ([`tok_kind`]).
+//! Token = `u32` chunk-relative position; the token kind is given by the byte itself
+//! ([`tok_kind`]).
 
 pub mod reference;
 
 pub const BLOCK: usize = 64;
 
-/// Egy 64 bájtos blokk bájtosztályai. Bit `i` = a blokk `i`-edik bájtja.
+/// Byte classes of a 64-byte block. Bit `i` = the block's `i`-th byte.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Masks {
     pub quote: u64,
     pub backslash: u64,
     /// `{ } [ ] , :`
     pub structural: u64,
-    /// szóköz, `\t`, `\r`, `\n`
+    /// space, `\t`, `\r`, `\n`
     pub ws: u64,
     pub newline: u64,
 }
@@ -27,7 +28,7 @@ pub struct Masks {
 pub fn classify(block: &[u8; BLOCK]) -> Masks {
     #[cfg(target_arch = "x86_64")]
     {
-        // SAFETY: az SSE2 minden x86_64 CPU-n elérhető (az ABI alapkövetelménye).
+        // SAFETY: SSE2 is available on every x86_64 CPU (baseline ABI requirement).
         unsafe { sse2::classify(block) }
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -36,7 +37,7 @@ pub fn classify(block: &[u8; BLOCK]) -> Masks {
     }
 }
 
-/// Hordozható referencia-osztályozó (és nem-x86 platformok útvonala).
+/// Portable reference classifier (and the path for non-x86 platforms).
 pub fn classify_portable(block: &[u8; BLOCK]) -> Masks {
     let mut m = Masks::default();
     for (i, &b) in block.iter().enumerate() {
@@ -66,21 +67,21 @@ mod sse2 {
     #[inline]
     #[target_feature(enable = "sse2")]
     fn eq(v: __m128i, c: u8) -> u64 {
-        // movemask 16 bites eredményt ad az alsó biteken; i32 → u16 vágás szándékos.
+        // movemask yields a 16-bit result in the low bits; the i32 → u16 truncation is intended.
         u64::from(_mm_movemask_epi8(_mm_cmpeq_epi8(v, _mm_set1_epi8(c as i8))) as u16)
     }
 
-    /// SSE2 a x86_64 alap-utasításkészlet része, ezért runtime detektálás nem kell.
+    /// SSE2 is part of the x86_64 baseline instruction set, so no runtime detection is needed.
     #[inline]
     #[target_feature(enable = "sse2")]
     pub fn classify(block: &[u8; BLOCK]) -> Masks {
         let mut m = Masks::default();
         for (j, lane) in block.as_chunks::<16>().0.iter().enumerate() {
-            // SAFETY: `lane` egy `[u8; 16]` tömb, a loadu nem igényel igazítást.
+            // SAFETY: `lane` is a `[u8; 16]` array; loadu does not require alignment.
             let v = unsafe { _mm_loadu_si128(lane.as_ptr().cast::<__m128i>()) };
             let lower = _mm_or_si128(v, _mm_set1_epi8(0x20));
             let shift = 16 * j as u32;
-            // b | 0x20 == '{' csak '{' és '[' esetén igaz; == '}' csak '}' és ']' esetén.
+            // b | 0x20 == '{' only for '{' and '['; == '}' only for '}' and ']'.
             let structural = eq(lower, b'{') | eq(lower, b'}') | eq(v, b',') | eq(v, b':');
             let newline = eq(v, b'\n');
             let ws = eq(v, b' ') | eq(v, b'\t') | eq(v, b'\r') | newline;
@@ -94,12 +95,13 @@ mod sse2 {
     }
 }
 
-/// Whitespace-futam hossza a szelet elejétől, és az első `\n` relatív pozíciója benne.
-/// 64 bájtos blokkokban a [`classify`]-jal (SSE2): ~10 GB/s, szemben a bájtonkénti ciklussal (F5).
+/// Length of the whitespace run from the start of the slice, and the relative position of the
+/// first `\n` in it. Uses [`classify`] (SSE2) in 64-byte blocks: ~10 GB/s, vs. a byte-by-byte
+/// loop (F5).
 pub fn skip_whitespace(s: &[u8]) -> (usize, Option<usize>) {
     let mut i = 0usize;
     let mut newline = None;
-    // A tipikus futam 0–2 bájt: az első 16 bájtot bájtonként nézzük, SIMD csak hosszú futamra.
+    // The typical run is 0–2 bytes: check the first 16 bytes one by one, SIMD only for long runs.
     while i < 16 {
         match s.get(i) {
             Some(&b @ (b' ' | b'\t' | b'\r' | b'\n')) => {
@@ -146,7 +148,7 @@ pub fn skip_whitespace(s: &[u8]) -> (usize, Option<usize>) {
     (i, newline)
 }
 
-/// Prefix-XOR: bit `i` = bitek XOR-ja 0..=i között. Hordozható 6 lépéses változat.
+/// Prefix XOR: bit `i` = XOR of bits 0..=i. Portable 6-step version.
 #[inline]
 pub fn prefix_xor(mut x: u64) -> u64 {
     x ^= x << 1;
@@ -160,7 +162,7 @@ pub fn prefix_xor(mut x: u64) -> u64 {
 
 const ODD_BITS: u64 = 0xAAAA_AAAA_AAAA_AAAA;
 
-/// Backslash-futamok paritása blokkhatáron át (simdjson `json_escape_scanner`).
+/// Backslash-run parity across block boundaries (simdjson `json_escape_scanner`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EscapeScanner {
     next_is_escaped: u64,
@@ -173,7 +175,7 @@ impl EscapeScanner {
         }
     }
 
-    /// Visszaad: (`escaped`: escape-elt karakterek, `escape`: escape-et indító backslashek).
+    /// Returns (`escaped`: escaped characters, `escape`: backslashes that start an escape).
     #[inline]
     pub fn next(&mut self, backslash: u64) -> (u64, u64) {
         if backslash == 0 {
@@ -191,17 +193,17 @@ impl EscapeScanner {
     }
 }
 
-/// Bájtonkénti állapot a chunkhatáron.
+/// Per-byte state at the chunk boundary.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ScanState {
     pub in_string: bool,
-    /// Az előző bájt escape-et indító backslash volt → a következő bájt escape-elt.
+    /// The previous byte was a backslash starting an escape → the next byte is escaped.
     pub escaped: bool,
-    /// Az előző bájt skalár-karakter volt (szám/literál folytatódik).
+    /// The previous byte was a scalar character (number/literal continues).
     pub prev_scalar: bool,
 }
 
-/// Skalár-bájt: nem whitespace, nem strukturális, nem idézőjel.
+/// Scalar byte: not whitespace, not structural, not a quote.
 #[inline]
 pub fn is_scalar_byte(b: u8) -> bool {
     !matches!(
@@ -210,7 +212,7 @@ pub fn is_scalar_byte(b: u8) -> bool {
     )
 }
 
-/// Token-fajta a bájtból.
+/// Token kind from the byte.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tok {
     ObjOpen,
@@ -239,7 +241,8 @@ pub fn tok_kind(b: u8) -> Tok {
     }
 }
 
-/// Iterál a chunk 64 bájtos blokkjain; az utolsó blokk szóközzel párnázva. (blokk, érvényes hossz).
+/// Iterates over a chunk's 64-byte blocks; the last block is space-padded.
+/// Yields (block, valid length).
 struct Blocks<'a> {
     chunk: &'a [u8],
     base: usize,
@@ -273,23 +276,24 @@ fn bit(mask: u64, i: usize) -> bool {
     i < BLOCK && (mask >> i) & 1 == 1
 }
 
-/// Pass A eredménye: a chunk állapot-átmenete mind a 4 belépő állapotra
-/// (`in_string` × `escaped`). Az `in_string` hatása triviális (XOR), az `escaped` hatása
-/// csak a chunk eleji backslash-futamon múlik, ezért 2×2 bit elég.
+/// Pass A result: the chunk's state transition for all 4 entry states
+/// (`in_string` × `escaped`). The effect of `in_string` is trivial (XOR); the effect of
+/// `escaped` depends only on the backslash run at the chunk start, so 2×2 bits suffice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChunkParity {
     pub len: usize,
-    /// Páratlan számú escape-eletlen idézőjel van-e, belépő `escaped` szerint indexelve.
+    /// Whether there is an odd number of unescaped quotes, indexed by entry `escaped`.
     pub quote_odd: [bool; 2],
-    /// Kilépő escape-állapot, belépő `escaped` szerint indexelve.
+    /// Exit escape state, indexed by entry `escaped`.
     pub exit_escaped: [bool; 2],
-    /// NDJSON: ha a chunkban van `\n`, a kilépő (in_string, escaped) a belépőtől független.
+    /// NDJSON: if the chunk contains a `\n`, the exit (in_string, escaped) is independent of
+    /// the entry state.
     pub ndjson_fixed: Option<(bool, bool)>,
     pub last_byte: u8,
 }
 
 impl ChunkParity {
-    /// A chunk utáni állapot a belépő állapotból (sorrendi prefix lépése).
+    /// State after the chunk, from the entry state (one step of the sequential prefix).
     pub fn apply(&self, entry: ScanState) -> ScanState {
         if self.len == 0 {
             return entry;
@@ -310,7 +314,7 @@ impl ChunkParity {
     }
 }
 
-/// (idézőjel-paritás, kilépő escape) egy szegmensre, `escaped = false` belépéssel.
+/// (quote parity, exit escape) for a segment, entered with `escaped = false`.
 fn parity_from_unescaped(seg: &[u8]) -> (bool, bool) {
     let mut esc = EscapeScanner::new(false);
     let mut odd = false;
@@ -328,12 +332,13 @@ fn parity_from_unescaped(seg: &[u8]) -> (bool, bool) {
     (odd, exit_escaped)
 }
 
-/// Pass A: chunk-lokális paritás, belépő állapot ismerete nélkül.
+/// Pass A: chunk-local parity, without knowing the entry state.
 ///
-/// A belépő `escaped = true` eset levezetése: legyen `L` a chunk eleji backslash-futam hossza.
-/// - `L < len`: a `chunk[L]` bájt escape-státusza megfordul (a futam paritása eggyel csökken),
-///   minden más változatlan → a paritás pontosan akkor fordul, ha `chunk[L] == '"'`.
-/// - `L == len` (csupa backslash): idézőjel nincs, a kilépő escape-állapot fordul.
+/// Derivation for entry `escaped = true`: let `L` be the length of the backslash run at the
+/// chunk start.
+/// - `L < len`: the escape status of byte `chunk[L]` flips (the run's parity drops by one),
+///   everything else is unchanged → parity flips exactly when `chunk[L] == '"'`.
+/// - `L == len` (all backslashes): there is no quote; the exit escape state flips.
 pub fn pass_a(chunk: &[u8], ndjson: bool) -> ChunkParity {
     let len = chunk.len();
     let Some(&last_byte) = chunk.last() else {
@@ -371,12 +376,12 @@ pub fn pass_a(chunk: &[u8], ndjson: bool) -> ChunkParity {
     }
 }
 
-/// Pass B kimenete egy chunkra.
+/// Pass B output for one chunk.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChunkTokens {
-    /// Chunk-relatív tokenpozíciók, növekvő sorrendben.
+    /// Chunk-relative token positions, in ascending order.
     pub positions: Vec<u32>,
-    /// NDJSON: azok a `\n` pozíciók, amelyek lezáratlan stringet zártak le (hiba + reset).
+    /// NDJSON: the `\n` positions that terminated an unclosed string (error + reset).
     pub string_resets: Vec<u32>,
 }
 
@@ -387,10 +392,10 @@ impl ChunkTokens {
     }
 }
 
-/// Pass B: tokenizálás ismert belépő állapotból. Visszaadja a kilépő állapotot.
+/// Pass B: tokenization from a known entry state. Returns the exit state.
 ///
-/// Tokenek: stringen kívüli `{ } [ ] , :`, nyitó idézőjel, skalár-futam eleje,
-/// NDJSON-ban minden `\n` (stringben lévő is — az resetel).
+/// Tokens: `{ } [ ] , :` outside strings, opening quote, start of a scalar run,
+/// and in NDJSON every `\n` (including those inside strings — they reset).
 pub fn tokenize(chunk: &[u8], entry: ScanState, ndjson: bool, out: &mut ChunkTokens) -> ScanState {
     debug_assert!(u32::try_from(chunk.len()).is_ok());
     let mut esc = EscapeScanner::new(entry.escaped);
@@ -406,7 +411,7 @@ pub fn tokenize(chunk: &[u8], entry: ScanState, ndjson: bool, out: &mut ChunkTok
         let mut in_string = prefix_xor(quote) ^ in_str_carry;
         let mut resets = 0u64;
         if ndjson {
-            // Nyers újsor stringben NDJSON-ban: hiba, a string ott véget ér.
+            // Raw newline inside a string in NDJSON: an error; the string ends there.
             let mut bad = m.newline & in_string & valid;
             while bad != 0 {
                 let p = bad.trailing_zeros();

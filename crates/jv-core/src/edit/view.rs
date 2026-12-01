@@ -1,8 +1,8 @@
-//! Logikai nézetek a Skeleton és a fizikai `Source` fölött (EDITING-PLAN §3):
-//! - [`IndexView`]: konténerek, checkpointok, `big_at` logikai koordinátában (+ [`BigLookup`]);
-//! - [`EditedSource`]: a `Source` + `EditMap` együtt, logikai [`ByteSource`].
+//! Logical views over the Skeleton and the physical `Source` (EDITING-PLAN §3):
+//! - [`IndexView`]: containers, checkpoints, `big_at` in logical coordinates (+ [`BigLookup`]);
+//! - [`EditedSource`]: `Source` + `EditMap` together, a logical [`ByteSource`].
 //!
-//! Szerkesztés nélkül mindkettő identitás: közvetlenül az alapot hívja.
+//! Without edits both are the identity and call straight into the base.
 
 use super::map::EditMap;
 use super::patch::ContainerId;
@@ -15,11 +15,11 @@ use crate::window::{BigInfo, BigLookup};
 use std::borrow::Cow;
 use std::io::Write;
 
-/// Egy konténer logikai adatai.
+/// Logical data of one container.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CView {
     pub start: u64,
-    /// Záró zárójel utáni logikai offset; [`OPEN_END`], amíg nyitott.
+    /// Logical offset after the closing bracket; [`OPEN_END`] while still open.
     pub end: u64,
     pub child_count: u64,
     pub kind: ContainerKind,
@@ -31,8 +31,8 @@ impl CView {
     }
 }
 
-/// Visszalépési korlát a halott (kivett) checkpointokon: egy érték-szintű szerkesztés
-/// szülőnként legfeljebb egyet öl meg, ennél több csak kóros esetben lenne.
+/// Step-back limit over dead (removed) checkpoints: a value-level edit kills at most one per
+/// parent; more would only happen in pathological cases.
 const MAX_DEAD_STEPS: usize = 1 << 16;
 
 fn add_count(n: u64, d: i64) -> u64 {
@@ -69,12 +69,12 @@ impl<'a> IndexView<'a> {
         self.container(0).map_or(0, |c| c.child_count)
     }
 
-    /// Eredeti offset → logikai (kivett bájtnál a törlés helye).
+    /// Original offset → logical (for a removed byte, the deletion point).
     pub fn logical_of_orig(&self, o: u64) -> u64 {
         self.map.map_or(o, |m| m.pieces.logical_floor_orig(o))
     }
 
-    /// Logikai pozíció → eredeti offset, ha a bájt az eredeti fájlból való.
+    /// Logical position → original offset, if the byte comes from the original file.
     pub fn orig_of_logical(&self, l: u64) -> Option<u64> {
         match self.map {
             None => Some(l),
@@ -86,7 +86,8 @@ impl<'a> IndexView<'a> {
         }
     }
 
-    /// `NodeRef::Big` kód → tartós konténer-azonosító (az alap-konténer a kezdőoffsetjével).
+    /// `NodeRef::Big` code → durable container id (a base container is identified by its start
+    /// offset).
     pub fn id_of(&self, idx: u32) -> Option<ContainerId> {
         if let Some(id) = ContainerId::overlay_of(idx) {
             return Some(match (id, self.map) {
@@ -97,8 +98,8 @@ impl<'a> IndexView<'a> {
         if idx == 0 {
             return Some(ContainerId::Root);
         }
-        // A kulcs a konténer MAI fizikai kezdete (egy B osztályú régió-újraírás elmozdíthatja):
-        // így egy újranyitás friss indexében is ugyanaz.
+        // The key is the container's CURRENT physical start (a class B region rewrite may move it),
+        // so it is the same in the fresh index after a reopen.
         self.skel.container(idx).map(|c| {
             ContainerId::Base(
                 self.map
@@ -107,7 +108,7 @@ impl<'a> IndexView<'a> {
         })
     }
 
-    /// Él-e (a memóriabeli Skeleton szerint érvényes-e) egy eredeti offseten kezdődő bejegyzés.
+    /// Whether an entry starting at an original offset is live (valid per the in-memory Skeleton).
     fn skel_live(m: &EditMap, o: u64) -> Option<u64> {
         let p = m.patch.skel_fwd(o)?;
         m.pieces.logical(Anchor::Orig(p))
@@ -167,7 +168,7 @@ impl<'a> IndexView<'a> {
         }
     }
 
-    /// A `l` logikai offseten kezdődő nagy konténer (a virtuális gyökér kivételével).
+    /// The big container starting at logical offset `l` (excluding the virtual root).
     pub fn big_at(&self, l: u64) -> Option<u32> {
         let Some(m) = self.map else {
             return self.skel.big_at(l);
@@ -181,7 +182,7 @@ impl<'a> IndexView<'a> {
         }
     }
 
-    /// Fallback-checkpoint: a 0. gyerek a nyitó zárójel után (E0-teszt) / a gyökér elején.
+    /// Fallback checkpoint: child 0 right after the opening bracket (E0 test) / start of the root.
     fn first(&self, idx: u32, c: &CView) -> (u64, u64) {
         if idx == 0 || c.kind == ContainerKind::Root {
             (0, 0)
@@ -190,8 +191,8 @@ impl<'a> IndexView<'a> {
         }
     }
 
-    /// Élő checkpoint keresése egy eredeti listán: a `key` monoton (halottakra is), utána
-    /// visszalépés az első élőig. Visszaad: (logikai pozíció, logikai ordinális).
+    /// Find a live checkpoint in an original list: `key` is monotonic (dead ones included), then
+    /// step back to the first live one. Returns (logical position, logical ordinal).
     fn base_search(
         &self,
         m: &EditMap,
@@ -199,8 +200,9 @@ impl<'a> IndexView<'a> {
         cks: &[Checkpoint],
         below: impl Fn(u64, i64) -> bool,
     ) -> Option<(u64, u64)> {
-        // Élő checkpointnál a logikai ordinális; kivettnél a helyén lévő deltákat nem számoljuk
-        // (több törlés ugyanott ne tegye a halott kulcsát az előző élőé alá — monotonitás).
+        // Live checkpoint: the logical ordinal. Removed one: deltas at its own position are not
+        // counted (so several deletions at one spot cannot push a dead key below the previous live
+        // one; keeps monotonicity).
         let key = |ck: &Checkpoint| {
             let b = i64::try_from(ck.ordinal).unwrap_or(i64::MAX);
             match Self::skel_live(m, ck.offset) {
@@ -265,7 +267,7 @@ impl<'a> IndexView<'a> {
         })
     }
 
-    /// A legnagyobb, `ord`-nál nem nagyobb ordinálisú checkpoint: (logikai offset, ordinális).
+    /// The checkpoint with the largest ordinal not greater than `ord`: (logical offset, ordinal).
     pub fn ck_for_ordinal(&self, idx: u32, ord: u64) -> Option<(u64, u64)> {
         if self.map.is_none() {
             let ck = self.skel.container(idx)?.checkpoint_for_ordinal(ord)?;
@@ -275,7 +277,7 @@ impl<'a> IndexView<'a> {
         self.lookup(idx, move |_, o| o <= ord)
     }
 
-    /// A legkésőbbi, `l`-nél nem későbbi checkpoint.
+    /// The latest checkpoint not later than `l`.
     pub fn ck_for_offset(&self, idx: u32, l: u64) -> Option<(u64, u64)> {
         if self.map.is_none() {
             let ck = self.skel.container(idx)?.checkpoint_for_offset(l)?;
@@ -284,7 +286,7 @@ impl<'a> IndexView<'a> {
         self.lookup(idx, move |p, _| p <= l)
     }
 
-    /// Pontosan az `ord`-adik gyerek checkpointja, ha a `pos` után esik.
+    /// The checkpoint of exactly the `ord`-th child, if it falls after `pos`.
     pub fn ck_exactly(&self, idx: u32, ord: u64, pos: u64) -> Option<u64> {
         if self.map.is_none() {
             let c = self.skel.container(idx)?;
@@ -313,7 +315,7 @@ impl BigLookup for IndexView<'_> {
     }
 }
 
-/// A fizikai forrás és a szerkesztések együtt: logikai bájtforrás.
+/// The physical source plus the edits: a logical byte source.
 pub struct EditedSource {
     pub base: Source,
     pub map: EditMap,
@@ -328,12 +330,13 @@ impl EditedSource {
         }
     }
 
-    /// A fizikai forrás leválasztása (helyére üres kerül) — E2: a saját írás idejére.
+    /// Detach the physical source (replaced by an empty one); E2: for the duration of our own
+    /// write.
     pub fn detach_base(&mut self) -> Source {
         std::mem::replace(&mut self.base, Source::empty())
     }
 
-    /// Új fizikai forrás (újranyitás / remap a saját írás után).
+    /// New physical source (reopen / remap after our own write).
     pub fn set_base(&mut self, base: Source) {
         self.base = base;
     }
@@ -366,7 +369,7 @@ impl EditedSource {
         self.map.pieces.is_identity()
     }
 
-    /// A logikai `[a, b)` hozzáfűzése `out`-hoz (darabonként).
+    /// Append logical `[a, b)` to `out`, piece by piece.
     fn read_into(&self, a: u64, b: u64, out: &mut Vec<u8>) {
         let b = b.min(self.len());
         let mut pos = a;
@@ -388,7 +391,7 @@ impl EditedSource {
         }
     }
 
-    /// `[a, b)` logikai bájtjai (egy darabon belül kölcsönözve, ha lehet).
+    /// Logical bytes of `[a, b)` (borrowed when it lies within one piece).
     pub fn read_range(&self, a: u64, b: u64) -> Cow<'_, [u8]> {
         if self.identity() {
             return self.base.read_range(a, b);
@@ -408,7 +411,7 @@ impl EditedSource {
         Cow::Owned(v)
     }
 
-    /// `[a, b)` kiírása darabonként.
+    /// Write `[a, b)` out, piece by piece.
     pub fn copy_range_to(&self, a: u64, b: u64, w: &mut impl Write) -> std::io::Result<()> {
         if self.identity() {
             return self.base.copy_range_to(a, b, w);
@@ -448,7 +451,7 @@ impl ByteSource for EditedSource {
         };
         let want_end = start.saturating_add(len.max(1) as u64).min(total);
         if want_end <= s + p.len {
-            // Egy darabon belül: másolás nélkül (Add, mmap), pread-en a lapcache-ből.
+            // Within one piece: zero-copy (Add, mmap); with pread, from the page cache.
             match (p.buf, self.base.mapped_bytes()) {
                 (Buf::Add, _) => {
                     let d = self
@@ -477,7 +480,7 @@ impl ByteSource for EditedSource {
                 }
             }
         }
-        // Darabhatáron átnyúló ablak: másolat (≤ a kért hossz).
+        // Window spanning a piece boundary: copy (≤ the requested length).
         let mut data = Vec::with_capacity(usize::try_from(want_end - start).unwrap_or(0));
         self.read_into(start, want_end, &mut data);
         Win::Owned {

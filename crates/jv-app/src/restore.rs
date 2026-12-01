@@ -1,11 +1,12 @@
-//! F5: a nézet (kinyitott ágak, kijelölés, görgetési pozíció) mentése újratöltés előtt és
-//! visszaállítása utána.
+//! F5: saves the view (expanded branches, selection, scroll position) before a reload and restores
+//! it afterwards.
 //!
-//! Az ordinal-útvonal törékeny (egy beszúrt kulcs mindent eltol), ezért szemantikus útvonalat
-//! mentünk: objektumtagnál a kulcsot (+ a régi ordinalt tippként), tömbelemnél az indexet.
-//! A visszaállítás progresszív: amíg az indexelő fut, csak a már indexelt részeken dönt
-//! („még nem elérhető” ≠ „törölték”); ami végleg eltűnt, annál a legközelebbi létező szülőnél áll meg.
-//! A felhasználó első görgetése / kattintása után a visszaállítás leáll — nem rángatjuk a nézetet.
+//! Ordinal paths are fragile (one inserted key shifts everything), so we store a semantic path:
+//! the key for object members (+ the old ordinal as a hint), the index for array elements.
+//! Restoring is progressive: while the indexer runs it only decides on already-indexed regions
+//! ("not available yet" ≠ "deleted"); for anything that is gone for good it stops at the nearest
+//! existing parent. After the user's first scroll / click the restore stops — we don't yank the
+//! view.
 
 use crate::doc::OpenDoc;
 use jv_core::bytes::ByteSource;
@@ -14,36 +15,36 @@ use jv_core::text::decode_string;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-/// Legfeljebb ennyi kinyitott ágat mentünk (pre-order sorrendben az első N-et).
+/// Save at most this many expanded branches (the first N in pre-order).
 pub const MAX_RESTORE_BRANCHES: usize = 300;
-/// Kulcs-összevetéshez ennyi bájtot dekódolunk.
+/// Number of bytes decoded for key comparison.
 const KEY_CAP: usize = 4096;
-/// Kulcs keresése először a régi ordinal ± ennyi környezetében…
+/// Look for a key first within ± this many of the old ordinal…
 const KEY_NEAR: u64 = 32;
-/// …majd az elejétől legfeljebb ennyi gyereken.
+/// …then from the start, over at most this many children.
 const KEY_SCAN_LIMIT: u64 = 4096;
-/// Indexelés közben legfeljebb ilyen gyakran próbálkozunk újra.
+/// While indexing, retry at most this often.
 const RETRY_EVERY: Duration = Duration::from_millis(150);
-/// Egy lépés időkerete (a UI-képkocka része).
+/// Time budget of one step (part of a UI frame).
 const STEP_BUDGET: Duration = Duration::from_millis(8);
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Seg {
-    /// Tömbelem, NDJSON-sor vagy top-level érték.
+    /// Array element, NDJSON line or top-level value.
     Index(u64),
-    /// Objektumtag: kulcs + a régi ordinal (tipp, duplikált kulcsnál ez dönt).
+    /// Object member: key + the old ordinal (a hint; decides between duplicate keys).
     Key { name: String, hint: u64 },
 }
 
 pub type SemPath = Vec<Seg>;
 
-/// Újratöltés előtt mentett nézet-állapot.
+/// View state saved before a reload.
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
-    /// Pre-order, ős-zárt lista.
+    /// Pre-order, ancestor-closed list.
     pub expanded: Vec<SemPath>,
     pub selected: Option<SemPath>,
-    /// A képernyő tetején lévő sor.
+    /// The row at the top of the screen.
     pub top: Option<SemPath>,
     pub frac: f32,
     pub visible_rows: u64,
@@ -59,7 +60,7 @@ struct ViewState {
 pub(crate) struct Restore {
     snap: Snapshot,
     next: usize,
-    /// Feloldott prefixek. Az index csak hozzáfűz, így ami egyszer feloldódott, az érvényes marad.
+    /// Resolved prefixes. The index is append-only, so anything resolved once stays valid.
     memo: HashMap<SemPath, Vec<u64>>,
     expect: Option<ViewState>,
     last_try: Option<Instant>,
@@ -68,7 +69,7 @@ pub(crate) struct Restore {
 
 enum Resolved {
     Full(Vec<u64>),
-    /// A leghosszabb még létező prefix; `pending`: a hiányzó rész még indexelés alatt állhat.
+    /// The longest still-existing prefix; `pending`: the missing part may still be under indexing.
     Partial {
         path: Vec<u64>,
         pending: bool,
@@ -81,7 +82,7 @@ fn key_name<S: ByteSource + ?Sized>(src: &S, k: u64) -> String {
 }
 
 impl OpenDoc {
-    /// A nézet mentése (gyors: kinyitott áganként ~1 gyerek-lekérdezés, memoizálva).
+    /// Saves the view (fast: ~1 child lookup per expanded branch, memoized).
     pub fn snapshot(&mut self) -> Snapshot {
         let mut memo: HashMap<Vec<u64>, Seg> = HashMap::new();
         let paths = self.rows.expanded_paths(MAX_RESTORE_BRANCHES);
@@ -131,12 +132,12 @@ impl OpenDoc {
         Some(out)
     }
 
-    /// Visszaállítás indítása (az első lépés azonnal lefut).
+    /// Starts the restore (the first step runs immediately).
     pub fn set_restore(&mut self, snap: Snapshot) {
         self.set_restore_budget(snap, STEP_BUDGET);
     }
 
-    /// Mint a [`Self::set_restore`], állítható lépés-időkerettel (tesztekhez).
+    /// Like [`Self::set_restore`], with a configurable step time budget (for tests).
     pub(crate) fn set_restore_budget(&mut self, snap: Snapshot, budget: Duration) {
         self.view.visible_rows = snap.visible_rows;
         self.restore = Some(Restore {
@@ -162,15 +163,16 @@ impl OpenDoc {
         }
     }
 
-    /// Végleges-e a csomópont gyereklistája (nem nőhet tovább az indexelés során)?
+    /// Is the node's child list final (can it no longer grow during indexing)?
     fn settled(&self, parent: NodeRef) -> bool {
         if !self.indexing() {
             return true;
         }
         match parent {
             NodeRef::Big(i) => self.ix().container(i).is_some_and(|c| !c.is_open()),
-            // Egy kis konténer < T bájt; ha a teljes lehetséges tartománya indexelt, már nem
-            // léphet elő naggyá, és a gyereklistája végleges.
+            // A small container is < T bytes; once its whole possible range is indexed it can no
+            // longer
+            // be promoted to big, and its child list is final.
             NodeRef::Small(s) => {
                 s.saturating_add(self.cfg.big_threshold) <= self.skel.indexed_until
             }
@@ -186,7 +188,7 @@ impl OpenDoc {
                 continue;
             }
             let Some(parent) = self.node_ref(&cur) else {
-                // Már nem konténer (pl. objektumból szám lett): végleges.
+                // No longer a container (e.g. an object became a number): final.
                 return Resolved::Partial {
                     path: cur,
                     pending: false,
@@ -208,8 +210,8 @@ impl OpenDoc {
         Resolved::Full(cur)
     }
 
-    /// Kulcs keresése: először a régi hely környékén (a tipikus eset: semmi vagy kevés tolódott),
-    /// aztán korlátosan az elejétől.
+    /// Key lookup: first around the old position (the typical case: nothing or little shifted),
+    /// then, bounded, from the start.
     fn find_key(&self, parent: NodeRef, n: u64, name: &str, hint: u64) -> Option<u64> {
         let doc = self.doc();
         let is = |c: &ChildInfo| c.key.is_some_and(|k| key_name(&self.src, k) == name);
@@ -241,13 +243,13 @@ impl OpenDoc {
         None
     }
 
-    /// Egy visszaállítási lépés (a `pump` hívja képkockánként). Időkeretes, és indexelés közben
-    /// ritkítva fut.
+    /// One restore step (called by `pump` every frame). Time-budgeted, and runs less often while
+    /// indexing.
     pub(crate) fn step_restore(&mut self) {
         let Some(mut r) = self.restore.take() else {
             return;
         };
-        // A felhasználó görgetett / kijelölt / ugrott: tőle már nem vesszük el a nézetet.
+        // The user scrolled / selected / jumped: we no longer take the view away from them.
         if r.expect.as_ref().is_some_and(|e| *e != self.view_state()) {
             return;
         }
@@ -260,7 +262,7 @@ impl OpenDoc {
         let t0 = Instant::now();
         let mut processed = 0usize;
         while let Some(sp) = r.snap.expanded.get(r.next).cloned() {
-            // Lépésenként legalább egy elem: nulla keretnél is halad.
+            // At least one item per step: makes progress even with a zero budget.
             if processed > 0 && t0.elapsed() > r.budget {
                 break;
             }
@@ -270,9 +272,9 @@ impl OpenDoc {
                     self.expand(&p);
                     r.next += 1;
                 }
-                // Még nem indexelt rész: a sorrend (szülő a gyerek előtt) miatt itt várunk.
+                // Not indexed yet: because of the ordering (parent before child) we wait here.
                 Resolved::Partial { pending: true, .. } => break,
-                // Végleg eltűnt: kihagyjuk.
+                // Gone for good: skip.
                 Resolved::Partial { pending: false, .. } => r.next += 1,
             }
         }
@@ -284,7 +286,7 @@ impl OpenDoc {
         }
     }
 
-    /// Kijelölés és görgetési pozíció. `true`, ha mindkettő véglegesen eldőlt.
+    /// Selection and scroll position. `true` if both are decided for good.
     fn apply_view(&mut self, r: &mut Restore) -> bool {
         let mut done = true;
         let mut sel_row = None;
@@ -295,7 +297,7 @@ impl OpenDoc {
                     done = false;
                     None
                 }
-                // A legközelebbi még létező szülő.
+                // The nearest still-existing parent.
                 Resolved::Partial { path, .. } => Some(path),
             };
             if let Some(p) = target {
@@ -323,7 +325,7 @@ impl OpenDoc {
             t = s.saturating_sub(vis / 2);
             frac = 0.0;
         }
-        // Ugyanaz a vágás, mint a `show_tree`-ben — különben az „felhasználói görgetésnek” látszana.
+        // Same clamping as in `show_tree` — otherwise it would look like a "user scroll".
         let max_top = self.rows.row_count().saturating_sub(vis);
         if t > max_top {
             t = max_top;

@@ -1,6 +1,7 @@
-//! Apró segédek: számformázás, memória-mérés, minimális PNG-író (a mérőmód képernyőképéhez).
+//! Small helpers: number formatting, memory measurement, a minimal PNG writer (for the measure-mode
+//! screenshot).
 
-/// Ezres tagolás szóközzel: 1204331 → "1 204 331".
+/// Thousands grouping with spaces: 1204331 → "1 204 331".
 pub fn group(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
@@ -29,7 +30,8 @@ pub fn human_bytes(b: u64) -> String {
     }
 }
 
-/// (fizikai = RSS / Windows working set, privát = Linux/macOS virtuális, Windows pagefile/commit) bájtban.
+/// `(physical, private)` in bytes: physical = RSS / Windows working set, private = virtual size on
+/// Linux/macOS, pagefile/commit on Windows.
 pub fn memory() -> Option<(u64, u64)> {
     memory_stats::memory_stats().map(|m| (m.physical_mem as u64, m.virtual_mem as u64))
 }
@@ -62,7 +64,7 @@ fn adler32(data: &[u8]) -> u32 {
     (b << 16) | a
 }
 
-/// RGBA kép PNG-be, tömörítés nélküli („stored”) deflate blokkokkal — függőség nélkül.
+/// Encodes RGBA as PNG using uncompressed ("stored") deflate blocks — no dependencies.
 pub fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     let stride = width as usize * 4;
     let mut raw = Vec::with_capacity((stride + 1) * height as usize);

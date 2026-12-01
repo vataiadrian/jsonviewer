@@ -1,10 +1,10 @@
-//! Olcsó külső változásfigyelés (F5): `metadata()` (méret + módosítási idő), csak fókuszban.
+//! Cheap external change detection (F5): `metadata()` (size + mtime), only while focused.
 //!
-//! Szándékosan NINCS automatikus újraindexelés és nincs fájlrendszer-értesítő (inotify / RDCW):
-//! egy félig kiírt mentést nem olvasunk be magunktól, egy folyamatosan írt log pedig nem pörgeti
-//! a CPU-t. Az ellenőrzést egy alvó szál végzi ([`FileWatch`]): fókuszban 1,5 s-onként egyetlen
-//! `metadata()` hívás, és CSAK változáskor ébreszti a felületet — változás nélkül egyetlen
-//! képkocka sem rajzolódik újra. Fókusz nélkül a szál a condvaron alszik (0% CPU).
+//! Deliberately NO automatic reindexing and no filesystem notifications (inotify / RDCW):
+//! we never read a half-written save on our own, and a continuously written log does not spin
+//! the CPU. The check runs on a sleeping thread ([`FileWatch`]): while focused, a single
+//! `metadata()` call every 1.5 s, and it wakes the UI ONLY on change — without a change not a
+//! single frame is redrawn. Without focus the thread sleeps on the condvar (0% CPU).
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -13,11 +13,11 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
-/// Fókuszban ennyi időnként nézünk rá a fájlra.
+/// Check interval while focused.
 pub const WATCH_INTERVAL: Duration = Duration::from_millis(1500);
 
-/// A fájl „ujjlenyomata”. Ismert korlát: ugyanakkora méretű átírást az időbélyeg felbontásán belül
-/// (NTFS: 100 ns, ext4: 1 ns, FAT: 2 s) nem lát.
+/// The file's "fingerprint". Known limitation: a same-size rewrite within the timestamp resolution
+/// (NTFS: 100 ns, ext4: 1 ns, FAT: 2 s) goes unnoticed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileStamp {
     pub len: u64,
@@ -38,13 +38,13 @@ impl FileStamp {
 pub enum FileState {
     Unchanged,
     Modified(FileStamp),
-    /// Törölték vagy átnevezték.
+    /// Deleted or renamed.
     Missing,
-    /// Más I/O hiba (pl. zárolva, törlés folyamatban).
+    /// Other I/O error (e.g. locked, deletion in progress).
     Unreadable(String),
 }
 
-/// A lemezen lévő fájl összevetése a megnyitáskori állapottal.
+/// Compares the file on disk with its state at open time.
 pub fn compare(path: &Path, base: &FileStamp) -> FileState {
     match FileStamp::of(path) {
         Ok(s) if s == *base => FileState::Unchanged,
@@ -54,8 +54,8 @@ pub fn compare(path: &Path, base: &FileStamp) -> FileState {
     }
 }
 
-/// Mikor kell ránézni a fájlra: fókusz megszerzésekor azonnal, fókuszban `interval`-onként,
-/// fókusz nélkül soha.
+/// When to check the file: immediately on gaining focus, every `interval` while focused,
+/// never without focus.
 #[derive(Debug)]
 pub struct Watcher {
     interval: Duration,
@@ -72,12 +72,12 @@ impl Watcher {
         }
     }
 
-    /// Megnyitás után: a következő ellenőrzés egy teljes intervallum múlva.
+    /// After opening: the next check is one full interval later.
     pub fn reset(&mut self, now: Instant) {
         self.last = Some(now);
     }
 
-    /// Mennyi idő van hátra a következő esedékes ellenőrzésig (fókuszban).
+    /// Time left until the next due check (while focused).
     pub fn remaining(&self, now: Instant) -> Duration {
         self.last.map_or(Duration::ZERO, |t| {
             self.interval
@@ -85,7 +85,7 @@ impl Watcher {
         })
     }
 
-    /// `true`, ha most kell ellenőrizni.
+    /// `true` if a check is due now.
     pub fn due(&mut self, focused: bool, now: Instant) -> bool {
         let gained = focused && !self.was_focused;
         self.was_focused = focused;
@@ -106,7 +106,7 @@ impl Watcher {
 #[derive(Default)]
 struct Ctl {
     target: Option<(PathBuf, FileStamp)>,
-    /// Megnyitásonként nő: a régi fájlra vonatkozó eredmény nem keveredik az újjal.
+    /// Incremented on every open: a result for the old file never mixes with the new one.
     generation: u64,
     focused: bool,
     quit: bool,
@@ -115,18 +115,18 @@ struct Ctl {
 
 type Shared = Arc<(Mutex<Ctl>, Condvar)>;
 
-/// Háttérszálas változásfigyelő. A UI képkockánként közli a fókuszt ([`Self::set_focused`]),
-/// és átveszi a változást ([`Self::take`]); a szál csak változáskor hívja a `wake`-et.
+/// Background-thread change watcher. The UI reports focus every frame ([`Self::set_focused`])
+/// and picks up changes ([`Self::take`]); the thread calls `wake` only on change.
 pub struct FileWatch {
     shared: Shared,
-    /// Csak tesztek olvassák (a szál írja).
+    /// Read only by tests (written by the thread).
     #[cfg_attr(not(test), allow(dead_code))]
     checks: Arc<AtomicU64>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl FileWatch {
-    /// Ha a szál nem indítható, a figyelés egyszerűen kikapcsol (az F5 továbbra is működik).
+    /// If the thread cannot be spawned, watching is simply disabled (F5 still works).
     pub fn spawn(interval: Duration, wake: impl Fn() + Send + 'static) -> Self {
         let shared: Shared = Arc::new((Mutex::new(Ctl::default()), Condvar::new()));
         let checks = Arc::new(AtomicU64::new(0));
@@ -151,7 +151,7 @@ impl FileWatch {
         }
     }
 
-    /// Új fájl figyelése (a megnyitáskori ujjlenyomathoz képest).
+    /// Watches a new file (relative to its fingerprint at open time).
     pub fn watch(&self, path: PathBuf, stamp: FileStamp) {
         self.with(|c| {
             c.target = Some((path, stamp));
@@ -170,7 +170,7 @@ impl FileWatch {
         });
     }
 
-    /// Képkockánként hívható: csak változáskor ébreszti a szálat.
+    /// Safe to call every frame: wakes the thread only on change.
     pub fn set_focused(&self, focused: bool) {
         self.with(|c| {
             let changed = c.focused != focused;
@@ -179,7 +179,7 @@ impl FileWatch {
         });
     }
 
-    /// Az aktuális fájl legutóbbi állapotváltozása (egyszer adja vissza).
+    /// The latest state change of the current file (returned once).
     pub fn take(&self) -> Option<FileState> {
         let (lock, _) = &*self.shared;
         let mut c = lock.lock().ok()?;
@@ -190,7 +190,7 @@ impl FileWatch {
         }
     }
 
-    /// Eddig elvégzett `metadata()` hívások.
+    /// Number of `metadata()` calls made so far.
     #[cfg(test)]
     pub fn checks(&self) -> u64 {
         self.checks.load(Ordering::Relaxed)
@@ -215,7 +215,7 @@ fn watch_loop(shared: &Shared, interval: Duration, checks: &AtomicU64, wake: &dy
     let mut seen_gen = 0u64;
     let mut reported = FileState::Unchanged;
     loop {
-        // Várakozás, amíg esedékes nem lesz egy ellenőrzés (fókusz nélkül: határozatlan ideig).
+        // Wait until a check is due (without focus: indefinitely).
         let (path, stamp, generation) = {
             let Ok(mut c) = lock.lock() else { return };
             loop {
@@ -247,7 +247,7 @@ fn watch_loop(shared: &Shared, interval: Duration, checks: &AtomicU64, wake: &dy
                 };
             }
         };
-        // A `metadata()` a zár NÉLKÜL fut (egy lassú hálózati meghajtó se fogja meg a UI-t).
+        // `metadata()` runs WITHOUT the lock (so even a slow network drive cannot stall the UI).
         checks.fetch_add(1, Ordering::Relaxed);
         let st = compare(&path, &stamp);
         if st != reported {
@@ -280,7 +280,7 @@ mod tests {
         let base = FileStamp::of(&p).unwrap();
         assert_eq!(compare(&p, &base), FileState::Unchanged);
 
-        // Hozzáfűzés: a méret változik.
+        // Append: the size changes.
         std::fs::OpenOptions::new()
             .append(true)
             .open(&p)
@@ -289,7 +289,7 @@ mod tests {
             .unwrap();
         assert!(matches!(compare(&p, &base), FileState::Modified(s) if s.len == base.len + 1));
 
-        // Azonos méretű átírás: csak az időbélyeg különbözik (determinisztikusan beállítva).
+        // Same-size rewrite: only the timestamp differs (set deterministically).
         std::fs::write(&p, "{\"a\":2}").unwrap();
         let f = std::fs::File::options().write(true).open(&p).unwrap();
         let t = base.modified.unwrap() + Duration::from_secs(7);
@@ -303,14 +303,14 @@ mod tests {
             other => panic!("{other:?}"),
         }
 
-        // Törlés / átnevezés.
+        // Delete / rename.
         let moved = tmp("w-moved.json");
         std::fs::rename(&p, &moved).unwrap();
         assert_eq!(compare(&p, &base), FileState::Missing);
         std::fs::remove_file(&moved).unwrap();
         assert_eq!(compare(&p, &base), FileState::Missing);
 
-        // Újra létrejön.
+        // Recreated.
         std::fs::write(&p, "{\"a\":1}").unwrap();
         assert!(matches!(
             compare(&p, &base),
@@ -340,17 +340,17 @@ mod tests {
         });
         w.watch(p.clone(), FileStamp::of(&p).unwrap());
 
-        // Fókusz nélkül: egyetlen metadata() hívás sincs.
+        // Without focus: not a single metadata() call.
         std::thread::sleep(Duration::from_millis(150));
         assert_eq!(w.checks(), 0);
 
-        // Fókuszban: ellenőriz, de változás nélkül NEM ébreszti a UI-t.
+        // Focused: checks, but does NOT wake the UI without a change.
         w.set_focused(true);
         assert!(wait_for(|| (w.checks() >= 4).then_some(())).is_some());
         assert_eq!(wakes.load(Ordering::Relaxed), 0);
         assert_eq!(w.take(), None);
 
-        // Változás: pontosan egy ébresztés, akárhány ellenőrzés jön utána.
+        // Change: exactly one wake-up, no matter how many checks follow.
         std::fs::write(&p, "{\"a\":12}").unwrap();
         let st = wait_for(|| w.take()).unwrap();
         assert!(matches!(st, FileState::Modified(s) if s.len == 8));
@@ -358,18 +358,18 @@ mod tests {
         assert!(wait_for(|| (w.checks() >= c + 4).then_some(())).is_some());
         assert_eq!(wakes.load(Ordering::Relaxed), 1);
 
-        // Új megnyitás (új generáció): a régi eredmény nem szivárog át.
+        // New open (new generation): the old result does not leak through.
         w.watch(p.clone(), FileStamp::of(&p).unwrap());
         assert_eq!(w.take(), None);
 
-        // Fókuszvesztés: a szál elalszik.
+        // Focus lost: the thread goes to sleep.
         w.set_focused(false);
         std::thread::sleep(Duration::from_millis(60));
         let c = w.checks();
         std::thread::sleep(Duration::from_millis(150));
         assert_eq!(w.checks(), c);
 
-        // Drop: a szál azonnal kilép (nem lóg a join).
+        // Drop: the thread exits immediately (join does not hang).
         let t = Instant::now();
         drop(w);
         assert!(t.elapsed() < Duration::from_millis(500));
@@ -381,17 +381,17 @@ mod tests {
         let ms = |n| t0 + Duration::from_millis(n);
         let mut w = Watcher::new(WATCH_INTERVAL);
         w.reset(t0);
-        // Háttérben soha.
+        // Never in the background.
         assert!(!w.due(false, ms(0)));
         assert!(!w.due(false, ms(60_000)));
-        // Fókusz megszerzése: azonnal.
+        // On gaining focus: immediately.
         assert!(w.due(true, ms(60_001)));
-        // Fókuszban: csak intervallumonként.
+        // While focused: only once per interval.
         assert!(!w.due(true, ms(60_100)));
         assert!(!w.due(true, ms(61_400)));
         assert!(w.due(true, ms(61_501)));
         assert!(!w.due(true, ms(62_000)));
-        // Fókuszvesztés, majd visszaszerzés: újra azonnal.
+        // Focus lost, then regained: immediately again.
         assert!(!w.due(false, ms(62_100)));
         assert!(w.due(true, ms(62_200)));
     }

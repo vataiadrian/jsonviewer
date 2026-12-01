@@ -1,8 +1,8 @@
-//! Nyers szekvenciális olvasási sebesség adott kérésmérettel (a pipeline nélkül), ugyanazokkal a
-//! megnyitási flagekkel, mint az indexelő. HDD-n a kérésméret hatásának mérésére.
+//! Raw sequential read speed at a given request size (without the pipeline), with the same open
+//! flags as the indexer. For measuring the effect of request size on HDDs.
 //!
 //! ```text
-//! cargo run --release -p jv-core --example diskread -- FÁJL OFFSET_MiB HOSSZ_MiB KÉRÉS_KiB
+//! cargo run --release -p jv-core --example diskread -- FILE OFFSET_MiB LEN_MiB REQUEST_KiB
 //! ```
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 

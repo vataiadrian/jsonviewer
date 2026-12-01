@@ -1,43 +1,43 @@
-//! Szerkezeti folt: minden, amiben a logikai szerkezet eltér a Skeletontól — gyerekszám-delták,
-//! extra checkpointok, overlay-konténerek, és (E2) a helyben véglegesített, de a memóriabeli
-//! Skeleton szerint még régi tartalmú tartományok (EDITING-PLAN §3, ARCHITECTURE §15–16).
-//! A Skeletonba semmi nem íródik.
+//! Structural patch: everything in which the logical structure differs from the Skeleton:
+//! child-count deltas, extra checkpoints, overlay containers, and (E2) ranges committed in place
+//! whose content is still the old one per the in-memory Skeleton (EDITING-PLAN §3,
+//! ARCHITECTURE §15–16). Nothing is written into the Skeleton.
 //!
-//! Gyerek-delta szabály: egy `delta` a konténer azon gyerekeire hat, amelyek logikai kezdete
-//! `> pos` (beszúrás, nem inkluzív) illetve `>= pos` (törlés, inkluzív). Így a `D(p)` minden
-//! élő gyerekre pontosan a „korábbi logikai testvérek száma − eredeti ordinális”.
+//! Child-delta rule: a `delta` affects the container's children whose logical start is `> pos`
+//! (insert, non-inclusive) or `>= pos` (delete, inclusive). Thus for every live child `D(p)` is
+//! exactly "number of preceding logical siblings − original ordinal".
 //!
-//! **Függő és véglegesített rész (E2).** A helyben a .json-ba írt szerkesztések tényei a
-//! `committed_*` / `frozen` vektorokba kerülnek: a memóriabeli (régi) Skeletonhoz még kellenek,
-//! de a sidecarba nem — újranyitáskor a friss index már tartalmazza őket. A függő tényeket a
-//! véglegesítéskor *normalizáljuk*: az extra checkpointok és az overlay-k bázisa elnyeli a
-//! véglegesített deltákat, ezért rájuk a `D_függő`, a Skeleton checkpointjaira a `D_összes` hat.
+//! **Pending and committed parts (E2).** Facts of edits written in place into the .json move
+//! into the `committed_*` / `frozen` vectors: the in-memory (old) Skeleton still needs them, the
+//! sidecar does not, since after a reopen the fresh index already contains them. Pending facts
+//! are *normalized* at commit time: the base of extra checkpoints and overlays absorbs the
+//! committed deltas, so `D_pending` applies to them and `D_total` to the Skeleton's checkpoints.
 
 use super::pieces::{Anchor, PieceTable};
 use crate::index::ContainerKind;
 use std::collections::HashMap;
 
-/// Konténer-azonosító. Az alap-konténert a KEZDŐOFFSETJE azonosítja (nem a Skeleton-beli
-/// indexe), így a tény egy újraindexelés után is ugyanarra a konténerre mutat.
+/// Container id. A base container is identified by its START OFFSET (not its Skeleton index),
+/// so a fact still points at the same container after a reindex.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ContainerId {
-    /// A virtuális gyökér.
+    /// The virtual root.
     Root,
-    /// Skeleton-beli nagy konténer az eredeti kezdőoffsetjén.
+    /// Big container of the Skeleton, at its original start offset.
     Base(u64),
-    /// Függő overlay (index a `StructPatch::overlays`-ben).
+    /// Pending overlay (index into `StructPatch::overlays`).
     Overlay(u32),
-    /// Véglegesített overlay (index a `StructPatch::frozen`-ben) — csak a munkamenetben él.
+    /// Committed overlay (index into `StructPatch::frozen`); lives only for the session.
     Frozen(u32),
 }
 
-/// A [`crate::nav::NodeRef::Big`]-ben: overlay = `OVERLAY_BIT | k`, véglegesített overlay =
-/// `OVERLAY_BIT | FROZEN_BIT | k`. Az alap-indexek ennél kisebbek.
+/// In [`crate::nav::NodeRef::Big`]: overlay = `OVERLAY_BIT | k`, committed overlay =
+/// `OVERLAY_BIT | FROZEN_BIT | k`. Base indices are smaller than this.
 pub const OVERLAY_BIT: u32 = 0x8000_0000;
 pub const FROZEN_BIT: u32 = 0x4000_0000;
 
 impl ContainerId {
-    /// Overlay-azonosító a `NodeRef::Big` kódolásából (alap-indexnél `None`).
+    /// Overlay id from the `NodeRef::Big` encoding (`None` for a base index).
     pub fn overlay_of(v: u32) -> Option<Self> {
         if v & OVERLAY_BIT == 0 {
             return None;
@@ -49,7 +49,7 @@ impl ContainerId {
         })
     }
 
-    /// Overlay `NodeRef::Big`-kódja.
+    /// `NodeRef::Big` code of an overlay.
     pub fn overlay_code(self) -> Option<u32> {
         match self {
             Self::Overlay(k) => Some(k | OVERLAY_BIT),
@@ -62,15 +62,15 @@ impl ContainerId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChildDelta {
     pub container: ContainerId,
-    /// Mindig élő anchor (ha egy későbbi szerkesztés kiveszi, átkötjük — lásd `EditMap`).
+    /// Always-live anchor (if a later edit removes it, it is re-bound; see `EditMap`).
     pub at: Anchor,
     pub inclusive: bool,
     pub delta: i64,
 }
 
-/// Szerkesztéskor felvett checkpoint (a szerkesztett / beszúrt gyerekre és a következő testvérre),
-/// hogy a C-szabály a módosított környezetben is teljesüljön. Logikai ordinálisa
-/// `base_ordinal + D_függő(pos)` (véglegesített extránál `D_összes`).
+/// Checkpoint recorded at edit time (on the edited / inserted child and the next sibling) so
+/// the C rule holds in the modified neighbourhood too. Its logical ordinal is
+/// `base_ordinal + D_pending(pos)` (`D_total` for a committed extra).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExtraCheckpoint {
     pub container: ContainerId,
@@ -78,19 +78,19 @@ pub struct ExtraCheckpoint {
     pub base_ordinal: i64,
 }
 
-/// Előléptetett kis konténer vagy nagy beillesztés mini-indexe.
+/// Mini-index of a promoted small container or a big insertion.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OverlayContainer {
     pub start: Anchor,
-    /// A záró zárójel (a logikai vég = `logical(last) + 1`).
+    /// The closing bracket (logical end = `logical(last) + 1`).
     pub last: Anchor,
     pub kind: ContainerKind,
     pub child_count: u64,
-    /// (gyerek eleje, ordinális a létrehozáskor) — kicsi (≤ span / C), lineárisan keresve.
+    /// (child start, ordinal at creation): small (≤ span / C), searched linearly.
     pub checkpoints: Vec<(Anchor, u64)>,
 }
 
-/// Egy delta-halmaz feloldva: pozíció szerint rendezve, prefix-összeggel.
+/// A resolved delta set: sorted by position, with prefix sums.
 #[derive(Clone, Debug, Default)]
 pub struct Deltas {
     pos: Vec<u64>,
@@ -117,14 +117,14 @@ impl Deltas {
         r
     }
 
-    /// Csak a `p` ELŐTTI deltákat számolja (a `p`-n lévőket nem) — kivett checkpoint kulcsához:
-    /// így a halott és élő checkpointok kulcsa együtt is monoton marad.
+    /// Counts only the deltas BEFORE `p` (not those at `p`); used for a removed checkpoint's key,
+    /// so dead and live checkpoint keys stay monotonic together.
     pub fn d_strict(&self, p: u64) -> i64 {
         let i = self.pos.partition_point(|&x| x < p);
         self.prefix.get(i).copied().unwrap_or(self.total)
     }
 
-    /// `D(p)`: a `p`-n kezdődő gyerek ordinálisának eltolása.
+    /// `D(p)`: ordinal shift of the child starting at `p`.
     pub fn d(&self, p: u64) -> i64 {
         let i = self.pos.partition_point(|&x| x < p);
         let mut acc = self.prefix.get(i).copied().unwrap_or(self.total);
@@ -139,14 +139,14 @@ impl Deltas {
     }
 }
 
-/// Egy konténer feloldott (aktuális verzióra érvényes) foltja.
+/// The resolved patch of one container (valid for the current version).
 #[derive(Clone, Debug, Default)]
 pub struct Res {
-    /// Csak a függő delták (extra checkpointok, függő overlay-k).
+    /// Pending deltas only (extra checkpoints, pending overlays).
     pub pend: Deltas,
-    /// Függő + véglegesített delták (a Skeleton checkpointjai és gyerekszáma).
+    /// Pending + committed deltas (the Skeleton's checkpoints and child count).
     pub all: Deltas,
-    /// (logikai pozíció, logikai ordinális), pozíció szerint rendezve.
+    /// (logical position, logical ordinal), sorted by position.
     pub extras: Vec<(u64, u64)>,
 }
 
@@ -158,24 +158,24 @@ pub struct StructPatch {
     pub committed_deltas: Vec<ChildDelta>,
     pub committed_extras: Vec<ExtraCheckpoint>,
     pub frozen: Vec<OverlayContainer>,
-    /// Véglegesítési „korszakok” (E2/E3): mely eredeti tartományokat írtuk felül (ott a
-    /// memóriabeli Skeleton érvénytelen), és mely bájtok csúsztak el (B osztály). A Skeleton
-    /// offsetjei korszakonként, sorrendben fordítódnak a mai fizikai helyre.
+    /// Commit "epochs" (E2/E3): which original ranges were overwritten (the in-memory Skeleton is
+    /// invalid there) and which bytes shifted (class B). Skeleton offsets are translated to their
+    /// current physical position epoch by epoch, in order.
     pub epochs: Vec<Epoch>,
     per: HashMap<ContainerId, Res>,
-    /// Élő overlay-k logikai kezdet szerint.
+    /// Live overlays by logical start.
     overlay_starts: Vec<(u64, ContainerId)>,
 }
 
-/// Egy B osztályú régió-újraírás (E3): a régi `[b, r1)` bájtjai közül a `stolen` (whitespace)
-/// kiesett, a többi `delta − (előttük ellopottak)`-tal jobbra csúszott; a `[a, b + delta)` új
-/// tartalom (a beszúrt érték).
+/// A class B region rewrite (E3): of the old `[b, r1)` bytes the `stolen` (whitespace) ones
+/// dropped out, the rest shifted right by `delta − (stolen before them)`; `[a, b + delta)` is
+/// new content (the inserted value).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Reloc {
     pub a: u64,
     pub b: u64,
     pub r1: u64,
-    /// Ellopott régi offsetek, rendezve.
+    /// Stolen old offsets, sorted.
     pub stolen: Vec<u64>,
 }
 
@@ -212,9 +212,9 @@ impl Reloc {
             return Some(p);
         }
         if p < self.b + self.delta() {
-            return None; // az új tartalom (nem Skeleton-bájt)
+            return None; // new content (not a Skeleton byte)
         }
-        // A `shifted` szigorúan monoton a nem ellopott bájtokon: bináris keresés.
+        // `shifted` is strictly monotonic over non-stolen bytes: binary search.
         let (mut lo, mut hi) = (self.b, self.r1);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
@@ -224,7 +224,7 @@ impl Reloc {
                 hi = mid;
             }
         }
-        // Egy ellopott bájt ugyanoda képeződne, mint az utána következő megmaradt.
+        // A stolen byte would map to the same place as the next surviving one.
         while lo < self.r1 && self.stolen.binary_search(&lo).is_ok() {
             lo += 1;
         }
@@ -232,7 +232,7 @@ impl Reloc {
     }
 }
 
-/// Egy véglegesítés: a felülírt tartományok (a korszak ELŐTTI koordinátákban) és a régiók.
+/// One commit: the overwritten ranges (in coordinates BEFORE the epoch) and the regions.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Epoch {
     pub stale: Vec<(u64, u64)>,
@@ -287,7 +287,7 @@ impl StructPatch {
             && self.epochs.is_empty()
     }
 
-    /// Van-e függő (a sidecarba tartozó) tény.
+    /// Whether there is a pending fact (one that belongs in the sidecar).
     pub fn has_pending(&self) -> bool {
         !(self.deltas.is_empty() && self.extras.is_empty() && self.overlays.is_empty())
     }
@@ -309,7 +309,7 @@ impl StructPatch {
         self.overlay_starts.get(i).map(|e| e.1)
     }
 
-    /// Egy véglegesítés korszaka (felülírt tartományok + elcsúszott régiók).
+    /// Epoch of one commit (overwritten ranges + shifted regions).
     pub fn push_epoch(&mut self, mut stale: Vec<(u64, u64)>, relocs: Vec<Reloc>) {
         stale.retain(|r| r.0 < r.1);
         stale.sort_unstable();
@@ -319,8 +319,8 @@ impl StructPatch {
         self.epochs.push(Epoch { stale, relocs });
     }
 
-    /// Skeleton-offset → mai fizikai offset; `None`, ha a Skeleton bejegyzése ott érvénytelen
-    /// (a tartalmát felülírtuk, vagy ellopott whitespace-re mutatna).
+    /// Skeleton offset → current physical offset; `None` if the Skeleton entry is invalid there
+    /// (its content was overwritten, or it would point at stolen whitespace).
     pub fn skel_fwd(&self, mut o: u64) -> Option<u64> {
         for e in &self.epochs {
             if e.is_stale(o) {
@@ -331,8 +331,7 @@ impl StructPatch {
         Some(o)
     }
 
-    /// Mint a [`Self::skel_fwd`], de érvénytelenségtől függetlenül (monoton kulcs halott
-    /// checkpointokhoz).
+    /// Like [`Self::skel_fwd`], but regardless of validity (monotonic key for dead checkpoints).
     pub fn skel_fwd_floor(&self, mut o: u64) -> u64 {
         for e in &self.epochs {
             o = e.fwd_floor(o);
@@ -340,7 +339,7 @@ impl StructPatch {
         o
     }
 
-    /// Mai fizikai offset → Skeleton-offset (ha ott a Skeleton egy érvényes bájtja áll).
+    /// Current physical offset → Skeleton offset (if a valid Skeleton byte sits there).
     pub fn skel_inv(&self, mut p: u64) -> Option<u64> {
         for e in self.epochs.iter().rev() {
             p = e.inv(p)?;
@@ -351,7 +350,7 @@ impl StructPatch {
         Some(p)
     }
 
-    /// A feloldott nézet újraszámolása (minden szerkesztés / undo / redo után; O(E log P)).
+    /// Recompute the resolved view (after every edit / undo / redo; O(E log P)).
     pub fn resolve(&mut self, pieces: &PieceTable) {
         let mut pend: HashMap<ContainerId, Vec<(u64, bool, i64)>> = HashMap::new();
         let mut all: HashMap<ContainerId, Vec<(u64, bool, i64)>> = HashMap::new();
@@ -408,8 +407,8 @@ impl StructPatch {
                 .filter_map(|(i, o)| Some((pieces.logical(o.start)?, f(u32::try_from(i).ok()?))))
                 .collect()
         };
-        // Azonos kezdetnél a függő (és azon belül a legújabb) overlay nyer: egy befagyott
-        // vagy régebbi overlay-t egy későbbi újraindexelés felülír.
+        // At the same start the pending (and among those the newest) overlay wins: a frozen or
+        // older overlay is superseded by a later reindex.
         let mut starts = ov(&self.frozen, ContainerId::Frozen);
         starts.extend(ov(&self.overlays, ContainerId::Overlay));
         starts.sort_by_key(|e| e.0);
@@ -423,7 +422,7 @@ impl StructPatch {
         self.overlay_starts = dedup;
     }
 
-    /// `D_összes(p)` — a Skeleton checkpointjaira és gyerekszámára.
+    /// `D_total(p)`: for the Skeleton's checkpoints and child count.
     pub fn d_all(&self, id: ContainerId, p: u64) -> i64 {
         self.per.get(&id).map_or(0, |r| r.all.d(p))
     }
@@ -436,13 +435,13 @@ impl StructPatch {
         self.per.get(&id).map_or(0, |r| r.all.total)
     }
 
-    /// `D_függő(p)` — a függő extra checkpointokra és overlay-kre.
+    /// `D_pending(p)`: for pending extra checkpoints and overlays.
     pub fn d_pend(&self, id: ContainerId, p: u64) -> i64 {
         self.per.get(&id).map_or(0, |r| r.pend.d(p))
     }
 
-    /// Az overlay saját checkpointjaira / gyerekszámára ható D: függő overlay-nél a függő,
-    /// véglegesítettnél (`frozen`) az összes delta. `key`: a tények kulcsa.
+    /// D for the overlay's own checkpoints / child count: the pending deltas for a pending
+    /// overlay, all deltas for a committed (`frozen`) one. `key`: the facts' key.
     pub fn d_overlay(&self, key: ContainerId, frozen: bool, p: u64) -> i64 {
         if frozen {
             self.d_all(key, p)
@@ -457,9 +456,9 @@ impl StructPatch {
             .map_or(0, |r| if frozen { r.all.total } else { r.pend.total })
     }
 
-    /// Egy véglegesített overlay TÉNY-kulcsa: a kezdőoffsetje (`Base(o)`) — újranyitáskor a friss
-    /// index natív nagy konténere pontosan ott lesz, így a rá vonatkozó függő tények a sidecarban
-    /// is érvényesek. (Ha a kezdete nem eredeti bájt — nem fordulhat elő —, `Frozen(k)`.)
+    /// FACT key of a committed overlay: its start offset (`Base(o)`). After a reopen the fresh
+    /// index's native big container sits exactly there, so pending facts about it stay valid in the
+    /// sidecar too. (If its start is not an original byte, which cannot happen, `Frozen(k)`.)
     pub fn frozen_key(&self, k: u32) -> ContainerId {
         match self.frozen.get(k as usize).map(|o| o.start) {
             Some(Anchor::Orig(o)) => ContainerId::Base(o),
@@ -512,9 +511,9 @@ mod tests {
     #[test]
     fn epochs_translate_skeleton_offsets() {
         let mut p = StructPatch::default();
-        // 1. korszak: [10, 20) felülírva.
+        // Epoch 1: [10, 20) overwritten.
         p.push_epoch(vec![(10, 20)], Vec::new());
-        // 2. korszak: [30, 32) helyére 4 bájt, a [32, 40) régióból a 34 és 36 ellopva.
+        // Epoch 2: 4 bytes replace [30, 32); 34 and 36 stolen from the [32, 40) region.
         p.push_epoch(
             vec![(30, 32)],
             vec![Reloc {

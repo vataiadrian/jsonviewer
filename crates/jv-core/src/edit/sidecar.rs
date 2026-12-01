@@ -1,9 +1,9 @@
-//! `.jvedit` sidecar: CRC-védett, append-only napló a nem véglegesített szerkesztésekről
-//! (EDITING-PLAN §5). Az eredeti .json-hoz nem nyúl; áramkimaradáskor legfeljebb az utolsó,
-//! nem flush-ölt rekord vész el.
+//! `.jvedit` sidecar: CRC-protected, append-only journal of uncommitted edits (EDITING-PLAN §5).
+//! It never touches the original .json; on power loss at most the last, unflushed record is
+//! lost.
 //!
-//! Elrendezés: két 4 KiB-os fejléc-slot (A/B; a nagyobb `seq`-ű érvényes számít), a rekordok a
-//! 8192. bájttól: `[u32 len][u8 kind][payload][u32 crc32(kind ‖ payload)]`.
+//! Layout: two 4 KiB header slots (A/B; the one with the higher `seq` counts as valid), records
+//! from byte 8192: `[u32 len][u8 kind][payload][u32 crc32(kind ‖ payload)]`.
 
 use super::inplace::{Block, Intent};
 use super::map::{EditMap, RowSplice, Snapshot, Txn};
@@ -18,14 +18,14 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 pub const MAGIC: [u8; 8] = *b"JVEDIT\0\x1A";
-/// 2: a konténer-azonosító az alap-konténer kezdőoffsetje (E2) — az 1-es (E1) sidecar indexet
-/// tárolt, ami egy helyben írás utáni újraindexelést nem élne túl.
+/// 2: the container id is the base container's start offset (E2). Version 1 (E1) stored the
+/// index, which would not survive the reindex after an in-place write.
 pub const VERSION: u16 = 2;
 const SLOT: usize = 4096;
 const RECORDS_AT: u64 = 2 * SLOT as u64;
 pub const SAMPLES: usize = 64;
 const SAMPLE_LEN: usize = 4096;
-/// Egy rekord felső korlátja (egy 16 MiB-os vázlat + tartalék).
+/// Upper limit for one record (a 16 MiB draft + headroom).
 const MAX_RECORD: u32 = 64 * 1024 * 1024;
 
 const K_ADD: u8 = 1;
@@ -38,7 +38,7 @@ const K_SHIFT: u8 = 20;
 const K_STEP: u8 = 21;
 const K_REPLACE: u8 = 22;
 
-/// Az alapfájl azonosítója: méret + mtime + kötet/fájl-azonosító + 64 tartalmi minta CRC-je.
+/// Identity of the base file: size + mtime + volume/file id + CRC of 64 content samples.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fingerprint {
     pub len: u64,
@@ -60,8 +60,8 @@ fn file_id(f: &File) -> (u64, [u8; 16]) {
             Identifier: [0; 16],
         },
     };
-    // SAFETY: érvényes, nyitott handle és egy megfelelő méretű, írható FILE_ID_INFO puffer;
-    // a hívás csak ebbe a pufferbe ír. Hiba esetén (pl. hálózati meghajtó) nullák maradnak.
+    // SAFETY: valid, open handle and a writable FILE_ID_INFO buffer of the right size; the call
+    // writes only into that buffer. On failure (e.g. network drive) it stays zeroed.
     let ok = unsafe {
         GetFileInformationByHandleEx(
             f.as_raw_handle(),
@@ -106,8 +106,8 @@ fn read_at(f: &File, buf: &mut [u8], off: u64) -> io::Result<usize> {
 }
 
 impl Fingerprint {
-    /// Csak metaadat (méret, mtime, kötet/fájl-azonosító), tartalmi minták nélkül — a sidecar
-    /// tartalék helyének kereséséhez; a megnyitási utat nem lassítja.
+    /// Metadata only (size, mtime, volume/file id), without content samples: for locating the
+    /// sidecar's fallback location without slowing down the open path.
     pub fn quick(f: &File) -> io::Result<Self> {
         let m = f.metadata()?;
         let mtime_ns = m
@@ -125,7 +125,7 @@ impl Fingerprint {
         })
     }
 
-    /// Teljes ujjlenyomat: + 64 db 4 KiB-os tartalmi minta CRC32-je.
+    /// Full fingerprint: + CRC32 of 64 content samples of 4 KiB each.
     pub fn of(f: &File) -> io::Result<Self> {
         let m = f.metadata()?;
         let len = m.len();
@@ -230,7 +230,7 @@ impl Header {
     }
 }
 
-// ---- bináris kódolás ----
+// ---- binary encoding ----
 
 struct W(Vec<u8>);
 
@@ -286,7 +286,7 @@ impl W {
             ContainerId::Root => (0, 0),
             ContainerId::Base(o) => (1, o),
             ContainerId::Overlay(k) => (2, u64::from(k)),
-            // Véglegesített overlay sosem kerül a sidecarba (csak a munkamenetben él).
+            // A committed overlay never goes into the sidecar (it lives only for the session).
             ContainerId::Frozen(k) => (3, u64::from(k)),
         };
         self.u8(t);
@@ -435,7 +435,7 @@ impl R<'_> {
     }
     fn len(&mut self) -> Option<usize> {
         let n = usize::try_from(self.u64()?).ok()?;
-        // Egy hossz sem lehet nagyobb a hátralévő bájtoknál (kóros rekord ne foglaljon).
+        // No length may exceed the remaining bytes (a corrupt record must not allocate).
         (n <= self.b.len().saturating_sub(self.i)).then_some(n)
     }
     fn bytes(&mut self) -> Option<Vec<u8>> {
@@ -583,7 +583,7 @@ impl R<'_> {
             inserted,
             reanchored,
             extras_removed,
-            // A véglegesített tények csak a munkamenetben élnek: újrajátszáskor nincsenek.
+            // Committed facts live only for the session: they don't exist on replay.
             committed_reanchored: Vec::new(),
             committed_extras_removed: Vec::new(),
             deltas,
@@ -610,15 +610,17 @@ pub enum Record {
     Txn(Box<Txn>),
     Undo(u64),
     Redo(u64),
-    /// Véglegesítés után megmaradt függő állapot (E2).
+    /// Pending state that remained after a commit (E2).
     Snapshot(Box<Snapshot>),
-    /// Helyben írás szándéka a pre-image-ekkel (E2). Csak félbeszakadt írás után marad itt.
+    /// Intent of an in-place write, with the pre-images (E2). Only remains here after an
+    /// interrupted write.
     Intent(Box<Intent>),
-    /// Farok-eltolás terve (E3, C osztály) — befejezéskor a sidecar törlődik.
+    /// Tail-shift plan (E3, class C); the sidecar is deleted on completion.
     Shift(Box<ShiftPlan>),
-    /// Egy farok-eltolási lépés (a .json írása előtt naplózva).
+    /// One tail-shift step (journaled before writing the .json).
     Step(Step),
-    /// Reflink-csere commit-pontja (E3): a kész `.jvnew` (ennyi bájt) felváltja a .json-t.
+    /// Commit point of the reflink swap (E3): the finished `.jvnew` (this many bytes) replaces the
+    /// .json.
     Replace(u64),
 }
 
@@ -658,19 +660,19 @@ fn decode_record(kind: u8, p: &[u8]) -> Option<Record> {
     (r.i == p.len()).then_some(rec)
 }
 
-/// Beolvasott sidecar: a fejléc, az ép rekordok és az utolsó ép rekord vége.
+/// A loaded sidecar: the header, the intact records and the end of the last intact record.
 #[derive(Debug)]
 pub struct Loaded {
     pub header: Header,
     pub records: Vec<Record>,
-    /// Az egyes rekordok vége (bájt-offset) — részleges újrajátszásnál itt csonkolunk.
+    /// End (byte offset) of each record; on partial replay we truncate here.
     pub ends: Vec<u64>,
     pub valid_end: u64,
-    /// A farok sérült vagy csonka volt (áramkimaradás / összeomlás az írás közben).
+    /// The tail was corrupt or truncated (power loss / crash during a write).
     pub torn: bool,
 }
 
-/// Sidecar beolvasása; `Ok(None)`, ha nincs érvényes fejléc.
+/// Read a sidecar; `Ok(None)` if there is no valid header.
 pub fn read(path: &Path) -> io::Result<Option<Loaded>> {
     let mut f = File::open(path)?;
     let mut data = Vec::new();
@@ -730,8 +732,9 @@ pub fn read(path: &Path) -> io::Result<Option<Loaded>> {
     }))
 }
 
-/// A rekordok alkalmazása egy friss `EditMap`-re. Az első nem illeszkedő rekordnál megáll, és
-/// visszaadja, hány rekord ment át (a többi eldobandó — a fájl ott csonkolandó).
+/// Apply the records to a fresh `EditMap`. Stops at the first record that does not fit and
+/// returns how many went through (the rest are to be dropped; the file is to be truncated
+/// there).
 pub fn replay(map: &mut EditMap, records: &[Record]) -> (usize, Option<String>) {
     for (n, r) in records.iter().enumerate() {
         let res = match r {
@@ -776,23 +779,23 @@ pub fn replay(map: &mut EditMap, records: &[Record]) -> (usize, Option<String>) 
     (records.len(), None)
 }
 
-/// Az első `n` rekord utáni offset (ott kell csonkolni, ha csak ennyi illeszkedett).
+/// Offset after the first `n` records (truncate here if only that many fit).
 pub fn end_of(loaded: &Loaded, n: usize) -> u64 {
     n.checked_sub(1)
         .and_then(|i| loaded.ends.get(i).copied())
         .unwrap_or(RECORDS_AT)
 }
 
-/// Írható sidecar.
+/// Writable sidecar.
 pub struct SidecarWriter {
     file: File,
     path: PathBuf,
-    /// Ennyi add-buffer bájt van már a naplóban.
+    /// This many add-buffer bytes are already in the journal.
     add_logged: u64,
 }
 
 impl SidecarWriter {
-    /// Új sidecar (felülírja a régit): fejléc A + üres B slot, flush.
+    /// New sidecar (overwrites the old one): header A + empty B slot, flush.
     pub fn create(path: &Path, header: &Header) -> io::Result<Self> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
@@ -814,7 +817,7 @@ impl SidecarWriter {
         })
     }
 
-    /// Meglévő sidecar folytatása az utolsó ép rekord után (a sérült farok levágva).
+    /// Continue an existing sidecar after the last intact record (the corrupt tail is cut off).
     pub fn resume(path: &Path, valid_end: u64, add_logged: u64) -> io::Result<Self> {
         let mut file = OpenOptions::new().read(true).write(true).open(path)?;
         file.set_len(valid_end)?;
@@ -834,8 +837,8 @@ impl SidecarWriter {
         self.file.write_all(&encode_record(kind, payload))
     }
 
-    /// Az add buffer még nem naplózott része + a tranzakció. Folyamat-összeomlást túlél (OS-cache);
-    /// áramkimaradás ellen a [`Self::sync`] (Ctrl+S) véd.
+    /// The not-yet-journaled part of the add buffer + the transaction. Survives a process crash
+    /// (OS cache); [`Self::sync`] (Ctrl+S) protects against power loss.
     pub fn log_txn(&mut self, add: &[u8], t: &Txn) -> io::Result<()> {
         let from = usize::try_from(self.add_logged).unwrap_or(usize::MAX);
         if let Some(new) = add.get(from..)
@@ -860,7 +863,7 @@ impl SidecarWriter {
         self.put(K_REDO, &seq.to_le_bytes())
     }
 
-    /// Helyben írás szándéka + flush. Visszaadja a rekord ELEJÉT (megszakításkor itt csonkolunk).
+    /// In-place write intent + flush. Returns the record's START (truncate here on abort).
     pub fn log_intent(&mut self, i: &Intent) -> io::Result<u64> {
         let at = self.file.stream_position()?;
         let mut w = W(Vec::new());
@@ -870,7 +873,7 @@ impl SidecarWriter {
         Ok(at)
     }
 
-    /// Farok-eltolás terve + flush (E3).
+    /// Tail-shift plan + flush (E3).
     pub fn log_shift(&mut self, s: &ShiftPlan) -> io::Result<()> {
         let mut w = W(Vec::new());
         w.shift(s);
@@ -878,7 +881,7 @@ impl SidecarWriter {
         self.file.sync_data()
     }
 
-    /// Egy farok-eltolási lépés + flush (a .json írása ELŐTT).
+    /// One tail-shift step + flush (BEFORE writing the .json).
     pub fn log_step(&mut self, s: &Step) -> io::Result<()> {
         let mut w = W(Vec::new());
         w.step(s);
@@ -886,20 +889,20 @@ impl SidecarWriter {
         self.file.sync_data()
     }
 
-    /// Reflink-csere commit-pontja + flush (E3): ettől kezdve a `.jvnew` a dokumentum.
+    /// Commit point of the reflink swap + flush (E3): from here on `.jvnew` is the document.
     pub fn log_replace(&mut self, new_len: u64) -> io::Result<()> {
         self.put(K_REPLACE, &new_len.to_le_bytes())?;
         self.file.sync_data()
     }
 
-    /// A napló csonkolása (egy visszavont szándék eltávolítása).
+    /// Truncate the journal (removes a withdrawn intent).
     pub fn truncate_to(&mut self, end: u64) -> io::Result<()> {
         self.file.set_len(end)?;
         self.file.seek(SeekFrom::Start(end))?;
         self.file.sync_data()
     }
 
-    /// Új fejléc a MÁSIK slotba (a régi épen marad, amíg az új nem tartós).
+    /// New header into the OTHER slot (the old one stays intact until the new one is durable).
     pub fn update_header(&mut self, header: &Header) -> io::Result<()> {
         let end = self.file.stream_position()?;
         let slot = (header.seq % 2) * SLOT as u64;
@@ -910,9 +913,9 @@ impl SidecarWriter {
         Ok(())
     }
 
-    /// Atomi csere: új sidecar (fejléc + teljes add buffer + pillanatkép) `.tmp`-be, flush,
-    /// majd átnevezés a régire. Ez a helyben írás commit-pontja: előtte összeomlás esetén a
-    /// régi napló (benne a szándékkal) marad érvényben.
+    /// Atomic replace: new sidecar (header + full add buffer + snapshot) into `.tmp`, flush, then
+    /// rename over the old one. This is the commit point of an in-place write: if we crash before
+    /// it, the old journal (containing the intent) stays in effect.
     pub fn replace(path: &Path, header: &Header, add: &[u8], snap: &Snapshot) -> io::Result<Self> {
         let mut tmp = path.as_os_str().to_owned();
         tmp.push(".tmp");
@@ -937,12 +940,12 @@ impl SidecarWriter {
         Ok(w)
     }
 
-    /// Tartóssági pont (`FlushFileBuffers` / `fsync`).
+    /// Durability point (`FlushFileBuffers` / `fsync`).
     pub fn sync(&self) -> io::Result<()> {
         self.file.sync_data()
     }
 
-    /// A sidecar törlése (minden szerkesztés visszavonva / elvetve).
+    /// Delete the sidecar (all edits undone / discarded).
     pub fn delete(self) -> io::Result<()> {
         let path = self.path.clone();
         drop(self.file);
@@ -961,14 +964,14 @@ fn sync_dir(_path: &Path) {
     }
 }
 
-/// A fájl melletti sidecar helye.
+/// Location of the sidecar next to the file.
 pub fn beside(base: &Path) -> PathBuf {
     let mut s = base.as_os_str().to_owned();
     s.push(".jvedit");
     PathBuf::from(s)
 }
 
-/// Tartalék hely, ha a fájl könyvtára nem írható.
+/// Fallback location if the file's directory is not writable.
 pub fn fallback(fp: &Fingerprint) -> Option<PathBuf> {
     let root = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -987,7 +990,7 @@ pub fn fallback(fp: &Fingerprint) -> Option<PathBuf> {
     )
 }
 
-/// A meglévő sidecar megkeresése (először a fájl mellett).
+/// Find the existing sidecar (next to the file first).
 pub fn find(base: &Path, fp: &Fingerprint) -> Option<PathBuf> {
     let b = beside(base);
     if b.is_file() {
@@ -996,7 +999,8 @@ pub fn find(base: &Path, fp: &Fingerprint) -> Option<PathBuf> {
     fallback(fp).filter(|p| p.is_file())
 }
 
-/// Új sidecar: a fájl mellé, ha a könyvtár nem írható, a tartalék helyre.
+/// New sidecar: next to the file, or at the fallback location if the directory is not
+/// writable.
 pub fn create_for(base: &Path, header: &Header) -> io::Result<SidecarWriter> {
     match SidecarWriter::create(&beside(base), header) {
         Ok(w) => Ok(w),

@@ -1,7 +1,7 @@
-//! Navigáció a skeleton + ablak-parser fölött: gyerek-elérés, `locate(offset)`, JSON Path.
+//! Navigation over the skeleton + window parser: child access, `locate(offset)`, JSON Path.
 //!
-//! Csomópont-azonosító a virtuális gyökértől vezető ordinal-útvonal; a nagy konténereket a
-//! skeleton indexe, a kicsiket az érték kezdő offsetje azonosítja ([`NodeRef`]).
+//! A node is identified by its ordinal path from the virtual root; big containers are
+//! identified by their skeleton index, small ones by the value's start offset ([`NodeRef`]).
 
 use crate::bytes::{ByteSource, Bytes};
 use crate::config::{Format, IndexConfig};
@@ -12,31 +12,32 @@ use crate::window::{Context, Kind, NoBig, Stop, Tape, parse_siblings, parse_valu
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NodeRef {
-    /// Skeleton-beli nagy konténer (a 0. a virtuális gyökér).
+    /// Big container in the skeleton (0 is the virtual root).
     Big(u32),
-    /// Kicsi konténer az érték kezdő offsetjén (`{` / `[`).
+    /// Small container at the value's start offset (`{` / `[`).
     Small(u64),
 }
 
-/// Egy gyerek leírása megjelenítéshez.
+/// Description of a child for display.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChildInfo {
     pub ordinal: u64,
-    /// A gyerek eleje (objektumtagnál a kulcs nyitó idézőjele).
+    /// Start of the child (for object members, the key's opening quote).
     pub start: u64,
-    /// Kulcs nyitó idézőjele, ha objektumtag.
+    /// Opening quote of the key, if an object member.
     pub key: Option<u64>,
-    /// Az érték eleje.
+    /// Start of the value.
     pub value: u64,
     pub kind: Kind,
-    /// Konténernél gyerekszám (nagynál pontos, kicsinél max. 2^26-1), skalárnál bájthossz.
+    /// For containers the child count (exact for big ones, at most 2^26-1 for small ones);
+    /// for scalars the byte length.
     pub n: u64,
     pub big: Option<u32>,
     pub partial: bool,
 }
 
 impl ChildInfo {
-    /// Kinyitható-e, és ha igen, hogyan érhetők el a gyerekei.
+    /// Whether it is expandable, and if so, how its children are reached.
     pub fn node_ref(&self) -> Option<NodeRef> {
         match (self.big, self.kind.is_container()) {
             (Some(i), _) => Some(NodeRef::Big(i)),
@@ -46,14 +47,14 @@ impl ChildInfo {
     }
 }
 
-/// Ennyi testvért parsolunk egy menetben checkpointtól való előrehaladáskor.
+/// Number of siblings parsed in one pass when advancing from a checkpoint.
 const SCAN_BATCH: u64 = 4096;
 
-/// Navigáció egy bájtforrás fölött. `S`: `[u8]` / `Vec<u8>` (memória, mmap-szelet) vagy
-/// [`crate::source::Source`] (mmap vagy pread). Minden művelet csak a szükséges ablakot kéri le.
+/// Navigation over a byte source. `S`: `[u8]` / `Vec<u8>` (memory, mmap slice) or
+/// [`crate::source::Source`] (mmap or pread). Every operation fetches only the window it needs.
 pub struct Doc<'a, S: ByteSource + ?Sized = [u8]> {
     pub src: &'a S,
-    /// Logikai index-nézet (szerkesztés nélkül a Skeleton maga).
+    /// Logical index view (without edits, the Skeleton itself).
     pub ix: IndexView<'a>,
     pub budget: u32,
 }
@@ -63,7 +64,7 @@ impl<'a, S: ByteSource + ?Sized> Doc<'a, S> {
         Self::with_index(src, IndexView::plain(skel), cfg)
     }
 
-    /// Szerkesztett dokumentum: a `src` logikai bájtforrás, az `ix` a hozzá tartozó nézet.
+    /// Edited document: `src` is the logical byte source, `ix` the matching view.
     pub fn with_index(src: &'a S, ix: IndexView<'a>, cfg: &IndexConfig) -> Self {
         Self {
             src,
@@ -72,7 +73,7 @@ impl<'a, S: ByteSource + ?Sized> Doc<'a, S> {
         }
     }
 
-    /// Ablakméret egy parse-hoz: a budget + tartalék a kulcs utáni érték-pozícióhoz.
+    /// Window size for one parse: the budget + headroom for the value position after a key.
     fn win_len(&self) -> usize {
         self.budget as usize + 64 * 1024
     }
@@ -81,10 +82,10 @@ impl<'a, S: ByteSource + ?Sized> Doc<'a, S> {
         NodeRef::Big(0)
     }
 
-    /// Végső tartalék, ha a testvér-szalag egy hosszú whitespace-futamban állt meg, és a következő
-    /// gyereknek nincs pontos checkpointja (a C-szabály checkpointja egy véglegesítés kitöltése
-    /// után elveszhet): a whitespace — és ha a futam egy érték után állt, a vessző és az utána
-    /// jövő whitespace — lineáris átlépése a következő érték elejéig. Lassabb, de mindig helyes.
+    /// Last resort when the sibling run stopped in a long whitespace run and the next child has
+    /// no exact checkpoint (the C-rule checkpoint can be lost after a finalize fills a gap):
+    /// linearly step over the whitespace — and, if the run followed a value, the comma and the
+    /// whitespace after it — to the start of the next value. Slower, but always correct.
     fn skip_gap(&self, tape: &Tape, limit: u64) -> Option<u64> {
         if tape.stop != Stop::Budget {
             return None;
@@ -126,9 +127,9 @@ impl<'a, S: ByteSource + ?Sized> Doc<'a, S> {
         None
     }
 
-    /// Testvérek parse-a egy ablakon; ha az ablak (pread) a fájl vége előtt elfogyott, és nem volt
-    /// előrehaladás vagy az utolsó elem csonka, négyszeres ablakkal újrapróbálja (max. 64 MiB).
-    /// mmap-en az ablak a teljes fájl, így ez sosem ismétel.
+    /// Parses siblings over a window; if the window (pread) ran out before end of file and there
+    /// was no progress or the last element is truncated, retries with a 4× window (max 64 MiB).
+    /// On mmap the window is the whole file, so this never repeats.
     fn siblings_adaptive(
         &self,
         pos: u64,
@@ -189,7 +190,8 @@ impl<'a, S: ByteSource + ?Sized> Doc<'a, S> {
         let value = match key {
             Some(k) => match value_after_key(src, k) {
                 Some(v) => v,
-                // A kulcs utáni érték az ablakon túl van (pread): kérünk egy ablakot a kulcstól.
+                // The value after the key is beyond the window (pread): request a window from
+                // the key.
                 None => {
                     value_after_key(self.src.window(k, self.win_len()).bytes(), k).unwrap_or(start)
                 }
@@ -213,7 +215,7 @@ impl<'a, S: ByteSource + ?Sized> Doc<'a, S> {
         })
     }
 
-    /// Legfeljebb `count` gyerek a `from` ordinaltól.
+    /// At most `count` children from ordinal `from`.
     pub fn children(&self, node: NodeRef, from: u64, count: usize) -> Vec<ChildInfo> {
         let mut out = Vec::with_capacity(count.min(1024));
         match node {
@@ -253,8 +255,9 @@ impl<'a, S: ByteSource + ?Sized> Doc<'a, S> {
                     match (tape.stop, tape.resume) {
                         (Stop::Count | Stop::Budget, Some(r)) if r > pos => pos = r,
                         (Stop::Complete, _) => break,
-                        // Nem folytatható szalag (túl hosszú elem, korlátos whitespace, ablakvég):
-                        // a következő ordinal checkpointjára ugrunk (F4/F5) — a C-szabály szerint van.
+                        // Run cannot continue (element too long, bounded whitespace, window
+                        // end): jump to the next ordinal's checkpoint (F4/F5) — the C-rule
+                        // guarantees one exists.
                         _ => match self.ix.ck_exactly(idx, ord, pos) {
                             Some(o) => pos = o,
                             None => match self.skip_gap(&tape, c.end) {
@@ -273,7 +276,7 @@ impl<'a, S: ByteSource + ?Sized> Doc<'a, S> {
         self.children(node, ordinal, 1).into_iter().next()
     }
 
-    /// Ordinal-útvonal feloldása a gyökértől.
+    /// Resolves an ordinal path from the root.
     pub fn resolve(&self, path: &[u64]) -> Option<Vec<ChildInfo>> {
         let mut node = self.root();
         let mut out = Vec::with_capacity(path.len());
@@ -287,8 +290,8 @@ impl<'a, S: ByteSource + ?Sized> Doc<'a, S> {
         Some(out)
     }
 
-    /// A legmélyebb érték, amely az offsetet tartalmazza, útvonallal együtt a gyökértől.
-    /// Csak OLVAS — a kinyitás a hívó döntése (lásd [`crate::rows::RowModel::reveal`]).
+    /// The deepest value containing the offset, with its path from the root.
+    /// Only READS — expanding is the caller's decision (see [`crate::rows::RowModel::reveal`]).
     pub fn locate(&self, offset: u64) -> Vec<ChildInfo> {
         let mut path = Vec::new();
         let mut node = self.root();
@@ -336,7 +339,7 @@ impl<'a, S: ByteSource + ?Sized> Doc<'a, S> {
                 (Stop::Count | Stop::Budget, Some(r)) if r > pos => pos = r,
                 (Stop::Complete, _) => return best.filter(|b| self.contains(b, offset, end)),
                 _ => match self.ix.ck_exactly(idx, ord, pos) {
-                    // A következő gyerek a cél után kezdődik: a cél az előzőben van.
+                    // The next child starts after the target: the target is in the previous one.
                     Some(o) if o > offset => {
                         return best.filter(|b| self.contains(b, offset, Some(o)));
                     }
@@ -353,8 +356,8 @@ impl<'a, S: ByteSource + ?Sized> Doc<'a, S> {
         }
     }
 
-    /// Tartalmazza-e a gyerek az offsetet. Nagy gyereknél a skeleton vége pontos; kicsinél
-    /// a következő testvér eleje (vagy a szülő vége) a felső korlát.
+    /// Whether the child contains the offset. For a big child the skeleton end is exact; for a
+    /// small one the next sibling's start (or the parent's end) is the upper bound.
     fn contains(&self, info: &ChildInfo, offset: u64, upper: Option<u64>) -> bool {
         if let Some(c) = info.big.and_then(|b| self.ix.container(b)) {
             return offset < c.end;
@@ -388,7 +391,8 @@ impl<'a, S: ByteSource + ?Sized> Doc<'a, S> {
         }
     }
 
-    /// Egy érték (részfa) vége: nagy konténernél a skeletonból, kicsinél parse-olva, skalárnál a hossz.
+    /// End of a value (subtree): from the skeleton for big containers, by parsing for small
+    /// ones, by length for scalars.
     pub fn value_end(&self, info: &ChildInfo) -> u64 {
         if let Some(c) = info.big.and_then(|b| self.ix.container(b)) {
             return c.end.min(self.src.len());
@@ -399,8 +403,8 @@ impl<'a, S: ByteSource + ?Sized> Doc<'a, S> {
         info.value + info.n
     }
 
-    /// JSON Path (`$.users[42].email`). JSON-ban egyetlen top-level értéknél a gyökér `$`,
-    /// NDJSON-ban / több top-level értéknél `$[sor]`.
+    /// JSON Path (`$.users[42].email`). In JSON with a single top-level value the root is `$`;
+    /// in NDJSON / with multiple top-level values it is `$[row]`.
     pub fn json_path(&self, path: &[ChildInfo]) -> String {
         let mut s = String::from("$");
         let single_root = self.ix.format() == Format::Json && self.ix.root_children() <= 1;

@@ -1,9 +1,10 @@
-//! Lusta ablak-parser: egy korlátos bájttartományból sűrű, 12 bájtos csomópontú tape.
+//! Lazy window parser: a dense tape of 12-byte nodes from a bounded byte range.
 //!
-//! Túlcsordulás-védelem (2. pontosítás): minden pozíció `usize`/`u64`; a `u32` ablak-offset
-//! csak `base..=base + budget` tartományban képződik, és a `budget` maga `u32`. Ami ezen túllóg
-//! (pl. egy 5 GiB-os string), azt `partial` jelzéssel zárjuk le és a parse megáll — a következő
-//! testvért a hívó checkpointból éri el (a checkpoint-szabály garantálja, hogy ott van egy).
+//! Overflow protection (clarification 2): every position is `usize`/`u64`; a `u32` window
+//! offset is only formed within `base..=base + budget`, and `budget` itself is `u32`. Anything
+//! extending past that (e.g. a 5 GiB string) is closed with the `partial` flag and parsing
+//! stops — the caller reaches the next sibling from a checkpoint (the checkpoint rule
+//! guarantees there is one).
 
 use crate::bytes::Bytes;
 use crate::error::{ErrorKind, ParseError};
@@ -45,18 +46,18 @@ const KEY_BIT: u32 = 1 << 3;
 const PARTIAL_BIT: u32 = 1 << 4;
 const BIG_BIT: u32 = 1 << 5;
 const N_SHIFT: u32 = 6;
-/// `n` mező felső korlátja (26 bit). Nagyobb érték szaturál.
+/// Upper bound of the `n` field (26 bits). Larger values saturate.
 pub const N_MAX: u32 = (1 << 26) - 1;
 
-/// Tape-csomópont: 12 bájt. Szöveget, szülőt, nyitott/csukott állapotot NEM tárol.
+/// Tape node: 12 bytes. Does NOT store text, parent or expanded/collapsed state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct Node {
-    /// Ablak-relatív offset; objektumtagnál a KULCS nyitó idézőjele.
+    /// Window-relative offset; for object members, the KEY's opening quote.
     pub off: u32,
-    /// Részfa mérete csomópontban (önmagával együtt) → következő testvér: `i + skip`.
+    /// Subtree size in nodes (including itself) → next sibling: `i + skip`.
     pub skip: u32,
-    /// kind:3 | key:1 | partial:1 | big:1 | n:26 (konténer: gyerekszám; skalár: bájthossz).
+    /// kind:3 | key:1 | partial:1 | big:1 | n:26 (container: child count; scalar: byte length).
     pub info: u32,
 }
 
@@ -76,11 +77,11 @@ impl Node {
     pub fn has_key(&self) -> bool {
         self.info & KEY_BIT != 0
     }
-    /// Az érték nem fért be az ablakba / hiba miatt félbemaradt.
+    /// The value did not fit in the window / was cut short by an error.
     pub fn partial(&self) -> bool {
         self.info & PARTIAL_BIT != 0
     }
-    /// Nagy konténer csonkja: a gyerekei a skeletonból érhetők el.
+    /// Stub of a big container: its children are reachable via the skeleton.
     pub fn big(&self) -> bool {
         self.info & BIG_BIT != 0
     }
@@ -98,13 +99,13 @@ impl Node {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stop {
-    /// Az összes kért érték / a konténer vége / fájlvég.
+    /// All requested values / end of container / end of file.
     Complete,
-    /// Elértük a kért darabszámot; `resume` a következő testvér eleje.
+    /// Reached the requested count; `resume` is the start of the next sibling.
     Count,
-    /// Budget elfogyott. Ha testvérhatáron történt, `resume` kitöltve.
+    /// Budget exhausted. If it happened at a sibling boundary, `resume` is set.
     Budget,
-    /// Indexelés alatt még nyitott nagy gyerek: utána nem tudunk továbbmenni.
+    /// A big child still open during indexing: we cannot continue past it.
     OpenBigChild,
     Error,
 }
@@ -113,9 +114,9 @@ pub enum Stop {
 pub struct Tape {
     pub base: u64,
     pub nodes: Vec<Node>,
-    /// Parser-pozíció a megálláskor (abszolút).
+    /// Parser position at the stop (absolute).
     pub end: u64,
-    /// Következő testvér eleje, ha testvérhatáron álltunk meg.
+    /// Start of the next sibling, if we stopped at a sibling boundary.
     pub resume: Option<u64>,
     pub stop: Stop,
     pub error: Option<ParseError>,
@@ -128,7 +129,7 @@ impl Tape {
     pub fn start(&self, i: usize) -> Option<u64> {
         self.nodes.get(i).map(|n| self.base + u64::from(n.off))
     }
-    /// A 0. szintű (testvér) csomópontok indexei.
+    /// Indices of the level-0 (sibling) nodes.
     pub fn top_level(&self) -> SiblingIter<'_> {
         SiblingIter {
             tape: self,
@@ -136,7 +137,7 @@ impl Tape {
             end: self.nodes.len(),
         }
     }
-    /// Az `i` csomópont közvetlen gyerekei.
+    /// Direct children of node `i`.
     pub fn children(&self, i: usize) -> SiblingIter<'_> {
         let end = self
             .nodes
@@ -148,7 +149,7 @@ impl Tape {
             end,
         }
     }
-    /// Egy csomópont (részfa) vége: a részfa utáni első csomópont kezdete, vagy a tape vége.
+    /// End of a node (subtree): start of the first node after the subtree, or end of the tape.
     pub fn subtree_end(&self, i: usize) -> u64 {
         let after = self.nodes.get(i).map_or(i + 1, |n| i + n.skip as usize);
         self.start(after).unwrap_or(self.end)
@@ -174,7 +175,7 @@ impl Iterator for SiblingIter<'_> {
     }
 }
 
-/// Nagy konténer adatai a parser számára (csonk-csomóponthoz).
+/// Big-container data for the parser (for the stub node).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BigInfo {
     pub idx: u32,
@@ -187,7 +188,7 @@ pub trait BigLookup {
     fn big_child(&self, start: u64) -> Option<BigInfo>;
 }
 
-/// Nincs skeleton (kis konténer belseje, ahol nagy gyerek nem lehet).
+/// No skeleton (inside a small container, where no big child can exist).
 pub struct NoBig;
 
 impl BigLookup for NoBig {
@@ -209,16 +210,16 @@ impl BigLookup for Skeleton {
     }
 }
 
-/// A testvér-sorozat környezete.
+/// Context of a sibling sequence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Context {
-    /// Egyetlen érték.
+    /// A single value.
     Single,
-    /// Objektumtagok (`"k": v, ...`) a záró `}`-ig.
+    /// Object members (`"k": v, ...`) up to the closing `}`.
     Object,
-    /// Tömbelemek a záró `]`-ig.
+    /// Array elements up to the closing `]`.
     Array,
-    /// Top-level értékek whitespace-szel elválasztva; NDJSON-ban soronkénti hiba-helyreállítással.
+    /// Top-level values separated by whitespace; in NDJSON with per-line error recovery.
     Root { ndjson: bool },
 }
 
@@ -236,9 +237,9 @@ struct Open {
     state: St,
 }
 
-/// Egy string / kulcs szkennelésének felső korlátja a string SAJÁT kezdetétől (F4): ennél
-/// hosszabb string `partial` lesz, de az ablakhatáron túl kezdődő vagy túlnyúló, ennél rövidebb
-/// stringek teljesek. A `u32` offsetet ez nem érinti: csomópont csak a `limit`-en belül kezdődhet.
+/// Upper bound for scanning a string / key, measured from the string's OWN start (F4): longer
+/// strings become `partial`, but shorter strings starting or extending past the window
+/// boundary are complete. The `u32` offset is unaffected: a node can only start within `limit`.
 pub const STRING_SCAN_CAP: usize = 16 * 1024 * 1024;
 
 struct Parser<'a, L: BigLookup> {
@@ -246,8 +247,8 @@ struct Parser<'a, L: BigLookup> {
     pos: usize,
     base: usize,
     budget: usize,
-    /// Új beágyazott elem kezdésének kemény korlátja; egy 0. szintű érték kezdetekor eltolódik
-    /// (`érték eleje + budget`), így egy hosszú whitespace / kulcs utáni kis konténer is teljes.
+    /// Hard limit for starting a new nested element; shifted when a level-0 value starts
+    /// (`value start + budget`), so a small container after long whitespace / a key is complete.
     limit: usize,
     ndjson: bool,
     nodes: Vec<Node>,
@@ -278,15 +279,16 @@ impl<'a, L: BigLookup> Parser<'a, L> {
         self.src.get(self.pos).copied()
     }
 
-    /// A pozíció a nézet végén van, de a fájlnak még nincs vége (pread-ablak).
+    /// The position is at the end of the view, but the file has not ended (pread window).
     fn at_window_end(&self) -> bool {
         self.peek().is_none() && (self.pos as u64) < self.src.file_len()
     }
 
-    /// Whitespace átugrása `max`-ig (SIMD blokkokban); visszaadja az első átlépett `\n` pozícióját.
+    /// Skips whitespace up to `max` (in SIMD blocks); returns the position of the first `\n`
+    /// crossed.
     #[inline]
     fn skip_ws(&mut self, max: usize) -> Option<usize> {
-        // Gyors út: nincs whitespace (a leggyakoribb eset).
+        // Fast path: no whitespace (the most common case).
         if !self.peek().is_some_and(is_ws) {
             return None;
         }
@@ -298,7 +300,7 @@ impl<'a, L: BigLookup> Parser<'a, L> {
         newline
     }
 
-    /// Nem végzetes hiba: rögzítjük (az elsőt), és megyünk tovább.
+    /// Non-fatal error: record it (the first one) and carry on.
     fn note(&mut self, offset: usize, kind: ErrorKind) {
         self.last_error_at = offset;
         if self.error.is_none() {
@@ -325,7 +327,7 @@ impl<'a, L: BigLookup> Parser<'a, L> {
         Some(self.nodes.len() - 1)
     }
 
-    /// Skalár-csomópont a mért hosszal.
+    /// Scalar node with the measured length.
     fn push_sized(
         &mut self,
         elem_start: usize,
@@ -342,7 +344,7 @@ impl<'a, L: BigLookup> Parser<'a, L> {
         Step::Continue
     }
 
-    /// Hibás tag / érték helyén `Invalid` csomópont, hogy a darabszám a builderével egyezzen.
+    /// `Invalid` node in place of a bad member / value, so the count matches the builder's.
     fn push_invalid(&mut self, elem_start: usize, has_key: bool) -> Step {
         let vs = self.pos;
         self.push_sized(elem_start, Kind::Invalid, has_key, vs)
@@ -362,10 +364,10 @@ impl<'a, L: BigLookup> Parser<'a, L> {
         }
     }
 
-    /// String a `self.pos`-on (nyitó idézőjel). Ok(true): teljes; Ok(false): túllóg a
-    /// szkennelési korláton vagy a nézeten (partial). Err: a fájl véget ért előtte.
-    /// Toleráns (F3): vezérlőkaraktert és ismeretlen escape-et elfogad; NDJSON-ban viszont a
-    /// nyers sorvég lezárja (a builder is így tesz).
+    /// String at `self.pos` (opening quote). Ok(true): complete; Ok(false): exceeds the scan
+    /// limit or the view (partial). Err: the file ended before it closed.
+    /// Tolerant (F3): accepts control characters and unknown escapes; in NDJSON, however, a raw
+    /// line end terminates it (the builder does the same).
     fn scan_string(&mut self) -> Result<bool, (usize, ErrorKind)> {
         let start = self.pos;
         let cap = self
@@ -467,7 +469,7 @@ impl<'a, L: BigLookup> Parser<'a, L> {
         Ok(())
     }
 
-    /// Érték a `self.pos`-on. `elem_start`: a node offsetje (kulcs vagy érték eleje).
+    /// Value at `self.pos`. `elem_start`: the node's offset (start of key or value).
     fn value(
         &mut self,
         elem_start: usize,
@@ -476,7 +478,7 @@ impl<'a, L: BigLookup> Parser<'a, L> {
         stack: &mut Vec<Open>,
     ) -> Step {
         if depth0 {
-            // A 0. szintű érték saját budgetet kap a kezdetétől (F4).
+            // A level-0 value gets its own budget from its start (F4).
             self.limit = self
                 .limit
                 .max(self.pos.saturating_add(self.budget).min(self.src.end()));
@@ -548,7 +550,7 @@ impl<'a, L: BigLookup> Parser<'a, L> {
             b'f' => self.scalar(elem_start, has_key, Kind::False, Some(b"false")),
             b'n' => self.scalar(elem_start, has_key, Kind::Null, Some(b"null")),
             _ => {
-                // Ismeretlen skalár-futam: a builder is egy gyereknek számolja.
+                // Unknown scalar run: the builder also counts it as one child.
                 self.note(self.pos, ErrorKind::UnexpectedChar);
                 let vs = self.pos;
                 self.skip_scalar_run();
@@ -564,7 +566,7 @@ impl<'a, L: BigLookup> Parser<'a, L> {
             None => self.scan_number(),
         };
         if let Err((at, k)) = r {
-            // Toleráns (F3): Invalid csomópont, a futam átugrása, és megyünk tovább.
+            // Tolerant (F3): Invalid node, skip the run, and carry on.
             self.note(at, k);
             self.skip_scalar_run();
             return self.push_sized(elem_start, Kind::Invalid, has_key, value_start);
@@ -588,7 +590,8 @@ impl<'a, L: BigLookup> Parser<'a, L> {
         }
     }
 
-    /// A legfelső keret csonka lezárása (nem egyező záró zárójelnél), pozícióléptetés nélkül.
+    /// Truncated close of the topmost frame (on a mismatched closing bracket), without
+    /// advancing the position.
     fn close_truncated(&mut self, stack: &mut Vec<Open>) {
         if let Some(f) = stack.pop() {
             let len = self.nodes.len();
@@ -605,7 +608,7 @@ impl<'a, L: BigLookup> Parser<'a, L> {
         }
     }
 
-    /// Nyitva maradt keretek lezárása `partial` jelzéssel, a legalsó `keep` keret kivételével.
+    /// Closes frames left open with the `partial` flag, except the bottom `keep` frames.
     fn finalize(&mut self, stack: &mut Vec<Open>, keep: usize) {
         let len = self.nodes.len();
         while stack.len() > keep {
@@ -620,8 +623,8 @@ impl<'a, L: BigLookup> Parser<'a, L> {
         }
     }
 
-    /// Nem egyező záró zárójel: a builderhez hasonlóan a legközelebbi illeszkedő keretig zárunk;
-    /// ha nincs ilyen az ablakban, a zárójelet eldobjuk.
+    /// Mismatched closing bracket: like the builder, close up to the nearest matching frame;
+    /// if there is none in the window, drop the bracket.
     fn mismatched_close(&mut self, c: u8, outer_can_close: bool, stack: &mut Vec<Open>) -> Step {
         let want_obj = c == b'}';
         let found = stack
@@ -664,9 +667,10 @@ impl<'a, L: BigLookup> Parser<'a, L> {
                 Step::Continue => continue,
                 Step::Stop(s) => s,
             };
-            // NDJSON helyreállítás: hibás sor után a következő sortól folytatjuk.
+            // NDJSON recovery: after a bad line, continue from the next line.
             if stop == Stop::Error && self.ndjson {
-                // Mindig a LEGUTÓBBI hibától keressük a sorvéget, és legalább egy bájtot haladunk.
+                // Always search for the line end from the LATEST error, and advance at least
+                // one byte.
                 let err_at = self.last_error_at.max(prev_recovery);
                 self.finalize(&mut stack, 1);
                 let tail = self.src.range(err_at..).unwrap_or(&[]);
@@ -703,15 +707,15 @@ impl<'a, L: BigLookup> Parser<'a, L> {
         stack: &mut Vec<Open>,
     ) -> Step {
         let depth0 = stack.len() == 1;
-        // Egyetlen érték után azonnal megállunk: a `tape.end` közvetlenül az érték vége legyen
-        // (a formátum-felismerés az utána jövő whitespace-t vizsgálja).
+        // After a single value stop immediately: `tape.end` must be exactly the value's end
+        // (format detection inspects the whitespace that follows).
         if depth0 && ctx == Context::Single && stack.first().is_some_and(|f| f.state == St::After) {
             return Step::Stop(Stop::Complete);
         }
-        // 0. szinten (testvérek között) a whitespace-átugrás korlátos (F5): egy óriási whitespace-t
-        // nem olvasunk végig minden képkockán — a hívó a következő checkpointra ugrik.
-        // A korlát a whitespace-FUTAM hosszára vonatkozik: ha az hosszabb `budget/2`-nél (≥ C),
-        // a következő gyerek a checkpoint-szabály szerint biztosan checkpoint.
+        // At level 0 (between siblings) whitespace skipping is bounded (F5): a huge whitespace
+        // run is not read through on every frame — the caller jumps to the next checkpoint.
+        // The bound applies to the whitespace RUN length: if it exceeds `budget/2` (≥ C), the
+        // next child is guaranteed to be a checkpoint by the checkpoint rule.
         let siblings = depth0 && ctx != Context::Single;
         let ws_max = if siblings {
             self.pos.saturating_add(self.budget / 2 + 1)
@@ -730,7 +734,7 @@ impl<'a, L: BigLookup> Parser<'a, L> {
         }
         let b = self.src.get(self.pos).copied();
         if b.is_none() && (self.pos as u64) < self.src.file_len() {
-            return Step::Stop(Stop::Budget); // a nézet vége (pread-ablak), nem a fájlé
+            return Step::Stop(Stop::Budget); // end of the view (pread window), not of the file
         }
         let Some((top_is_obj, state, count)) = stack.last().map(|t| (t.is_obj, t.state, t.count))
         else {
@@ -776,7 +780,7 @@ impl<'a, L: BigLookup> Parser<'a, L> {
                     Step::Continue
                 }
                 Some(_) => {
-                    // Hiányzó vessző: a builder új gyereknek veszi — mi is.
+                    // Missing comma: the builder treats it as a new child — so do we.
                     self.note(self.pos, ErrorKind::MissingComma);
                     set_state(stack, St::Next);
                     Step::Continue
@@ -788,8 +792,8 @@ impl<'a, L: BigLookup> Parser<'a, L> {
                         self.resume = Some(self.pos as u64);
                         return Step::Stop(Stop::Count);
                     }
-                    // Puha korlát: budget/2. Egy itt még elkezdett kicsi (< T) testvér így biztosan
-                    // befér a kemény `limit`-be.
+                    // Soft limit: budget/2. A small (< T) sibling started here is thus guaranteed
+                    // to fit within the hard `limit`.
                     if self.pos - self.base > self.budget / 2 {
                         self.resume = Some(self.pos as u64);
                         return Step::Stop(Stop::Budget);
@@ -823,7 +827,7 @@ impl<'a, L: BigLookup> Parser<'a, L> {
                     return self.value(elem_start, false, depth0, stack);
                 }
                 if c != b'"' {
-                    // Kulcs nélküli tag: a builder is gyereknek számolja.
+                    // Member without a key: the builder also counts it as a child.
                     self.note(self.pos, ErrorKind::ExpectedKey);
                     return self.value(elem_start, false, depth0, stack);
                 }
@@ -841,7 +845,7 @@ impl<'a, L: BigLookup> Parser<'a, L> {
                         return self.fail(at, k);
                     }
                 }
-                // NDJSON-ban egy tag sem nyúlhat át a következő sorba.
+                // In NDJSON no member may span into the next line.
                 if let (true, Some(nl)) = (self.ndjson, self.skip_ws(usize::MAX)) {
                     let _ = self.push_invalid(elem_start, true);
                     return self.fail(nl, ErrorKind::UnterminatedLine);
@@ -860,7 +864,6 @@ impl<'a, L: BigLookup> Parser<'a, L> {
                 if matches!(self.peek(), Some(b',' | b'}' | b']'))
                     || (self.peek().is_none() && !self.at_window_end())
                 {
-                    // Érték nélküli tag.
                     self.note(self.pos, ErrorKind::ExpectedValue);
                     return self.push_invalid(elem_start, true);
                 }
@@ -906,7 +909,7 @@ fn parse<L: BigLookup>(
     }
 }
 
-/// Egyetlen érték (részfával) a `start` offseten.
+/// A single value (with its subtree) at offset `start`.
 pub fn parse_value<'a, L: BigLookup>(
     src: impl Into<Bytes<'a>>,
     start: u64,
@@ -916,7 +919,7 @@ pub fn parse_value<'a, L: BigLookup>(
     parse(src.into(), start, Context::Single, 1, budget, lookup)
 }
 
-/// Legfeljebb `max_count` testvér a `start` offsettől (gyerek eleje: kulcs vagy érték).
+/// At most `max_count` siblings from offset `start` (child start: key or value).
 pub fn parse_siblings<'a, L: BigLookup>(
     src: impl Into<Bytes<'a>>,
     start: u64,

@@ -1,4 +1,4 @@
-# Mérőmód futtatása több fájlon; a JSON-eredmények és képernyőképek a testdata/ mappába kerülnek.
+# Runs measure mode on several files; the JSON results and screenshots go into testdata/.
 param([string]$Exe = "target/release/jsonviewer.exe")
 $out = Join-Path $PSScriptRoot "."
 $runs = @(
@@ -8,7 +8,7 @@ $runs = @(
     @{ name = "json5g";   file = "users_5g.json";  search = "Szeged" }
 )
 function Read-Warm([string]$Path) {
-    # Azonos feltételek: a fájl legyen az OS page cache-ében (különben HDD-n a lemez mér).
+    # Equal conditions: the file must be in the OS page cache (otherwise on an HDD we'd measure the disk).
     $fs = [System.IO.File]::OpenRead($Path)
     try {
         $buf = New-Object byte[] (16MB)

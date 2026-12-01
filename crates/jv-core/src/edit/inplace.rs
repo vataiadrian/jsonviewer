@@ -1,19 +1,19 @@
-//! E2: helyben írás a .json-ba (A és D osztály) undo-naplóval.
+//! E2: in-place writes into the .json (classes A and D) with an undo journal.
 //!
-//! **Egység a „piszkos szakasz”**: két egymást követő eredeti (Orig) darab közti maximális
-//! nem-identitás futam — az eredeti rés `[a, b)` és a logikai tartalom `L` (`[ls, le)`).
-//! - **A / D-csere / D-törlés:** ha `|L| ≤ b − a`, az `L` a rés elejére kerül, a maradék `0x20`.
-//!   Ha a rés után a sorban csak (egy) vessző és whitespace áll az LF-ig, a vessző közvetlenül
-//!   `L` mögé költözik, a kitöltés pedig az LF elé (`"x",␠␠␠\n`). Zárójel sosem mozdul (a Skeleton
-//!   konténer-végei rájuk mutatnak).
-//! - **Fájlvég (D-append, utolsó NDJSON-sor törlése, fájlvégi csere):** `L` az `a`-ra, a fájl új
-//!   hossza `a + |L|` (`set_len`).
-//! - Minden más (hosszabb lett, középen) marad a sidecarban (B/C osztály, E3).
+//! **The unit is the "dirty section"**: the maximal non-identity run between two consecutive
+//! original (Orig) pieces: the original gap `[a, b)` and the logical content `L` (`[ls, le)`).
+//! - **A / D-replace / D-delete:** if `|L| ≤ b − a`, `L` goes to the start of the gap and the
+//!   rest is `0x20`. If only (one) comma and whitespace up to the LF follow the gap on the line,
+//!   the comma moves right behind `L` and the padding goes before the LF (`"x",␠␠␠\n`). Brackets
+//!   never move (the Skeleton's container ends point at them).
+//! - **End of file (D-append, deleting the last NDJSON line, replace at EOF):** `L` goes to `a`,
+//!   the new file length is `a + |L|` (`set_len`).
+//! - Everything else (grew, in the middle) stays in the sidecar (class B/C, E3).
 //!
-//! **Napló:** minden érintett, 4 KiB-ra igazított blokk pre-image-e (+ a post-image CRC-je) a
-//! sidecarba kerül ÉS flush-ölődik, mielőtt a .json-hoz nyúlunk. Megszakadt írás után a
-//! [`rollback`] a pre-image-eket visszaírja (idempotens): a .json a régi, a módosítások a
-//! sidecarban — adat nem vész el.
+//! **Journal:** the pre-image of every affected 4 KiB-aligned block (+ the post-image CRC) is
+//! written to the sidecar AND flushed before the .json is touched. After an interrupted write
+//! [`rollback`] writes the pre-images back (idempotent): the .json is the old one, the changes
+//! are in the sidecar, no data is lost.
 
 use super::map::{SpanRange, Written};
 use super::pieces::Buf;
@@ -26,12 +26,12 @@ use std::io;
 use std::path::Path;
 
 pub const BLOCK: u64 = 4096;
-/// Egy véglegesítés pre-image-einek felső korlátja (a napló mérete ennyivel nő).
+/// Upper limit for the pre-images of one commit (the journal grows by this much).
 pub const MAX_JOURNAL: u64 = 64 * 1024 * 1024;
-/// NDJSON-törlésnél a szomszéd sor (a szóközökkel együtt) legfeljebb ekkora lehet.
+/// For an NDJSON delete, the neighbouring line (spaces included) may be at most this large.
 pub const NDJSON_LINE_CAP: u64 = 16 * 1024 * 1024;
 
-/// Egy blokk a naplóban.
+/// One block in the journal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Block {
     pub off: u64,
@@ -39,7 +39,7 @@ pub struct Block {
     pub post_crc: u32,
 }
 
-/// Helyben írás szándéka (a sidecarba írva, a .json érintése ELŐTT).
+/// Intent of an in-place write (written to the sidecar BEFORE the .json is touched).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Intent {
     pub id: u64,
@@ -50,17 +50,17 @@ pub struct Intent {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Class {
-    /// Helyben (A / D-csere / D-törlés, B: whitespace-kölcsönzés): `bytes` a
-    /// `[a, a + bytes.len())` régióra. `stolen`: B osztálynál a `[b, b + tail_len)` régióból
-    /// ellopott whitespace régi offsetjei (A osztálynál üres).
+    /// In place (A / D-replace / D-delete, B: whitespace borrowing): `bytes` for the
+    /// `[a, a + bytes.len())` region. `stolen`: for class B, old offsets of the whitespace stolen
+    /// from the `[b, b + tail_len)` region (empty for class A).
     InPlace {
         bytes: Vec<u8>,
         tail_len: u64,
         stolen: Vec<u64>,
     },
-    /// Fájlvég: `bytes` az `a`-ra, utána csonkolás / bővítés `a + bytes.len()`-re.
+    /// End of file: `bytes` at `a`, then truncate / extend to `a + bytes.len()`.
     Tail { bytes: Vec<u8> },
-    /// Marad a sidecarban; az ok emberi nyelven.
+    /// Stays in the sidecar; the reason in human language.
     Remains(String),
 }
 
@@ -79,7 +79,7 @@ impl SpanPlan {
         !matches!(self.class, Class::Remains(_))
     }
 
-    /// A materializáláshoz (`EditMap::materialize`).
+    /// For materialization (`EditMap::materialize`).
     pub fn written(&self) -> Option<Written> {
         let (region_len, tail_len, stolen) = match &self.class {
             Class::InPlace {
@@ -132,7 +132,7 @@ impl Plan {
     }
 }
 
-/// A piszkos szakaszok: (ls, le, a, b).
+/// The dirty sections: (ls, le, a, b).
 pub fn spans(src: &EditedSource) -> Vec<(u64, u64, u64, u64)> {
     let pieces = src.map.pieces.pieces();
     let base_len = src.map.pieces.base_len();
@@ -164,23 +164,23 @@ fn is_ws(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\r' | b'\n')
 }
 
-/// B osztály: a régió legfeljebb ekkora (a napló pre-image-e is ennyi).
+/// Class B: maximum region size (the journal pre-image is this large too).
 pub const MAX_SLACK_REGION: u64 = 4 * 1024 * 1024;
-/// B osztály: egy szakaszhoz legfeljebb ennyi whitespace lopható.
+/// Class B: at most this much whitespace may be stolen for one section.
 pub const MAX_STOLEN: u64 = 64 * 1024;
 
-/// Egy whitespace-futam (LF nélkül) a régióban, a lopási osztályával (kisebb = előbb).
+/// A whitespace run (without LF) in the region, with its steal class (lower = earlier).
 struct Run {
     start: u64,
     len: u64,
     class: u8,
 }
 
-/// Lopható whitespace keresése a `b`-től előre (a `b` stringen kívül esik — érték-határ),
-/// legfeljebb `end`-ig, amíg `need` bájt össze nem gyűlik. Lopási sorrend (EDITING-RESEARCH
-/// 3. irány): (1) korábbi kitöltés, (2) sorvégi szóköz / CR, (3) `:` utáni szóköz, (4)
-/// behúzás, (5) egyéb tokenközi szóköz. LF és stringen belüli bájt soha; két érték-token közti
-/// utolsó whitespace-bájt sem (pl. `1 2` a gyökérben). Visszaad: (régió vége, ellopott offsetek).
+/// Find stealable whitespace forward from `b` (`b` is outside any string: a value boundary), up
+/// to `end`, until `need` bytes are collected. Steal order (EDITING-RESEARCH direction 3):
+/// (1) earlier padding, (2) trailing space / CR, (3) space after `:`, (4) indentation, (5) other
+/// space between tokens. Never an LF or a byte inside a string; nor the last whitespace byte
+/// between two value tokens (e.g. `1 2` at the root). Returns (region end, stolen offsets).
 fn steal(src: &EditedSource, b: u64, end: u64, need: u64) -> Option<(u64, Vec<u64>)> {
     const STEP: u64 = 64 * 1024;
     let word = |c: u8| !(is_ws(c) || matches!(c, b',' | b':' | b'{' | b'}' | b'[' | b']'));
@@ -188,9 +188,9 @@ fn steal(src: &EditedSource, b: u64, end: u64, need: u64) -> Option<(u64, Vec<u6
     let mut have = 0u64;
     let (mut in_str, mut esc) = (false, false);
     let (mut prev, mut run_start): (u8, Option<u64>) = (b',', None);
-    // Relatív mélység a szakasz szülőjéhez képest. Csak a szakasz saját konténeréből vagy egy
-    // őséből lopunk (mélység = az eddigi minimum): egy testvér konténer belsejéből lopva az
-    // zsugorodna, és a friss indexben „kicsivé” válhatna — a hozzá kulcsolt tények gazdátlanok.
+    // Depth relative to the section's parent. We only steal from the section's own container or an
+    // ancestor (depth = running minimum): stealing from inside a sibling container would shrink it,
+    // and it could become "small" in the fresh index, orphaning the facts keyed to it.
     let (mut depth, mut min_depth) = (0i64, 0i64);
     let mut pos = b;
     'scan: while pos < end {
@@ -229,7 +229,7 @@ fn steal(src: &EditedSource, b: u64, end: u64, need: u64) -> Option<(u64, Vec<u6
                 } else {
                     4
                 };
-                // Két érték-token között egy bájtnak maradnia kell.
+                // One byte must remain between two value tokens.
                 let len = if word(before) && word(c) {
                     len - 1
                 } else {
@@ -263,7 +263,7 @@ fn steal(src: &EditedSource, b: u64, end: u64, need: u64) -> Option<(u64, Vec<u6
     if have < need {
         return None;
     }
-    // A legjobb osztályúakból lopunk; egy futamon belül a végéről (a következő token elől).
+    // Steal from the best class first; within a run, from its end (just before the next token).
     let mut order: Vec<usize> = (0..runs.len()).collect();
     order.sort_by_key(|&i| runs.get(i).map_or(u8::MAX, |r| r.class));
     let mut stolen = Vec::with_capacity(usize::try_from(need).unwrap_or(0));
@@ -282,7 +282,7 @@ fn steal(src: &EditedSource, b: u64, end: u64, need: u64) -> Option<(u64, Vec<u6
     Some((r1, stolen))
 }
 
-/// Osztályozás: mi írható helyben, és hogyan.
+/// Classification: what can be written in place, and how.
 pub fn plan(src: &EditedSource, format: Format) -> Plan {
     let base_len = src.map.pieces.base_len();
     let mut journal = 0u64;
@@ -290,9 +290,9 @@ pub fn plan(src: &EditedSource, format: Format) -> Plan {
     let mut out = Vec::new();
     let all = spans(src);
     for (i, &(ls, le, a, b)) in all.iter().enumerate() {
-        // A következő szakasz rése: a vessző-áthelyezés nem nyúlhat bele.
+        // The next section's gap: the comma relocation must not reach into it.
         let next_a = all.get(i + 1).map_or(base_len, |n| n.2);
-        // A szakasz mögötti whitespace / vessző (a tények szétválogatásához).
+        // Whitespace / comma after the section (for sorting the facts).
         let after = src.read_range(le, le + 256);
         let ext_end = le + after.iter().take_while(|&&c| is_ws(c) || c == b',').count() as u64;
         let l = le - ls;
@@ -328,7 +328,7 @@ pub fn plan(src: &EditedSource, format: Format) -> Plan {
                         ))
                     } else {
                         journal += cost;
-                        // L, majd a régi [b, r1) az ellopott whitespace nélkül: azonos hossz.
+                        // L, then the old [b, r1) without the stolen whitespace: same length.
                         let mut bytes = src.read_range(ls, le).into_owned();
                         let old = src.base.read_range(b, r1);
                         let mut k = 0usize;
@@ -364,7 +364,7 @@ pub fn plan(src: &EditedSource, format: Format) -> Plan {
                             .all(|&c| c == b',' || matches!(c, b' ' | b'\t' | b'\r'))
                 });
             let ndjson_too_long = format == Format::Ndjson && l == 0 && {
-                // A törölt sor (és LF-je) helyére kerülő szóközök a következő sorhoz tapadnak.
+                // The spaces replacing the deleted line (and its LF) attach to the next line.
                 let rest = src.base.read_range(b, (b + NDJSON_LINE_CAP).min(base_len));
                 match rest.iter().position(|&c| c == b'\n') {
                     Some(n) => gap + n as u64 > NDJSON_LINE_CAP,
@@ -462,8 +462,8 @@ fn read_exact_at(f: &File, off: u64, len: u64) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// A napló-blokkok (pre-image, post-image) a tervből; a `f` a jelenlegi .json (olvasásra).
-/// Az egymást érintő / átfedő blokkokat összevonja.
+/// Journal blocks (pre-image, post-image) from the plan; `f` is the current .json (for
+/// reading). Touching / overlapping blocks are merged.
 pub fn build(plan: &Plan, f: &File, id: u64) -> io::Result<(Intent, Vec<Vec<u8>>)> {
     let len = plan.len_before;
     let mut ranges: Vec<(u64, u64)> = Vec::new();
@@ -541,7 +541,8 @@ pub fn build(plan: &Plan, f: &File, id: u64) -> io::Result<(Intent, Vec<Vec<u8>>
 
 #[derive(Debug)]
 pub enum WriteError {
-    /// A .json a szándék rögzítése óta megváltozott (más program írt bele): nem írtunk.
+    /// The .json changed since the intent was recorded (another program wrote to it): nothing
+    /// written.
     Changed,
     Io(io::Error),
 }
@@ -555,8 +556,8 @@ impl std::fmt::Display for WriteError {
     }
 }
 
-/// A szándék végrehajtása az írható `f` handle-en: ellenőrzés (hossz + minden pre-image), írás,
-/// hossz-igazítás, tartós flush. `fail_after`: tesztekhez — ennyi blokk után „összeomlik”.
+/// Execute the intent on the writable handle `f`: verify (length + every pre-image), write,
+/// adjust length, durable flush. `fail_after`: for tests, "crashes" after this many blocks.
 pub fn execute(
     f: &File,
     intent: &Intent,
@@ -578,7 +579,7 @@ pub fn execute(
     }
     for (i, (b, post)) in intent.blocks.iter().zip(posts).enumerate() {
         if fail_after == Some(i) {
-            // Szimulált összeomlás: félbehagyott írás (fél blokk), flush nélkül.
+            // Simulated crash: half-finished write (half a block), no flush.
             let half = post.get(..post.len() / 2).unwrap_or(&[]);
             let _ = write_all_at(f, half, b.off);
             return Err(WriteError::Io(io::Error::other("szimulált összeomlás")));
@@ -591,8 +592,8 @@ pub fn execute(
     f.sync_all().map_err(WriteError::Io)
 }
 
-/// Visszagörgetés (helyreállítás megszakadt írás után): a pre-image-ek visszaírása és az
-/// eredeti hossz, tartós flush. Idempotens.
+/// Rollback (recovery after an interrupted write): write back the pre-images and the original
+/// length, durable flush. Idempotent.
 pub fn rollback(f: &File, intent: &Intent) -> io::Result<()> {
     if f.metadata()?.len() < intent.len_before {
         f.set_len(intent.len_before)?;
@@ -604,8 +605,8 @@ pub fn rollback(f: &File, intent: &Intent) -> io::Result<()> {
     f.sync_all()
 }
 
-/// Írásra nyitás a saját commithoz: `FILE_SHARE_READ | FILE_SHARE_DELETE` (idegen író nem
-/// nyithatja meg közben; ha már nyitva tartja, ez 32-vel elbukik → nem írunk).
+/// Open for writing for our own commit: `FILE_SHARE_READ | FILE_SHARE_DELETE` (no foreign
+/// writer can open it meanwhile; if one already holds it, this fails with 32 → we don't write).
 pub fn open_rw(path: &Path) -> io::Result<File> {
     let mut o = std::fs::OpenOptions::new();
     o.read(true).write(true);
@@ -617,24 +618,25 @@ pub fn open_rw(path: &Path) -> io::Result<File> {
     o.open(path)
 }
 
-/// Egy véglegesítés eredménye.
+/// Result of a commit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommitReport {
-    /// Helyben beírt szakaszok és a fizikailag írt bájtok.
+    /// Sections written in place, and the bytes physically written.
     pub written: usize,
     pub bytes: u64,
-    /// A sidecarban maradt szakaszok: (logikai kezdet a véglegesítés ELŐTT, ok).
+    /// Sections left in the sidecar: (logical start BEFORE the commit, reason).
     pub remaining: Vec<(u64, String)>,
     pub len_after: u64,
-    /// Maradt-e függő módosítás (különben a sidecar törlődött, a zár elengedhető).
+    /// Whether pending changes remain (otherwise the sidecar was deleted and the lock can be
+    /// released).
     pub pending_left: bool,
 }
 
 #[derive(Debug)]
 pub enum CommitError {
-    /// Nem írtunk semmit (a .json és a sidecar is a régi).
+    /// Nothing was written (both the .json and the sidecar are the old ones).
     NotWritten(String),
-    /// Megszakadt; a megnyitáskori helyreállítás rendbe teszi (a napló a sidecarban).
+    /// Interrupted; recovery at open time fixes it up (the journal is in the sidecar).
     Interrupted(String),
 }
 
@@ -650,22 +652,24 @@ impl std::fmt::Display for CommitError {
     }
 }
 
-/// A zár kezelése a commit idejére (az app `BaseGuard`-ja).
+/// Lock handling for the duration of the commit (the app's `BaseGuard`).
 pub trait Lock {
     fn release(&mut self);
     fn acquire(&mut self);
 }
 
-/// A teljes helyben írás (E2), lépésenként:
-/// 1. terv + napló-blokkok, a szándék a sidecarba (flush);
-/// 2. a leképezés leválasztása (unmap háttérszálon) — a saját írás alatt nincs élő mmap-szelet;
-/// 3. a zár elengedése, azonnal RW-megnyitás `FILE_SHARE_WRITE` nélkül (a résben bejutott
-///    idegen író → 32, vagy a pre-image-ellenőrzés bukik → nem írunk);
-/// 4. írás + `FlushFileBuffers`, új ujjlenyomat;
-/// 5. **commit-pont:** a sidecar atomi cseréje a megmaradt függő állapottal, vagy törlése;
-/// 6. a `Source` újranyitása (remap) a hívó szálon, a zár vissza (ha maradt függő módosítás).
+/// The full in-place write (E2), step by step:
+/// 1. plan + journal blocks, intent into the sidecar (flush);
+/// 2. detach the mapping (unmap on a background thread): no live mmap slice during our write;
+/// 3. release the lock, immediately reopen RW without `FILE_SHARE_WRITE` (a foreign writer that
+///    slipped into the gap → 32, or the pre-image check fails → we don't write);
+/// 4. write + `FlushFileBuffers`, new fingerprint;
+/// 5. **commit point:** atomically replace the sidecar with the remaining pending state, or
+///    delete it;
+/// 6. reopen the `Source` (remap) on the calling thread, re-take the lock (if pending changes
+///    remain).
 ///
-/// `fail_after`: tesztekhez — szimulált összeomlás az n. blokk írása közben (takarítás nélkül).
+/// `fail_after`: for tests, a simulated crash while writing block n (no cleanup).
 pub fn commit(
     src: &mut EditedSource,
     path: &Path,
@@ -685,8 +689,8 @@ pub fn commit(
         })
         .collect();
     if plan.spans.is_empty() {
-        // A szerkesztések nettó hatása nulla (pl. beszúrás, majd törlése): nincs mit írni,
-        // nincs mit őrizni — a sidecar törölhető.
+        // The edits' net effect is zero (e.g. insert, then delete it): nothing to write, nothing to
+        // keep; the sidecar can be deleted.
         src.map.materialize(&[], &[], plan.len_before);
         if let Some(w) = writer.take() {
             let _ = w.delete();
@@ -727,8 +731,8 @@ pub fn commit(
         .sum();
     let intent_at = w.log_intent(&intent).map_err(|e| nw(e.to_string()))?;
     let mode = src.mode();
-    // 2) Leválasztás: a régi leképezés háttérszálon szűnik meg. Csökkenő fájlméretnél meg kell
-    //    várni (Windows: leképezett fájl nem csonkolható — 1224), különben nem.
+    // 2) Detach: the old mapping goes away on a background thread. With a shrinking file we must
+    //    wait for it (Windows: a mapped file cannot be truncated, error 1224); otherwise not.
     if let Some(m) = src.detach_base().into_unmap() {
         let h = std::thread::Builder::new()
             .name("jv-unmap".into())
@@ -744,7 +748,7 @@ pub fn commit(
         src.set_base(s);
         Ok(())
     };
-    // Visszalépés írás nélkül: a szándék törlése, a forrás és a zár vissza.
+    // Back out without writing: drop the intent, restore the source and the lock.
     let abort =
         |src: &mut EditedSource, w: &mut SidecarWriter, lock: &mut dyn Lock, why: String| {
             let _ = w.truncate_to(intent_at);
@@ -771,7 +775,7 @@ pub fn commit(
             return Err(abort(src, w, lock, WriteError::Changed.to_string()));
         }
         Err(WriteError::Io(e)) if fail_after.is_some() => {
-            // Szimulált összeomlás: semmi takarítás (a megnyitáskori helyreállítást teszteljük).
+            // Simulated crash: no cleanup (we are testing recovery at open time).
             return Err(CommitError::Interrupted(e.to_string()));
         }
         Err(WriteError::Io(e)) => {
@@ -789,7 +793,7 @@ pub fn commit(
     let mut next = src.map.clone();
     next.materialize(&plan.ranges(), &plan.written(), plan.len_after);
     let pending_left = next.pending() > 0;
-    // 5) Commit-pont.
+    // 5) Commit point.
     let committed = fp.and_then(|fp| {
         if pending_left {
             let h = Header {
@@ -806,7 +810,8 @@ pub fn commit(
         }
     });
     if let Err(e) = committed {
-        // A sidecar nem cserélhető: a .json-t azonnal visszagörgetjük (a régi napló érvényes).
+        // The sidecar cannot be replaced: roll the .json back immediately (the old journal is
+        // valid).
         let rolled = rollback(&rw, &intent).is_ok();
         drop(rw);
         if rolled {
@@ -818,11 +823,11 @@ pub fn commit(
     }
     drop(rw);
     if !pending_left && let Some(w) = writer.take() {
-        // Nincs több függő módosítás: a sidecar törlése a commit-pont.
+        // No pending changes left: deleting the sidecar is the commit point.
         let _ = w.delete();
     }
     src.map = next;
-    // 6) Új leképezés a hívó (UI) szálon.
+    // 6) New mapping on the calling (UI) thread.
     reopen(src).map_err(CommitError::Interrupted)?;
     if pending_left {
         lock.acquire();
@@ -836,9 +841,9 @@ pub fn commit(
     })
 }
 
-/// Megnyitáskor, a `Source` ELŐTT: ha a sidecar egy félbeszakadt helyben írás szándékával
-/// végződik, a pre-image-ek visszaírása, a szándék levágása és a fejléc-ujjlenyomat frissítése.
-/// `Ok(Some(üzenet))`, ha helyreállítás történt.
+/// At open time, BEFORE the `Source`: if the sidecar ends with the intent of an interrupted
+/// in-place write, write back the pre-images, cut off the intent and refresh the header
+/// fingerprint. `Ok(Some(message))` if a recovery happened.
 pub fn recover_interrupted(base: &Path, side: &Path) -> io::Result<Option<String>> {
     let Some(l) = sidecar::read(side)? else {
         return Ok(None);
@@ -853,7 +858,7 @@ pub fn recover_interrupted(base: &Path, side: &Path) -> io::Result<Option<String
     let keep = l.records.len() - 1;
     let end = sidecar::end_of(&l, keep);
     let mut w = SidecarWriter::resume(side, end, 0)?;
-    // A tartalom a régi: méret, azonosító és minták egyeznek, csak az mtime új.
+    // The content is the old one: size, id and samples match, only the mtime is new.
     let same = fp.len == l.header.base.len
         && fp.file_id == l.header.base.file_id
         && fp.samples == l.header.base.samples;

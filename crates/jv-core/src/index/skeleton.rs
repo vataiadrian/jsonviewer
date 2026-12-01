@@ -1,19 +1,19 @@
 use crate::config::Format;
 use crate::error::ParseError;
 
-/// Még nyitott konténer vége.
+/// End of a container that is still open.
 pub const OPEN_END: u64 = u64::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContainerKind {
-    /// Virtuális gyökér: gyerekei a top-level értékek (JSON-ban 1, NDJSON-ban soronként 1).
+    /// Virtual root: its children are the top-level values (1 in JSON, 1 per line in NDJSON).
     Root,
     Object,
     Array,
 }
 
-/// Egy checkpoint: a nagy konténer `ordinal`-adik gyereke az `offset`-en kezdődik
-/// (objektumtagnál a kulcs nyitó idézőjelén).
+/// A checkpoint: the big container's `ordinal`-th child starts at `offset`
+/// (for object members, at the key's opening quote).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct Checkpoint {
@@ -21,29 +21,29 @@ pub struct Checkpoint {
     pub ordinal: u64,
 }
 
-/// Sorszám-jelölő: az `offset` előtt `newlines_before` darab `\n` van. Explicit (offset, darab)
-/// pár — a tömbindexben implicit stride-kulcs egy hosszváltoztató mentés utáni átbázisolást nem
-/// élne túl (EDITING-PLAN §3).
+/// Line marker: there are `newlines_before` `\n`s before `offset`. An explicit (offset, count)
+/// pair — a stride key implicit in the array index would not survive rebasing after a
+/// length-changing save (EDITING-PLAN §3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LineMark {
     pub offset: u64,
     pub newlines_before: u64,
 }
 
-/// Nagy (span >= T) konténer. A vektorban pre-order sorrendben (start szerint rendezve) állnak.
+/// Big (span >= T) container. Stored in pre-order in the vector (sorted by start).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BigContainer {
     pub start: u64,
-    /// Záró zárójel utáni offset; [`OPEN_END`], amíg nyitott.
+    /// Offset after the closing bracket; [`OPEN_END`] while open.
     pub end: u64,
     pub child_count: u64,
-    /// Szülő indexe; gyökérnél `u32::MAX`.
+    /// Parent index; `u32::MAX` for the root.
     pub parent: u32,
     pub kind: ContainerKind,
     pub depth: u32,
-    /// Hiba miatt lett lezárva (csonka fájl, NDJSON-sorvég, nem egyező zárójel).
+    /// Closed due to an error (truncated file, NDJSON line end, mismatched bracket).
     pub truncated: bool,
-    /// Az első gyerek mindig checkpoint, utána minden >= C távolságra lévő.
+    /// The first child is always a checkpoint; after that, every child >= C away.
     pub checkpoints: Vec<Checkpoint>,
 }
 
@@ -52,7 +52,7 @@ impl BigContainer {
         self.end == OPEN_END
     }
 
-    /// Az `ordinal`-adik gyerekhez legközelebbi, nem későbbi checkpoint.
+    /// The nearest checkpoint at or before the `ordinal`-th child.
     pub fn checkpoint_for_ordinal(&self, ordinal: u64) -> Option<Checkpoint> {
         let i = self.checkpoints.partition_point(|c| c.ordinal <= ordinal);
         i.checked_sub(1)
@@ -60,7 +60,7 @@ impl BigContainer {
             .copied()
     }
 
-    /// Az `offset`-hez legközelebbi, nem későbbi checkpoint.
+    /// The nearest checkpoint at or before `offset`.
     pub fn checkpoint_for_offset(&self, offset: u64) -> Option<Checkpoint> {
         let i = self.checkpoints.partition_point(|c| c.offset <= offset);
         i.checked_sub(1)
@@ -69,13 +69,13 @@ impl BigContainer {
     }
 }
 
-/// A teljes fájl globális, ritka indexe.
+/// Global, sparse index of the whole file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Skeleton {
     pub format: Format,
     pub file_len: u64,
     pub containers: Vec<BigContainer>,
-    /// Offset szerint növekvő jelölők (indexeléskor `line_stride`-onként).
+    /// Markers in ascending offset order (one per `line_stride` during indexing).
     pub line_table: Vec<LineMark>,
     pub line_stride: u64,
     pub errors: Vec<ParseError>,
@@ -103,11 +103,11 @@ impl Skeleton {
         self.containers.first()
     }
 
-    /// A `start` offseten kezdődő nagy (valódi, nem virtuális gyökér) konténer indexe.
+    /// Index of the big (real, not virtual-root) container starting at offset `start`.
     ///
-    /// A virtuális gyökér (0. index) kimarad: ha a fájl a 0. bájton `{`/`[`-mal kezdődik, a gyökér
-    /// és a top-level érték startja egybeesik, és a duplikált kulcsú bináris keresés bármelyiket
-    /// adhatná.
+    /// The virtual root (index 0) is skipped: if the file starts with `{`/`[` at byte 0, the
+    /// root and the top-level value share a start, and a binary search over duplicate keys
+    /// could return either.
     pub fn big_at(&self, start: u64) -> Option<u32> {
         let real = self.containers.get(1..)?;
         let i = real.binary_search_by_key(&start, |c| c.start).ok()?;
@@ -118,7 +118,8 @@ impl Skeleton {
         self.containers.get(idx as usize)
     }
 
-    /// 0-alapú sorszám egy offsethez (a sorszám-táblából + legfeljebb `line_stride` bájt számolásával).
+    /// 0-based line number for an offset (from the line table + counting at most
+    /// `line_stride` bytes).
     pub fn line_of<S: crate::bytes::ByteSource + ?Sized>(
         &self,
         src: &S,
@@ -159,7 +160,7 @@ impl Skeleton {
     }
 }
 
-/// Inkrementális frissítés a UI-szálnak (append-only, zár nélkül alkalmazható).
+/// Incremental update for the UI thread (append-only, can be applied without a lock).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SkeletonDelta {
     pub new_containers: Vec<BigContainer>,

@@ -1,4 +1,5 @@
-//! Indexelés: szekvenciális és párhuzamos (reader → rayon Pass A/B → sorrendtartó builder) driver.
+//! Indexing: sequential and parallel (reader → rayon Pass A/B → order-preserving builder)
+//! drivers.
 
 mod builder;
 mod parallel;
@@ -22,7 +23,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Események a UI felé.
+/// Events sent to the UI.
 #[derive(Debug)]
 pub enum IndexEvent {
     Delta(SkeletonDelta),
@@ -36,8 +37,9 @@ pub fn has_bom(bytes: &[u8]) -> bool {
     bytes.starts_with(&BOM)
 }
 
-/// A fájl eleji UTF-8 BOM-ot az indexelő szóköznek látja (F1): így a valid, BOM-mal mentett
-/// JSON is megjelenik, és a pozíciók nem tolódnak. Csak az első 3 bájtot érintő chunkot másolja.
+/// The indexer sees a UTF-8 BOM at the start of the file as spaces (F1): a valid JSON saved
+/// with a BOM still shows up, and positions do not shift. Only copies a chunk touching the
+/// first 3 bytes.
 fn mask_bom(start: usize, chunk: &[u8], file_bom: bool) -> std::borrow::Cow<'_, [u8]> {
     if !file_bom || start >= BOM.len() {
         return std::borrow::Cow::Borrowed(chunk);
@@ -49,7 +51,7 @@ fn mask_bom(start: usize, chunk: &[u8], file_bom: bool) -> std::borrow::Cow<'_, 
     std::borrow::Cow::Owned(v)
 }
 
-/// Referencia-index: bájtonkénti tokenizálás, egyetlen menet. Tesztekhez (orákulum).
+/// Reference index: byte-by-byte tokenization, single pass. For tests (oracle).
 pub fn index_reference(bytes: &[u8], cfg: &IndexConfig) -> Skeleton {
     let ndjson = cfg.format == Format::Ndjson;
     let masked = mask_bom(0, bytes, has_bom(bytes));
@@ -85,7 +87,7 @@ fn chunk_bounds(len: usize, cfg: &IndexConfig) -> Vec<(usize, usize)> {
     out
 }
 
-/// Szekvenciális, blokkos index memóriában lévő adatra (kis fájlok, tesztek).
+/// Sequential block-based index over in-memory data (small files, tests).
 pub fn index_slice(bytes: &[u8], cfg: &IndexConfig) -> Result<Skeleton, CoreError> {
     cfg.validate()?;
     let file_bom = has_bom(bytes);
@@ -106,8 +108,8 @@ pub fn index_slice(bytes: &[u8], cfg: &IndexConfig) -> Result<Skeleton, CoreErro
     Ok(b.into_skeleton())
 }
 
-/// Ugyanaz, mint a párhuzamos pipeline (chunk-lokális Stage 2 + stitch), de egy szálon,
-/// determinisztikusan — a differenciális tesztekhez és a benchmarkhoz.
+/// Same as the parallel pipeline (chunk-local Stage 2 + stitch), but single-threaded and
+/// deterministic — for differential tests and the benchmark.
 pub fn index_slice_staged(bytes: &[u8], cfg: &IndexConfig) -> Result<Skeleton, CoreError> {
     cfg.validate()?;
     let file_bom = has_bom(bytes);
@@ -129,7 +131,8 @@ pub fn index_slice_staged(bytes: &[u8], cfg: &IndexConfig) -> Result<Skeleton, C
     Ok(b.into_skeleton())
 }
 
-/// Egy chunk útja a pipeline-ban. A buffer a builderig él → a pool mérete korlátozza a RAM-ot.
+/// A chunk's journey through the pipeline. The buffer lives until the builder → the pool size
+/// bounds RAM.
 struct Work {
     buf: Vec<u8>,
     toks: ChunkTokens,
@@ -191,7 +194,8 @@ fn reader_loop<R: Read>(
     let ndjson = cfg.format == Format::Ndjson;
     let mut k = 0usize;
     let mut offset = 0u64;
-    // Az első chunk legalább 3 bájt, hogy a BOM-ot egyben lássuk (a chunkhatár az eredményt nem érinti).
+    // The first chunk is at least 3 bytes so the BOM is seen whole (chunk boundaries do not
+    // affect the result).
     let mut size = cfg.first_chunk_size.max(BOM.len());
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -208,7 +212,7 @@ fn reader_loop<R: Read>(
         };
         work.buf.truncate(n);
         if k == 0 && has_bom(&work.buf) {
-            // UTF-8 BOM → szóköz (F1): a pozíciók nem tolódnak, a tokenizáló whitespace-nek látja.
+            // UTF-8 BOM → spaces (F1): positions don't shift; the tokenizer sees whitespace.
             if let Some(head) = work.buf.get_mut(..BOM.len()) {
                 head.fill(b' ');
             }
@@ -240,10 +244,11 @@ fn reader_loop<R: Read>(
     }
 }
 
-/// Párhuzamos indexelés egy olvasóból. Blokkol, amíg kész; a deltákat `sink` kapja.
+/// Parallel indexing from a reader. Blocks until done; deltas go to `sink`.
 ///
-/// Szálak: 1 reader (szekvenciális `read`), rayon pool (Pass A, Pass B), a hívó szál a builder.
-/// RAM-plafon: `in_flight × (chunk + tokenek)`; a buffer csak a builder után kerül vissza.
+/// Threads: 1 reader (sequential `read`), rayon pool (Pass A, Pass B), the calling thread
+/// runs the builder. RAM ceiling: `in_flight × (chunk + tokens)`; a buffer is only returned
+/// after the builder.
 pub fn index_stream<R: Read + Send>(
     reader: R,
     file_len: u64,
@@ -258,10 +263,11 @@ pub fn index_stream<R: Read + Send>(
         let (free_tx, free_rx) = bounded::<Work>(cfg.in_flight);
         for _ in 0..cfg.in_flight {
             let work = Work {
-                // Az első (nagyobb) blokkot olvasó buffer egyszer megnő, a többi a chunk-mérethez igazodik.
+                // The buffer reading the first (larger) block grows once; the rest match the
+                // chunk size.
                 buf: Vec::with_capacity(cfg.chunk_size),
-                // Előre a várható méretre (JSON-ban tipikusan ~0,27 token/bájt), hogy a duplázódó
-                // növekedés ne foglaljon 2× annyit chunkonként.
+                // Pre-sized to the expected size (typically ~0.27 tokens/byte in JSON), so
+                // doubling growth doesn't allocate 2× as much per chunk.
                 toks: ChunkTokens {
                     positions: Vec::with_capacity(cfg.chunk_size / 3),
                     string_resets: Vec::new(),
@@ -275,8 +281,8 @@ pub fn index_stream<R: Read + Send>(
         }
         let reader_tx = msg_tx.clone();
         s.spawn(move || reader_loop(reader, cfg, &free_rx, &reader_tx, cancel));
-        // A Pass B taskok ugyanerre a csatornára küldenek; a builder szál tartja a küldőt,
-        // ezért a csatorna nem zárul le — a megszakítást timeouttal vesszük észre.
+        // Pass B tasks send on this same channel; the builder thread holds the sender, so the
+        // channel never closes — cancellation is noticed via a timeout.
         let b_tx = msg_tx;
 
         let mut builder = Builder::new(cfg, file_len);
@@ -310,7 +316,7 @@ pub fn index_stream<R: Read + Send>(
                     parity,
                 } => {
                     pending_a.insert(k, (start, work, parity));
-                    // Sorrendi prefix: chunkonként egy állapot-átmenet (2 bit), O(1).
+                    // Sequential prefix: one state transition (2 bits) per chunk, O(1).
                     while let Some((start, mut work, parity)) = pending_a.remove(&next_a) {
                         let entry = state;
                         state = parity.apply(state);
@@ -323,7 +329,8 @@ pub fn index_stream<R: Read + Send>(
                                 work.toks.clear();
                                 let exit = scan::tokenize(&work.buf, entry, ndjson, &mut work.toks);
                                 LineCounts::compute(&work.buf, start, stride, &mut work.lines);
-                                // Párhuzamos Stage 2: a chunk lokális építése még itt, a workeren.
+                                // Parallel Stage 2: the chunk's local build happens here, on
+                                // the worker.
                                 work.stage2 = local_stage2(&work.buf, start, &work.toks, &task_cfg);
                                 exit
                             }));
@@ -356,7 +363,7 @@ pub fn index_stream<R: Read + Send>(
                             &work.lines,
                         );
                         since_delta += work.buf.len() as u64;
-                        // A buffer visszakerül a poolba; ha a reader már kilépett, nem baj.
+                        // The buffer goes back to the pool; fine if the reader has already exited.
                         let _ = free_tx.send(work);
                         next_b += 1;
                         if first || since_delta >= cfg.delta_bytes {
@@ -369,7 +376,7 @@ pub fn index_stream<R: Read + Send>(
                 Msg::ReaderDone { chunks, bytes } => {
                     total_chunks = Some(chunks);
                     if bytes != file_len {
-                        // A fájl rövidebb lett olvasás közben: a ténylegesen olvasott hossz számít.
+                        // The file shrank while reading: the actually read length counts.
                         builder.set_file_len(bytes);
                     }
                 }
@@ -383,18 +390,18 @@ pub fn index_stream<R: Read + Send>(
     })
 }
 
-/// Fájl megnyitása az indexelő / kereső szekvenciális olvasásához.
+/// Opens a file for sequential reading by the indexer / search.
 ///
-/// Szándékosan NINCS `FILE_FLAG_SEQUENTIAL_SCAN` Windowson: mérve (`examples/diskread.rs`,
-/// 7200 rpm HDD, 32 GiB RAM) a flaggel olvasott lapokat a Windows nem tartotta meg a
-/// gyorsítótárban — egy 1 GiB-os fájl második megnyitása is a lemezről jött (199 MiB/s),
-/// flag nélkül a gyorsítótárból (8 GiB/s). A hideg olvasás sebességén a flag nem változtatott
-/// (váltakozó tartományokon 134–197 MiB/s mindkét esetben, a lemezterület szerint szórva).
+/// Deliberately NO `FILE_FLAG_SEQUENTIAL_SCAN` on Windows: measured (`examples/diskread.rs`,
+/// 7200 rpm HDD, 32 GiB RAM), Windows did not keep pages read with the flag in the cache —
+/// a second open of a 1 GiB file also came from disk (199 MiB/s), without the flag from the
+/// cache (8 GiB/s). The flag did not change cold read speed (134–197 MiB/s on alternating
+/// ranges in both cases, varying with disk location).
 pub fn open_sequential(path: &Path) -> std::io::Result<std::fs::File> {
     std::fs::File::open(path)
 }
 
-/// Háttérindexelés kezelője. Drop-kor leállítja az indexelőt.
+/// Background indexing handle. Stops the indexer on drop.
 pub struct IndexHandle {
     pub events: Receiver<IndexEvent>,
     cancel: Arc<AtomicBool>,
@@ -412,8 +419,8 @@ impl Drop for IndexHandle {
     }
 }
 
-/// Háttérszálon indexeli a fájlt; az események a visszaadott csatornán érkeznek.
-/// `file_len`: a megnyitáskori (mmap-elt) hossz — ennél többet nem olvasunk.
+/// Indexes the file on a background thread; events arrive on the returned channel.
+/// `file_len`: length at open time (as mmapped) — we never read more than this.
 pub fn spawn_index_file(
     path: &Path,
     file_len: u64,

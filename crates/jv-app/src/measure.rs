@@ -1,6 +1,6 @@
-//! Mérőmód (`--measure out.json`): valódi ablakban, valódi fájlon végigjátszik egy forgatókönyvet
-//! (megnyitás → első sorok → teljes index → görgetés középre/végére → keresés + ugrás → képernyőkép),
-//! és a mért időket + RSS-t JSON-ba írja, majd bezárja az ablakot.
+//! Measure mode (`--measure out.json`): plays a scripted scenario in a real window on a real file
+//! (open → first rows → full index → scroll to middle/end → search + jump → screenshot),
+//! writes the measured timings + RSS to JSON, then closes the window.
 
 use crate::app::App;
 use crate::util::encode_png;
@@ -114,8 +114,9 @@ impl Measure {
                     self.put_mem(app, "first_rows");
                     self.go(Phase::WaitIndex);
                 } else if !d.indexing() && self.frames > 30 {
-                    // Az index kész, de egyetlen sor sem jeleníthető meg (pl. bináris / BOM-os fájl):
-                    // ezt is rögzítjük, és megyünk tovább a képernyőképig.
+                    // The index is done, but not a single row can be displayed (e.g. a binary /
+                    // BOM-prefixed file):
+                    // record that too, and continue on to the screenshot.
                     self.put("file_bytes", d.src.len());
                     self.put_str("first_rows", "nincs megjeleníthető sor");
                     self.go(Phase::WaitIndex);
@@ -150,8 +151,10 @@ impl Measure {
                         self.put_str("index_error", &e);
                     }
                     self.put_mem(app, "after_index");
-                    // A görgetési teszthez a legnagyobb látható konténert kinyitjuk (JSON: a `users`
-                    // tömb), különben csak néhány sor lenne és a mérés semmit sem mondana.
+                    // For the scroll test, expand the largest visible container (JSON: the `users`
+                    // array);
+                    // otherwise there would be only a few rows and the measurement would say
+                    // nothing.
                     if let Some(d) = &mut app.doc {
                         let biggest = d
                             .visible(0, 50)
@@ -169,8 +172,9 @@ impl Measure {
                 }
             }
             Phase::ScrollMid => {
-                // Minden képkockán ~1000 sort ugrunk: a látható sorok cache-e sosem talál,
-                // így ez a legrosszabb eset (folyamatos gyors görgetés a fájl közepén).
+                // Jump ~1000 rows every frame: the visible-rows cache never hits, so this is the
+                // worst case
+                // (continuous fast scrolling in the middle of the file).
                 if self.frames > 1 {
                     self.scroll_frames_ms
                         .push(app.last_frame_cpu.as_secs_f64() * 1000.0);
@@ -235,7 +239,7 @@ impl Measure {
                     self.put("search_first_hit_ms", first);
                     self.put("search_total_ms", total);
                     self.put("search_hits", hits);
-                    // Ugrás a középső tárolt találatra: csak az ősei nyílnak ki.
+                    // Jump to the middle stored hit: only its ancestors get expanded.
                     if stored > 0 {
                         let t = Instant::now();
                         app.goto_hit(stored / 2);

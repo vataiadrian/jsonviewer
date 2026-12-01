@@ -1,6 +1,6 @@
-//! Szigorú RFC 8259 validátor a szerkesztési vázlatokhoz. A toleráns ablak-parsert (hibás
-//! fájlok megjelenítése) szándékosan nem érinti: a darablistába csak pontosan egy érvényes
-//! JSON-érték kerülhet (EDITING-PLAN §4). Iteratív — a mély beágyazás nem okoz stack overflow-t.
+//! Strict RFC 8259 validator for edit drafts. Deliberately separate from the tolerant window
+//! parser (which displays broken files): only exactly one valid JSON value may enter the piece
+//! table (EDITING-PLAN §4). Iterative, so deep nesting cannot overflow the stack.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VKind {
@@ -20,12 +20,12 @@ impl VKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VError {
-    /// Bájt-pozíció a vázlatban.
+    /// Byte position in the draft.
     pub at: usize,
     pub msg: &'static str,
 }
 
-/// Az érvényes érték: fajta és a whitespace nélküli `[start, end)` tartomány.
+/// The valid value: its kind and the `[start, end)` range without surrounding whitespace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Valid {
     pub kind: VKind,
@@ -59,7 +59,7 @@ impl P<'_> {
 
     fn string(&mut self) -> Result<(), VError> {
         let start = self.i;
-        self.i += 1; // nyitó "
+        self.i += 1; // opening "
         loop {
             match self.peek() {
                 None => return err(start, "lezáratlan string"),
@@ -138,26 +138,26 @@ impl P<'_> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum St {
-    /// Konténer nyitása után: első elem vagy záró.
+    /// After a container opens: first element or closer.
     First,
-    /// Vessző után: kötelező elem.
+    /// After a comma: an element is required.
     Next,
-    /// Elem után: vessző vagy záró.
+    /// After an element: comma or closer.
     After,
 }
 
-/// Pontosan egy JSON-érték, előtte-utána legfeljebb whitespace.
+/// Exactly one JSON value, with at most whitespace before and after.
 pub fn validate_value(b: &[u8]) -> Result<Valid, VError> {
     let mut p = P { b, i: 0 };
     p.ws();
     let start = p.i;
     let first = p.peek();
-    // (objektum-e, állapot)
+    // (is_object, state)
     let mut stack: Vec<(bool, St)> = Vec::new();
     let mut kind = None;
     loop {
         p.ws();
-        // Konténeren belül: elválasztók / záró / kulcs.
+        // Inside a container: separators / closer / key.
         if let Some(&(obj, st)) = stack.last() {
             let c = p.peek();
             match (st, c) {
@@ -221,7 +221,7 @@ pub fn validate_value(b: &[u8]) -> Result<Valid, VError> {
                 p.ws();
             }
         }
-        // Egy érték.
+        // A value.
         let at = p.i;
         match p.peek() {
             None => return err(at, "érték várható"),
@@ -275,7 +275,7 @@ pub fn validate_value(b: &[u8]) -> Result<Valid, VError> {
     Ok(Valid { kind, start, end })
 }
 
-/// Egy kulcs (sima szöveg) JSON-string literállá kódolva (a kötelező escape-ekkel).
+/// A key (plain text) encoded as a JSON string literal (with the mandatory escapes).
 pub fn encode_key(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -294,8 +294,8 @@ pub fn encode_key(s: &str) -> String {
     out
 }
 
-/// NDJSON-sorba szánt vázlat: a tokenek közti sortörés szóköz lesz (csak whitespace változik;
-/// stringben nyers sortörés úgysem lehet — azt a validátor elutasítja).
+/// Draft destined for an NDJSON line: newlines between tokens become spaces (only whitespace
+/// changes; a raw newline cannot occur inside a string anyway, the validator rejects it).
 pub fn flatten_newlines(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut in_str = false;
@@ -331,7 +331,7 @@ mod tests {
 
     #[test]
     fn out_of_range_number_is_valid_json() {
-        // RFC 8259 nem korlátozza a számok tartományát (a serde_json f64-gyel igen).
+        // RFC 8259 does not limit number range (serde_json does, via f64).
         assert!(validate_value(b"1.5e311").is_ok());
         assert!(validate_value(b"1.5e311.5e3").is_err());
     }
@@ -380,7 +380,7 @@ mod tests {
         }
         let v = validate_value(b"  [1] ").unwrap();
         assert_eq!((v.kind, v.start, v.end), (VKind::Array, 2, 5));
-        // Mély beágyazás: nincs stack overflow.
+        // Deep nesting: no stack overflow.
         let deep = format!("{}{}", "[".repeat(200_000), "]".repeat(200_000));
         assert!(validate_value(deep.as_bytes()).is_ok());
     }
@@ -411,8 +411,8 @@ mod tests {
         #[test]
         fn agrees_with_serde_json(s in tokens()) {
             let ours = validate_value(s.as_bytes()).is_ok();
-            // RFC 8259: a tartományon kívüli szám (pl. 1.5e311) érvényes JSON — a serde_json
-            // viszont az f64-konverziónál megáll, így ott nem orákulum: ezeket kihagyjuk.
+            // RFC 8259: an out-of-range number (e.g. 1.5e311) is valid JSON, but serde_json stops
+            // at the f64 conversion, so it is no oracle there: skip these.
             let parsed = serde_json::from_str::<serde_json::Value>(&s);
             prop_assume!(!parsed.as_ref().is_err_and(|e| e.to_string().contains("number out of range")));
             let theirs = parsed.is_ok();

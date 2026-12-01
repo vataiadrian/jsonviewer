@@ -6,7 +6,7 @@ use crate::text::{decode_string, raw_slice, value_after_key};
 use proptest::prelude::*;
 use serde_json::Value;
 
-/// Tape-részfa → serde Value (teszt-orákulum az ablak-parserhez).
+/// Tape subtree → serde Value (test oracle for the window parser).
 pub(crate) fn to_value(src: &[u8], tape: &Tape, i: usize) -> Value {
     let node = tape.nodes[i];
     let start = tape.start(i).unwrap();
@@ -62,8 +62,8 @@ fn node_is_12_bytes_and_flags_roundtrip() {
 
 #[test]
 fn huge_scalar_does_not_overflow_window() {
-    // A STRING_SCAN_CAP-nél (16 MiB) hosszabb string 1 MB-os budgettel: partial, a parse a
-    // string saját kezdetétől számított korlátnál megáll, a csomópont-offset a budgeten belül.
+    // A string longer than STRING_SCAN_CAP (16 MiB) with a 1 MB budget: partial; parsing stops
+    // at the limit measured from the string's own start, node offset stays within the budget.
     let mut doc = b"[\"".to_vec();
     doc.extend(std::iter::repeat_n(b'x', STRING_SCAN_CAP + (1 << 20)));
     doc.extend(b"\",1,2]");
@@ -74,14 +74,14 @@ fn huge_scalar_does_not_overflow_window() {
     assert!(tape.nodes[0].partial());
     assert!(tape.end <= tape.base + 1 + STRING_SCAN_CAP as u64);
     assert!(tape.nodes.iter().all(|n| n.off <= budget));
-    // Egy 5 MB-os string viszont (F4) teljes, és a parse a testvérekkel folytatódik.
+    // A 5 MB string, however, is complete (F4), and parsing continues with the siblings.
     let mut doc5 = b"[\"".to_vec();
     doc5.extend(std::iter::repeat_n(b'x', 5 << 20));
     doc5.extend(b"\",1,2]");
     let t5 = parse_siblings(&doc5, 1, Context::Array, 10, budget, &NoBig);
     assert!(!t5.nodes[0].partial());
     assert_eq!(t5.nodes[0].n() as usize, (5 << 20) + 2);
-    // A parse sosem olvas a budgeten túl: a 2. elemet a hívó checkpointból éri el.
+    // Parsing never reads past the budget: the caller reaches the 2nd element from a checkpoint.
     let after = doc.len() as u64 - 4;
     let tape2 = parse_siblings(&doc, after, Context::Array, 10, budget, &NoBig);
     assert_eq!(tape2.top_level().count(), 2);
@@ -139,7 +139,7 @@ fn big_children_become_stubs() {
 
 #[test]
 fn errors_have_offsets() {
-    // Toleráns parser (F3): a hiba rögzítve van, de a parse folytatódik (csak a fájlvég végzetes).
+    // Tolerant parser (F3): the error is recorded, but parsing continues (only EOF is fatal).
     let cases: [(&[u8], ErrorKind, u64, Stop, usize); 6] = [
         (b"[1,]", ErrorKind::TrailingComma, 3, Stop::Complete, 2),
         (b"[01]", ErrorKind::InvalidNumber, 1, Stop::Complete, 2),
@@ -160,7 +160,7 @@ fn errors_have_offsets() {
         );
         assert!(tape.nodes.iter().all(|n| n.skip >= 1));
     }
-    // Vezérlőkarakter és ismeretlen escape stringben: elfogadva, hiba nélkül.
+    // Control character and unknown escape in a string: accepted, no error.
     for doc in [&b"[\"a\\x\"]"[..], &b"[\"a\x01\"]"[..]] {
         let tape = parse_value(doc, 0, BIG_BUDGET, &NoBig);
         assert_eq!(
@@ -203,7 +203,7 @@ proptest! {
         prop_assert_eq!(tape.stop, Stop::Complete);
         prop_assert_eq!(tape.error, None);
         prop_assert_eq!(tape.nodes.len(), count_values(&v));
-        // Az elvárt értéket is serde parsolja: a float-kerekítés így mindkét oldalon azonos.
+        // The expected value is parsed by serde too, so float rounding is identical on both sides.
         let expected: Value = serde_json::from_slice(&bytes).unwrap();
         prop_assert_eq!(to_value(&bytes, &tape, 0), expected);
     }
@@ -212,27 +212,28 @@ proptest! {
     fn garbage_never_panics(bytes in prop::collection::vec(prop::sample::select(b"{}[],:\"\\ \nab1-.etrufnl".to_vec()), 0..200),
                             budget in 1u32..64, nd in any::<bool>()) {
         let t = parse_value(&bytes, 0, budget, &NoBig);
-        // pre-order: a csomópontok kezdete nem csökken, és a forráson belül van
+        // pre-order: node starts never decrease and stay within the source
         prop_assert!(t.nodes.windows(2).all(|w| w[0].off <= w[1].off) && t.nodes.iter().all(|n| n.skip >= 1 && (n.off as usize) <= bytes.len()));
         let t = parse_siblings(&bytes, 0, Context::Root { ndjson: nd }, 50, budget, &NoBig);
         prop_assert!(t.nodes.iter().all(|n| n.skip >= 1));
     }
 }
 
-/// E0 nyitott kérdés: a testvér-parse indítható-e közvetlenül a nyitó zárójel után (törölt 0. gyerek
-/// checkpointja helyett), illetve helyben, szóközzel „törölt” elemek / NDJSON-sorok után.
+/// E0 open question: can a sibling parse start right after the opening bracket (instead of at
+/// the deleted 0th child's checkpoint), and after elements / NDJSON lines "deleted" in place by
+/// overwriting with spaces?
 #[test]
 fn siblings_can_start_right_after_open_bracket_and_over_blanked_members() {
     let cases: &[(&[u8], Context, usize)] = &[
         (b"{   \"b\":1, \"c\":2}", Context::Object, 2),
-        (b"{      \"b\":2}", Context::Object, 1), // `"a":1,` szóközzel felülírva
+        (b"{      \"b\":2}", Context::Object, 1), // `"a":1,` overwritten with spaces
         (b"[    ]", Context::Array, 0),
         (b"[\n    \n  2, 3\n]", Context::Array, 2),
         (
             b"{\"a\":1}\n        {\"c\":3}\n",
             Context::Root { ndjson: true },
             2,
-        ), // törölt sor + LF
+        ), // deleted line + LF
     ];
     for &(src, ctx, n) in cases {
         let start = u64::from(!matches!(ctx, Context::Root { .. }));
@@ -241,7 +242,8 @@ fn siblings_can_start_right_after_open_bracket_and_over_blanked_members() {
         assert_eq!(t.stop, Stop::Complete);
         assert_eq!(t.error, None, "{}", String::from_utf8_lossy(src));
     }
-    // Vesszőről indulva viszont hibát jelez: a fordítási réteg sosem indíthat elválasztóról.
+    // Starting from a comma, however, reports an error: the translation layer never starts at a
+    // separator.
     let t = parse_siblings(
         &b"[1 , 2]"[..],
         3,

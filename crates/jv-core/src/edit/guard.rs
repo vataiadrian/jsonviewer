@@ -1,7 +1,7 @@
-//! `BaseGuard`: az alapfájl `FILE_SHARE_WRITE` nélküli handle-je, amíg a sidecarban függő
-//! módosítás van (EDITING-PLAN §5). Windowson más program addig nem nyithatja írásra a .json-t
-//! (32-es hiba); a saját olvasó handle-jeink (indexelő, kereső, pread, mmap) kompatibilisek.
-//! Unixon nincs kötelező zár: ott a jv-watch ujjlenyomat-eltérése jelez.
+//! `BaseGuard`: a handle on the base file without `FILE_SHARE_WRITE`, held while the sidecar
+//! has pending changes (EDITING-PLAN §5). On Windows no other program can open the .json for
+//! writing meanwhile (error 32); our own read handles (indexer, search, pread, mmap) remain
+//! compatible. Unix has no mandatory lock: there the jv-watch fingerprint mismatch reports it.
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -12,7 +12,7 @@ const ERROR_SHARING_VIOLATION: i32 = 32;
 
 #[derive(Debug)]
 pub enum GuardError {
-    /// Más program írásra (vagy megosztás nélkül) nyitva tartja a fájlt.
+    /// Another program holds the file open for writing (or without sharing).
     Busy,
     Io(io::Error),
 }
@@ -33,10 +33,11 @@ pub struct BaseGuard {
     file: File,
 }
 
-/// CSAK olvasási jog, `FILE_SHARE_READ | FILE_SHARE_DELETE` megosztás. Írási jogot szándékosan
-/// NEM kérünk: egy író handle mellett minden olyan idegen olvasó is elbukna, amely csak olvasási
-/// megosztást enged (pl. .NET `File.ReadAllText`) — a zár célja az idegen ÍRÓK kizárása. (Az E2
-/// helyben írása a saját, rövid életű író handle-jét a guard ideiglenes elengedésével nyitja.)
+/// Read access ONLY, sharing `FILE_SHARE_READ | FILE_SHARE_DELETE`. Write access is deliberately
+/// NOT requested: next to a write handle every foreign reader that only allows read sharing
+/// (e.g. .NET `File.ReadAllText`) would fail too; the lock exists to keep out foreign WRITERS.
+/// (E2 in-place writes open their own short-lived write handle by temporarily releasing the
+/// guard.)
 #[cfg(windows)]
 fn options() -> OpenOptions {
     use std::os::windows::fs::OpenOptionsExt;
@@ -67,7 +68,7 @@ fn busy(e: &io::Error) -> bool {
 }
 
 impl BaseGuard {
-    /// A zár megszerzése; ha más program írásra tartja a fájlt, `Busy`.
+    /// Acquire the lock; `Busy` if another program holds the file open for writing.
     pub fn acquire(path: &Path) -> Result<Self, GuardError> {
         match options().open(path) {
             Ok(file) => Ok(Self { file }),
@@ -81,7 +82,7 @@ impl BaseGuard {
     }
 }
 
-// A megosztási szabályok Windows-specifikusak (Unixon nincs kötelező zár).
+// The sharing rules are Windows-specific (Unix has no mandatory lock).
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
@@ -91,9 +92,9 @@ mod tests {
         let p = std::env::temp_dir().join(format!("jv-guard-{}.json", std::process::id()));
         std::fs::write(&p, b"{\"a\":1}").unwrap();
         let g = BaseGuard::acquire(&p).unwrap();
-        // Saját olvasó (Source, indexelő): működik.
+        // Our own reader (Source, indexer): works.
         assert!(File::open(&p).is_ok());
-        // Csak olvasási megosztást kérő idegen olvasó (pl. .NET File.ReadAllText) is működik.
+        // A foreign reader requesting read-only sharing (e.g. .NET File.ReadAllText) also works.
         {
             use std::os::windows::fs::OpenOptionsExt;
             assert!(
@@ -104,15 +105,15 @@ mod tests {
                     .is_ok()
             );
         }
-        // Idegen író: 32-es megosztási hiba.
+        // Foreign writer: sharing violation (error 32).
         let e = OpenOptions::new().write(true).open(&p).unwrap_err();
         assert_eq!(e.raw_os_error(), Some(32));
-        // Ha már más tartja írásra, a guard „Busy”.
+        // If someone else already holds it for writing, the guard reports `Busy`.
         drop(g);
         let w = OpenOptions::new().write(true).open(&p).unwrap();
         assert!(matches!(BaseGuard::acquire(&p), Err(GuardError::Busy)));
         drop(w);
-        // Elengedés után az író újra megnyithatja.
+        // After release the writer can open it again.
         assert!(BaseGuard::acquire(&p).is_ok());
         let _ = std::fs::remove_file(&p);
     }

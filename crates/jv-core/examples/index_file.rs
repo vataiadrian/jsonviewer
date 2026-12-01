@@ -1,4 +1,4 @@
-//! Egy fájl teljes indexelése a párhuzamos pipeline-nal, adott chunk-mérettel és in_flight-tal.
+//! Fully indexes one file with the parallel pipeline, at a given chunk size and in_flight.
 //!
 //! ```text
 //! cargo run --release -p jv-core --example index_file -- testdata/users_1g.json [chunk_KiB] [in_flight]
@@ -29,7 +29,7 @@ fn main() {
         cfg.in_flight = f.parse().unwrap();
     }
     let len = std::fs::metadata(path).unwrap().len();
-    // Csúcs working set / RSS mintavételezése 2 ms-onként.
+    // Sample peak working set / RSS every 2 ms.
     let peak = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let stop = std::sync::Arc::new(AtomicBool::new(false));
     let (p2, s2) = (peak.clone(), stop.clone());

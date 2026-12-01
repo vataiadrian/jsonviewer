@@ -1,6 +1,6 @@
-//! `EditMap`: darablista + add buffer + szerkezeti folt + undo/redo. Minden változás egy
-//! [`Txn`]-ben van leírva úgy, hogy a sidecarból újrajátszva (vagy redo-val) bájtra ugyanazt
-//! az állapotot adja — a szerkezeti tényeket tároljuk, nem számoljuk újra.
+//! `EditMap`: piece table + add buffer + structural patch + undo/redo. Every change is described
+//! by a [`Txn`] such that replaying it from the sidecar (or via redo) yields byte-for-byte the
+//! same state: structural facts are stored, not recomputed.
 
 use super::patch::{
     ChildDelta, ContainerId, Deltas, ExtraCheckpoint, OverlayContainer, Reloc, StructPatch,
@@ -8,14 +8,14 @@ use super::patch::{
 use super::pieces::{Anchor, Buf, Piece, PieceTable};
 use std::collections::HashMap;
 
-/// A sor-modell igazítása (a jv-app `RowModel`-jén alkalmazva).
+/// Row-model adjustment (applied to the jv-app `RowModel`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RowSplice {
     pub parent: Vec<u64>,
     pub at: u64,
     pub removed: u64,
     pub inserted: u64,
-    /// Lecserélt konténer-érték útvonala: a kinyitott részfája elavult, be kell csukni.
+    /// Path of a replaced container value: its expanded subtree is stale and must be collapsed.
     pub collapse: Option<Vec<u64>>,
 }
 
@@ -25,11 +25,11 @@ pub struct Txn {
     pub at: u64,
     pub removed: Vec<Piece>,
     pub inserted: Vec<Piece>,
-    /// (index a `deltas`-ban, régi, új) — a kivett anchorú delták átkötése.
+    /// (index into `deltas`, old, new): re-binding of deltas whose anchor was removed.
     pub reanchored: Vec<(u32, ChildDelta, ChildDelta)>,
-    /// (index a szerkesztés ELŐTTI `extras`-ban, növekvő) — a kivett anchorú extra checkpointok.
+    /// (index into the PRE-edit `extras`, ascending): extra checkpoints whose anchor was removed.
     pub extras_removed: Vec<(u32, ExtraCheckpoint)>,
-    /// Ugyanez a véglegesített (helyben már beírt) tényekre (E2; a sidecarba nem kerül).
+    /// The same for committed (already written in place) facts (E2; never reaches the sidecar).
     pub committed_reanchored: Vec<(u32, ChildDelta, ChildDelta)>,
     pub committed_extras_removed: Vec<(u32, ExtraCheckpoint)>,
     pub deltas: Vec<ChildDelta>,
@@ -48,29 +48,29 @@ impl Txn {
     }
 }
 
-/// Egy új szerkesztés szerkezeti tényei, a splice UTÁNI logikai koordinátákban.
+/// Structural facts of a new edit, in logical coordinates AFTER the splice.
 #[derive(Clone, Debug, Default)]
 pub struct Facts {
-    /// (konténer, pozíció, inkluzív, delta)
+    /// (container, position, inclusive, delta)
     pub deltas: Vec<(ContainerId, u64, bool, i64)>,
-    /// (konténer, gyerek eleje, logikai ordinális)
+    /// (container, child start, logical ordinal)
     pub extras: Vec<(ContainerId, u64, u64)>,
 }
 
-/// Egy helyben véglegesített szakasz (E2), a véglegesítés ELŐTTI logikai koordinátákban.
+/// A section committed in place (E2), in logical coordinates BEFORE the commit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Written {
-    /// A szakasz logikai kezdete és az új tartalom (L) hossza.
+    /// Logical start of the section and length of the new content (L).
     pub ls: u64,
     pub l_len: u64,
-    /// L után ennyi eredeti bájt (vessző + whitespace a sorvégig) íródott át szintén.
+    /// This many original bytes after L (comma + whitespace up to end of line) were rewritten too.
     pub tail_len: u64,
-    /// A felülírt eredeti rés `[a, b)`; a fizikai régió `[a, a + region_len)`.
+    /// The overwritten original gap `[a, b)`; the physical region is `[a, a + region_len)`.
     pub a: u64,
     pub b: u64,
     pub region_len: u64,
-    /// B osztály (E3): a `[b, b + tail_len)` régióból ellopott whitespace régi offsetjei;
-    /// üres: A osztály (legfeljebb egy vessző költözik).
+    /// Class B (E3): old offsets of the whitespace stolen from the `[b, b + tail_len)` region;
+    /// empty: class A (at most one comma moves).
     pub stolen: Vec<u64>,
 }
 
@@ -85,8 +85,8 @@ impl Written {
     }
 }
 
-/// A véglegesítés tény-szétválasztásához: egy szakasz logikai tartománya (`[ls, le]`, plusz a
-/// mögötte álló whitespace / vessző `ext_end`-ig) és hogy beíródott-e.
+/// For splitting facts at commit time: a section's logical range (`[ls, le]`, plus the trailing
+/// whitespace / comma up to `ext_end`) and whether it was written.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpanRange {
     pub ls: u64,
@@ -95,7 +95,7 @@ pub struct SpanRange {
     pub written: bool,
 }
 
-/// A sidecarba írt pillanatkép (E2): a véglegesítés után megmaradt függő állapot.
+/// Snapshot written to the sidecar (E2): the pending state that remained after a commit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot {
     pub base_len: u64,
@@ -114,10 +114,10 @@ pub struct EditMap {
     undo: Vec<Txn>,
     redo: Vec<Txn>,
     next_seq: u64,
-    /// Egy korábbi véglegesítés után megmaradt, egyenként már vissza nem vonható függő
-    /// szakaszok száma (a sidecar pillanatképéből).
+    /// Number of pending sections left over from an earlier commit that can no longer be undone
+    /// individually (from the sidecar snapshot).
     baseline: usize,
-    /// Minden változásnál nő (cache-kulcs).
+    /// Bumped on every change (cache key).
     pub version: u64,
 }
 
@@ -143,8 +143,8 @@ impl EditMap {
         self.pieces.is_empty()
     }
 
-    /// Nincs érvényben lévő szerkesztés, és a logikai szerkezet is egyezik a Skeletonnal
-    /// (a redo-verem lehet nem üres).
+    /// No edit in effect, and the logical structure matches the Skeleton (the redo stack may be
+    /// non-empty).
     pub fn is_identity(&self) -> bool {
         self.undo.is_empty()
             && self.baseline == 0
@@ -152,13 +152,13 @@ impl EditMap {
             && self.patch.is_empty()
     }
 
-    /// Nem véglegesített módosítások: az érvényben lévő tranzakciók + egy korábbi véglegesítés
-    /// után megmaradt szakaszok.
+    /// Uncommitted changes: the transactions in effect + sections left over from an earlier
+    /// commit.
     pub fn pending(&self) -> usize {
         self.baseline + self.undo.len()
     }
 
-    /// Van-e egyenként visszavonható lépés.
+    /// Whether there is an individually undoable step.
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
     }
@@ -175,7 +175,7 @@ impl EditMap {
         self.undo.last().map(|t| t.label.as_str())
     }
 
-    /// Bájtok az add bufferbe; a visszaadott darab beszúrható.
+    /// Bytes into the add buffer; the returned piece can be inserted.
     pub fn push_add(&mut self, bytes: &[u8]) -> Piece {
         let start = self.add.len() as u64;
         self.add.extend_from_slice(bytes);
@@ -186,7 +186,7 @@ impl EditMap {
         }
     }
 
-    /// Új szerkesztés: splice + a szerkezeti tények rögzítése. A redo-verem törlődik.
+    /// New edit: splice + record the structural facts. Clears the redo stack.
     pub fn commit(
         &mut self,
         at: u64,
@@ -199,7 +199,8 @@ impl EditMap {
         let removed = self.pieces.splice(at, remove, &insert);
         let ins_len: u64 = insert.iter().map(|p| p.len).sum();
         let after = self.pieces.anchor(at + ins_len);
-        // Kivett anchorú delták átkötése a kivett tartomány utáni első bájtra (inkluzív).
+        // Re-bind deltas whose anchor was removed to the first byte after the removed range
+        // (inclusive).
         let pieces = &self.pieces;
         let reanchor = |v: &mut Vec<ChildDelta>| {
             let mut out = Vec::new();
@@ -277,7 +278,7 @@ impl EditMap {
         seq
     }
 
-    /// Overlay-konténerek hozzáadása a legutóbbi tranzakcióhoz (előléptetés a splice után).
+    /// Add overlay containers to the latest transaction (promotion after the splice).
     pub fn attach_overlays(&mut self, overlays: Vec<OverlayContainer>) {
         if overlays.is_empty() {
             return;
@@ -290,7 +291,7 @@ impl EditMap {
         }
     }
 
-    /// Egy tárolt tranzakció alkalmazása (redo, sidecar-újrajátszás). `Err`: nem illeszkedik.
+    /// Apply a stored transaction (redo, sidecar replay). `Err`: it does not fit.
     pub fn apply_forward(&mut self, txn: &Txn) -> Result<(), String> {
         if txn.at > self.len() || txn.at + txn.removed_len() > self.len() {
             return Err(format!(
@@ -340,7 +341,7 @@ impl EditMap {
         Ok(())
     }
 
-    /// Visszavonás; a visszavont tranzakciót adja (a sidecarba `Undo` rekord kerül).
+    /// Undo; returns the undone transaction (an `Undo` record goes to the sidecar).
     pub fn undo(&mut self) -> Option<&Txn> {
         let t = self.undo.pop()?;
         let n = |v: usize, k: usize| v.saturating_sub(k);
@@ -382,7 +383,7 @@ impl EditMap {
         self.redo.last()
     }
 
-    /// Újra végrehajtás; a végrehajtott tranzakciót adja.
+    /// Redo; returns the re-applied transaction.
     pub fn redo(&mut self) -> Option<&Txn> {
         let t = self.redo.pop()?;
         if self.apply_forward(&t).is_err() {
@@ -392,7 +393,7 @@ impl EditMap {
         self.undo.last()
     }
 
-    /// Sidecar-újrajátszás: tárolt tranzakció felvétele az undo-verembe.
+    /// Sidecar replay: push a stored transaction onto the undo stack.
     pub fn replay(&mut self, txn: Txn) -> Result<(), String> {
         self.apply_forward(&txn)?;
         self.redo.clear();
@@ -400,17 +401,17 @@ impl EditMap {
         Ok(())
     }
 
-    /// A redo-verem eldobása (egy félresikerült commit visszagörgetése után).
+    /// Drop the redo stack (after rolling back a failed commit).
     pub fn forget_redo(&mut self) {
         self.redo.clear();
     }
 
-    /// Minden szerkesztés eldobása (Sidecar elvetése).
+    /// Drop all edits (discarding the sidecar).
     pub fn reset(&mut self) {
         *self = Self::new(self.pieces.base_len());
     }
 
-    /// A sidecarba írandó pillanatkép (a véglegesítés után megmaradt függő állapot).
+    /// Snapshot to write to the sidecar (the pending state that remained after a commit).
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             base_len: self.pieces.base_len(),
@@ -422,7 +423,7 @@ impl EditMap {
         }
     }
 
-    /// Pillanatkép betöltése (sidecar-újrajátszás); az add buffer már a helyén van.
+    /// Load a snapshot (sidecar replay); the add buffer is already in place.
     pub fn load_snapshot(&mut self, s: &Snapshot) -> Result<(), String> {
         let add_len = self.add.len() as u64;
         for p in &s.pieces {
@@ -448,12 +449,12 @@ impl EditMap {
         Ok(())
     }
 
-    /// E2: a helyben beírt szakaszok visszaolvasztása. A beírt bájtok eredeti (Orig) darabbá
-    /// válnak (a kitöltéssel együtt — a logikai nézet így bájtra egyezik a lemezzel), a tényeik
-    /// a `committed_*` / `frozen` vektorokba kerülnek, a függő tények bázisa elnyeli a most
-    /// véglegesített deltákat, a felülírt régi tartalom `stale` lesz. Az előzmények törlődnek
-    /// (a beírt lépések nem vonhatók vissza egyenként). `spans`: MINDEN szakasz (a tények
-    /// szétválogatásához), `written`: a beírtak; `new_base_len`: a fájl új hossza.
+    /// E2: fold back the sections written in place. The written bytes become original (Orig)
+    /// pieces (padding included, so the logical view matches the disk byte for byte), their facts
+    /// move into the `committed_*` / `frozen` vectors, the base of the pending facts absorbs the
+    /// just-committed deltas, and the overwritten old content becomes `stale`. History is cleared
+    /// (written steps cannot be undone individually). `spans`: ALL sections (for sorting the
+    /// facts), `written`: the written ones; `new_base_len`: the new file length.
     pub fn materialize(&mut self, spans: &[SpanRange], written: &[Written], new_base_len: u64) {
         let pieces = &self.pieces;
         let pos = |a: Anchor| match a {
@@ -462,8 +463,8 @@ impl EditMap {
                 .unwrap_or_else(|| pieces.logical_floor_orig(o)),
             a => pieces.logical(a).unwrap_or(pieces.len()),
         };
-        // 1) Melyik szakaszhoz tartozik egy pozíció? (Szigorú tartalmazás előbb, utána a
-        //    szakasz mögötti whitespace / vessző.) Nem találatnál: semleges → véglegesített.
+        // 1) Which section does a position belong to? (Strict containment first, then the
+        //    whitespace / comma after the section.) No match: neutral → committed.
         let owner = |p: u64| -> bool {
             let s = spans
                 .iter()
@@ -476,7 +477,7 @@ impl EditMap {
             .filter(|s| !s.written)
             .map(|s| (s.ls, s.le))
             .collect();
-        // Overlay: függő, ha függő szakaszt tartalmaz, vagy függő tény hivatkozik rá.
+        // Overlay: pending if it contains a pending section or a pending fact refers to it.
         let mut ov_pending: Vec<bool> = self
             .patch
             .overlays
@@ -509,7 +510,7 @@ impl EditMap {
                 *f = true;
             }
         }
-        // 2) Normalizálás: a függő extrák / overlay-k bázisa elnyeli a most véglegesített deltákat.
+        // 2) Normalize: the base of pending extras / overlays absorbs the just-committed deltas.
         let mut newly: HashMap<ContainerId, Vec<(u64, bool, i64)>> = HashMap::new();
         for (d, p) in self.patch.deltas.iter().zip(d_pending.iter()) {
             if !p {
@@ -524,8 +525,8 @@ impl EditMap {
             .map(|(k, v)| (k, Deltas::build(v)))
             .collect();
         let dn = |id: ContainerId, p: u64| newly.get(&id).map_or(0, |d| d.d(p));
-        // A korábban már véglegesített delták: a függőből véglegesítettbe átkerülő tény
-        // (`base + D_függő` → `base' + D_összes`) bázisából ezeket ki kell vonni.
+        // Previously committed deltas must be subtracted from the base of a fact moving from
+        // pending to committed (`base + D_pending` → `base' + D_total`).
         let mut old: HashMap<ContainerId, Vec<(u64, bool, i64)>> = HashMap::new();
         for d in &self.patch.committed_deltas {
             old.entry(d.container)
@@ -549,11 +550,11 @@ impl EditMap {
                 extras_comm.push(e);
             }
         }
-        // Overlay-k újraszámozása: függők sorrendben, a többi a `frozen` végére.
-        // Halott (kivett kezdetű) overlay-k — a konténerüket egy szerkesztés lecserélte — kiesnek;
-        // a rájuk mutató tényekkel együtt (az előzmények úgyis törlődnek).
-        // Az overlay-k halott (kivett) checkpointjai kiesnek: a lenti anchor-átírás különben a
-        // felülírt régió elejére „élesztené” őket, régi ordinálissal.
+        // Renumber overlays: pending ones in order, the rest appended to `frozen`.
+        // Dead overlays (start removed; an edit replaced their container) are dropped together with
+        // the facts pointing at them (history is cleared anyway).
+        // Dead (removed) overlay checkpoints are dropped: otherwise the anchor rewrite below would
+        // "revive" them at the start of the overwritten region, with a stale ordinal.
         for o in self
             .patch
             .overlays
@@ -596,7 +597,7 @@ impl EditMap {
                 );
                 ov_pend.push(o);
             } else {
-                // Befagy: innentől `D_összes` hat rá (lásd fent a bázis-igazítást).
+                // Frozen: from now on `D_total` applies to it (see the base adjustment above).
                 o.child_count = u64::try_from(
                     i64::try_from(o.child_count).unwrap_or(i64::MAX)
                         - old.get(&id).map_or(0, |d| d.total),
@@ -621,7 +622,7 @@ impl EditMap {
                 c => Some(c),
             }
         };
-        // A korábbi véglegesítésekből megmaradt, overlay-kulcsú tények is az új számozást kapják.
+        // Overlay-keyed facts left over from earlier commits get the new numbering too.
         let old_cd: Vec<ChildDelta> = std::mem::take(&mut self.patch.committed_deltas)
             .into_iter()
             .filter_map(|d| {
@@ -677,8 +678,9 @@ impl EditMap {
         self.patch.extras = extras_pend;
         self.patch.overlays = ov_pend;
         self.patch.frozen = ov_frozen;
-        // A felülírt (régi) tartalomban kezdődő alap-konténerek halottak: a tényeiket eldobjuk,
-        // hogy egy ugyanott kezdődő, most befagyott overlay kulcsával (`Base(o)`) ne keveredjenek.
+        // Base containers starting inside the overwritten (old) content are dead: drop their facts
+        // so they don't mix with the key (`Base(o)`) of a just-frozen overlay starting at the same
+        // spot.
         let dead = |c: ContainerId| match c {
             ContainerId::Base(o) => written.iter().any(|w| o >= w.a && o < w.b),
             _ => false,
@@ -688,7 +690,7 @@ impl EditMap {
         p.extras.retain(|e| !dead(e.container));
         p.committed_deltas.retain(|d| !dead(d.container));
         p.committed_extras.retain(|e| !dead(e.container));
-        // 3) Anchor-átírás a beírt szakaszokra (a régi leképezéssel, a splice előtt).
+        // 3) Rewrite anchors for the written sections (with the old mapping, before the splice).
         let map_anchor = |a: Anchor| -> Anchor {
             for w in written {
                 match a {
@@ -701,7 +703,7 @@ impl EditMap {
                         }
                     }
                     Anchor::Orig(o) if o >= w.a && o < w.b => {
-                        // Kivett régi tartalom (halott anchor): a régió elejére.
+                        // Removed old content (dead anchor): to the start of the region.
                         return if w.region_len > 0 {
                             Anchor::Orig(w.a)
                         } else {
@@ -709,9 +711,9 @@ impl EditMap {
                         };
                     }
                     Anchor::Orig(o) if o >= w.b && o < w.b + w.tail_len => {
-                        // B osztály: a régió bájtjai elcsúsztak (az ellopottak a következő
-                        // megmaradt bájt helyére); A osztály: az áthelyezett vessző / sorvégi
-                        // whitespace közvetlenül L után.
+                        // Class B: the region's bytes shifted (stolen ones to the position of the
+                        // next surviving byte); class A: the relocated comma / end-of-line
+                        // whitespace sits right after L.
                         return match w.reloc() {
                             Some(r) => Anchor::Orig(r.fwd_floor(o)),
                             None => Anchor::Orig(w.a + w.l_len),
@@ -726,13 +728,13 @@ impl EditMap {
         for d in p.deltas.iter_mut().chain(p.committed_deltas.iter_mut()) {
             d.at = map_anchor(d.at);
         }
-        // A befagyott overlay-k tény-kulcsa a (most már eredeti) kezdőoffsetjük.
+        // The fact key of frozen overlays is their (now original) start offset.
         for o in p.frozen.iter_mut() {
             o.start = map_anchor(o.start);
         }
-        // A meglévő alap-konténerek kulcsa (mai fizikai kezdőoffset) a B osztályú régióban
-        // továbbcsúszik. CSAK a régi `Base` kulcsokra: a most befagyó overlay-k tényei még
-        // `Frozen` kulcsúak, és a kezdetük már az új koordinátában van.
+        // The key of existing base containers (current physical start offset) shifts further within
+        // a class B region. ONLY for old `Base` keys: facts of overlays freezing now are still
+        // keyed `Frozen`, and their start is already in the new coordinates.
         let relocs: Vec<Reloc> = written.iter().filter_map(Written::reloc).collect();
         let rekey_base = |c: &mut ContainerId| {
             if let ContainerId::Base(o) = *c
@@ -750,9 +752,9 @@ impl EditMap {
         let keys: Vec<ContainerId> = (0..p.frozen.len())
             .map(|k| p.frozen_key(u32::try_from(k).unwrap_or(u32::MAX)))
             .collect();
-        // Egy most befagyó overlay a teljes jelenlegi állapotot tükrözi: az ugyanazon a kezdeten
-        // már meglévő (`Base(o)` kulcsú) tények egy általa elfedett régebbi konténerhez tartoznak
-        // (egy korábbi befagyott overlay vagy a régi Skeleton konténere) — kétszer nem számíthatnak.
+        // An overlay freezing now reflects the full current state: existing facts at the same start
+        // (keyed `Base(o)`) belong to an older container it shadows (an earlier frozen overlay or a
+        // container of the old Skeleton); they must not count twice.
         let fresh: Vec<ContainerId> = keys.get(prev_frozen..).unwrap_or(&[]).to_vec();
         let shadowed = |c: ContainerId| matches!(c, ContainerId::Base(_)) && fresh.contains(&c);
         p.deltas.retain(|d| !shadowed(d.container));
@@ -784,7 +786,7 @@ impl EditMap {
                 *a = map_anchor(*a);
             }
         }
-        // 4) Splice hátulról előre: a beírt régió eredeti darab lesz.
+        // 4) Splice back to front: the written region becomes an original piece.
         let mut ws: Vec<&Written> = written.iter().collect();
         ws.sort_by_key(|w| std::cmp::Reverse(w.ls));
         for w in ws {

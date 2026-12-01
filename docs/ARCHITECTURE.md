@@ -1,100 +1,100 @@
-# jsonviewer — architektúra (1. fázis, jóváhagyásra)
+# jsonviewer — architecture (phase 1, for approval)
 
-Cél: több tíz GB-os JSON / NDJSON megnyitása <100 ms alatt az első sorokig, 60+ FPS görgetés,
-rezidens memória a fájlméret ~0,1–1 %-a.
+Goal: open multi-ten-GB JSON / NDJSON files in <100 ms up to the first rows, 60+ FPS scrolling,
+resident memory ~0.1–1 % of the file size.
 
-## 0. A legfontosabb döntés: NINCS teljes, csomópontonkénti index
+## 0. The most important decision: NO full per-node index
 
-Mért adat (serde_json 1.0.154, release, számláló allokátor):
+Measured data (serde_json 1.0.154, release, counting allocator):
 
-| Reprezentáció | 1 000 000 csomópont (11,8 MB fájl) | Arány a fájlhoz |
+| Representation | 1,000,000 nodes (11.8 MB file) | Ratio to file |
 |---|---|---|
-| `serde_json::Value` | **94,9 MB** heap (+ `size_of::<Value>() == 32`) | 8,1× |
-| Sűrű tape, 12 B/csomópont (lásd 3.2) | **12,0 MB** | 1,02× |
-| Globális skeleton + checkpointok (3.1) | **~4 KB** | 0,03 % |
+| `serde_json::Value` | **94.9 MB** heap (+ `size_of::<Value>() == 32`) | 8.1× |
+| Dense tape, 12 B/node (see 3.2) | **12.0 MB** | 1.02× |
+| Global skeleton + checkpoints (3.1) | **~4 KB** | 0.03 % |
 
-Tanulság: tömör, kis értékekből álló JSON-ban egy csomópont ~12 bájt a fájlban. *Bármilyen* csomópontonkénti
-index ~1:1 arányú lesz — a „messze 1:1 alatt” követelmény csak **kétszintű** indexszel teljesíthető:
+Lesson: in compact JSON made of small values, a node is ~12 bytes in the file. *Any* per-node
+index will be ~1:1 — the "far below 1:1" requirement can only be met with a **two-level** index:
 
-1. **Skeleton (globális, háttérben épül):** csak a nagy (≥ `T` = 256 KiB) konténerek + gyerek-checkpointok
-   minden ≥ `C` = 64 KiB-onként. Memória ≤ `fájlméret / C × 16 B` + `fájlméret / T × ~80 B`.
-2. **Ablak-tape (lokális, lusta):** a ténylegesen látható tartomány (≤ 64 KiB + egy < 256 KiB-os gyerek) sűrű,
-   12 B/csomópont tape-je. A tape **nincs cache-elve**: minden `Doc::children` hívás újraparsolja az
-   ablakot (0,4–130 µs, lásd 9.); az app csak a legutóbb kirajzolt sorokat tartja meg (3.4).
+1. **Skeleton (global, built in the background):** only the large (≥ `T` = 256 KiB) containers + child checkpoints
+   every ≥ `C` = 64 KiB. Memory ≤ `file size / C × 16 B` + `file size / T × ~80 B`.
+2. **Window tape (local, lazy):** a dense, 12 B/node tape of the actually visible range (≤ 64 KiB + one < 256 KiB
+   child). The tape is **not cached**: every `Doc::children` call reparses the
+   window (0.4–130 µs, see 9.); the app only keeps the most recently drawn rows (3.4).
 
-> **1. fázis utáni pontosítások (beépítve a 2. fázisban):**
-> 1. Pass A mind a 4 belépő állapotot (`in_string` × `escaped`) kezeli — a chunkhatáron kettévágott
->    páratlan backslash-futam is helyes (4.).
-> 2. `T` 1 MiB → **256 KiB**: a 64 KiB–1 MiB közti sűrű konténerek sem okoznak nagy ablak-parse-t.
->    A `u32` ablak-offset túlcsordulása konstrukció szerint kizárt (3.2).
-> 3. A keresési ugrás csak a kiválasztott találat őseit nyitja ki (`RowModel::reveal`, 3.3, 5.).
+> **Refinements after phase 1 (incorporated in phase 2):**
+> 1. Pass A handles all 4 entry states (`in_string` × `escaped`) — an odd backslash run split at a
+>    chunk boundary is also correct (4.).
+> 2. `T` 1 MiB → **256 KiB**: dense containers between 64 KiB and 1 MiB no longer cause a large window parse either.
+>    Overflow of the `u32` window offset is ruled out by construction (3.2).
+> 3. A search jump expands only the ancestors of the selected match (`RowModel::reveal`, 3.3, 5.).
 
-## 1. Crate-felosztás (workspace)
+## 1. Crate layout (workspace)
 
 ```
 jsonviewer_rust/
-├─ Cargo.toml                 # workspace, közös lintek
+├─ Cargo.toml                 # workspace, shared lints
 ├─ crates/
-│  ├─ jv-core/                # 0 GUI-függőség: scanner, indexer, ablak-parser, row-modell, kereső
-│  │  ├─ src/scan/            # strukturális osztályozó: skalár referencia + SIMD (SSE2/AVX2/NEON)
-│  │  ├─ src/index/           # skeleton, checkpoint, sorszám-tábla, párhuzamos chunk-összefűzés
-│  │  ├─ src/window.rs        # ablak-parser → Tape (12 B/csomópont)
-│  │  ├─ src/rows.rs          # virtualizált sor-modell (expand-fa), JSON Path
-│  │  ├─ src/search.rs        # párhuzamos memmem / aho-corasick
-│  │  ├─ src/source.rs        # Source: mmap (alap) + pread kis LRU lapcache-sel (12./13. F11)
-│  │  └─ src/edit/            # szerkesztés (15–16.): darablista, folt, sidecar, zár, helyben írás
-│  └─ jv-app/                 # eframe UI, bináris neve: jsonviewer
+│  ├─ jv-core/                # 0 GUI dependencies: scanner, indexer, window parser, row model, search
+│  │  ├─ src/scan/            # structural classifier: scalar reference + SIMD (SSE2/AVX2/NEON)
+│  │  ├─ src/index/           # skeleton, checkpoint, line-number table, parallel chunk stitching
+│  │  ├─ src/window.rs        # window parser → Tape (12 B/node)
+│  │  ├─ src/rows.rs          # virtualized row model (expand tree), JSON Path
+│  │  ├─ src/search.rs        # parallel memmem / aho-corasick
+│  │  ├─ src/source.rs        # Source: mmap (default) + pread with a small LRU page cache (12./13. F11)
+│  │  └─ src/edit/            # editing (15–16.): piece list, patch, sidecar, lock, in-place write
+│  └─ jv-app/                 # eframe UI, binary name: jsonviewer
 ```
 
-A `jv-core` UI nélkül tesztelhető és benchmarkolható; az egui fordítási ideje nem lassítja a TDD-ciklust.
+`jv-core` is testable and benchmarkable without a UI; egui's compile time does not slow down the TDD cycle.
 
-## 2. Szálmodell és adatáramlás
+## 2. Thread model and data flow
 
 ```
-           ┌──────────────┐  8 MiB blokkok (pool: threads+2)  ┌───────────────────┐
- Lemez ──▶ │ Reader szál  │ ───────── bounded channel ──────▶ │ rayon pool        │
-           │ szekvenciális│                                   │ Pass A: paritás   │
-           │ read()       │ ◀──────── üres bufferek ───────── │ Pass B: struktúra │
+           ┌──────────────┐  8 MiB blocks (pool: threads+2)    ┌───────────────────┐
+ Disk  ──▶ │ Reader thread│ ───────── bounded channel ──────▶ │ rayon pool        │
+           │ sequential   │                                   │ Pass A: parity    │
+           │ read()       │ ◀──────── empty buffers ───────── │ Pass B: structure │
            └──────────────┘                                   └─────────┬─────────┘
-                                                                        │ ChunkSummary (sorrendben)
+                                                                        │ ChunkSummary (in order)
                                                               ┌─────────▼─────────┐
-                                                              │ Stitcher szál     │ globális konténer-stack,
-                                                              │ (sorrendtartó)    │ skeleton-építés
+                                                              │ Stitcher thread   │ global container stack,
+                                                              │ (order-preserving)│ skeleton building
                                                               └─────────┬─────────┘
                                                                         │ IndexDelta (crossbeam)
  ┌─────────────────────────────────────────────────────────────────────▼─────────┐
- │ UI szál (egui): deltákat alkalmaz a frame elején, csak látható sorokat olvas   │
- │ mmap-ből, ablak-parse igény szerint. Soha nem vár zárra, nem olvas sokat.     │
+ │ UI thread (egui): applies deltas at frame start, reads only visible rows       │
+ │ from mmap, window parse on demand. Never waits on a lock, never reads much.    │
  └───────────────────────────────────────────────────────────────────────────────┘
 ```
 
-- **Indexelés `read()`-del, nem mmap-pel.** Ok: a mmap-elt oldalak a folyamat working setjébe számítanak
-  (Task Manager / Activity Monitor GB-okat mutatna), és laphibákon keresztül nem garantált a szekvenciális
-  I/O. Explicit `read()` fix buffer-poollal: korlátos RAM (pl. 10 × 8 MiB = 80 MiB csúcs indexelés alatt),
-  tisztán szekvenciális olvasás HDD-n is. Windowson `FILE_FLAG_SEQUENTIAL_SCAN`
-  (`OpenOptionsExt::custom_flags`, plusz függőség nélkül).
-- **Megjelenítés mmap-pel** (`memmap2`): véletlen elérés, zero-copy, csak a látható ablak lapjai.
-- **Progresszív megnyitás:** az első blokk 4 MiB (nem 8), a stitcher az első `IndexDelta`-t ennek végén
-  azonnal küldi. A root gyerekszáma növekszik, amíg az indexelés fut; a görgetősáv a már ismert részre
-  vonatkozik + egy „indexelés… 37 %” sor.
-- **Pánikizoláció:** minden worker `catch_unwind` alatt fut; a hiba `IndexEvent::Failed`-ként érkezik a UI-hoz.
-- **Megszakítás:** `Arc<AtomicBool>` cancel flag; új fájl megnyitásakor az előző indexelő leáll.
+- **Indexing with `read()`, not mmap.** Reason: mmap'd pages count towards the process working set
+  (Task Manager / Activity Monitor would show GBs), and sequential I/O is not guaranteed through page
+  faults. Explicit `read()` with a fixed buffer pool: bounded RAM (e.g. 10 × 8 MiB = 80 MiB peak during indexing),
+  purely sequential reads even on HDD. On Windows `FILE_FLAG_SEQUENTIAL_SCAN`
+  (`OpenOptionsExt::custom_flags`, no extra dependency).
+- **Display with mmap** (`memmap2`): random access, zero-copy, only the pages of the visible window.
+- **Progressive open:** the first block is 4 MiB (not 8); the stitcher sends the first `IndexDelta` at its end
+  immediately. The root's child count grows while indexing runs; the scrollbar covers the already known part
+  + an „indexelés… 37 %” ("indexing… 37 %") row.
+- **Panic isolation:** every worker runs under `catch_unwind`; a failure reaches the UI as `IndexEvent::Failed`.
+- **Cancellation:** `Arc<AtomicBool>` cancel flag; opening a new file stops the previous indexer.
 
-## 3. Adatstruktúrák
+## 3. Data structures
 
-### 3.1 Skeleton (globális)
+### 3.1 Skeleton (global)
 
 ```rust
-/// Csak span ≥ T (256 KiB) konténerek, pre-order sorrendben (start szerint rendezve).
-/// Számuk ≈ fájlméret / T (patologikus mély láncnál × mélység).
+/// Only containers with span ≥ T (256 KiB), in pre-order (sorted by start).
+/// Their count ≈ file size / T (× depth for a pathological deep chain).
 pub struct BigContainer {
-    pub start: u64,          // '{' / '[' offset (a virtuális gyökér: 0)
-    pub end: u64,            // záró zárójel offset + 1 (indexelés közben: OPEN_END = u64::MAX)
-    pub child_count: u64,    // NDJSON-gyökér: sorok száma
-    pub parent: u32,         // index a containers tömbben, gyökér: u32::MAX
-    pub kind: ContainerKind, // Root | Object | Array (a Root virtuális, JSON-ban és NDJSON-ban is a 0. elem)
+    pub start: u64,          // '{' / '[' offset (the virtual root: 0)
+    pub end: u64,            // closing bracket offset + 1 (during indexing: OPEN_END = u64::MAX)
+    pub child_count: u64,    // NDJSON root: number of lines
+    pub parent: u32,         // index into the containers array, root: u32::MAX
+    pub kind: ContainerKind, // Root | Object | Array (Root is virtual, element 0 in both JSON and NDJSON)
     pub depth: u32,
-    pub truncated: bool,     // hiba miatt lett lezárva (csonka fájl, NDJSON-sorvég, nem egyező zárójel)
+    pub truncated: bool,     // closed due to an error (truncated file, NDJSON line end, mismatched bracket)
     pub checkpoints: Vec<Checkpoint>,
 }
 
@@ -105,195 +105,195 @@ pub struct Skeleton {
     pub format: Format,
     pub file_len: u64,
     pub containers: Vec<BigContainer>,
-    pub line_table: Vec<LineMark>, // { offset, newlines_before }: explicit párok (15. fejezet)
-    pub line_stride: u64,          // alapértelmezés: 1 MiB (IndexConfig::line_stride)
-    pub errors: Vec<ParseError>,   // offset + ok; sor/oszlop lustán a line_table-ből
+    pub line_table: Vec<LineMark>, // { offset, newlines_before }: explicit pairs (section 15)
+    pub line_stride: u64,          // default: 1 MiB (IndexConfig::line_stride)
+    pub errors: Vec<ParseError>,   // offset + reason; line/column lazily from line_table
     pub error_count: u64,
     pub indexed_until: u64,
     pub complete: bool,
 }
 ```
 
-A `line_table` indexeléskor `line_stride`-onként egy `LineMark { offset, newlines_before }` párt kap
-(E1 óta explicit offsettel: a stride-kulcs egy hosszváltoztató mentés utáni átbázisolást nem élne túl).
-`line_of(offset)` = bináris keresés a jelölőkön + újsorok megszámolása legfeljebb `line_stride` bájton.
-Memória: 16 B / MiB (50 GB-nál ≈ 0,8 MB).
+During indexing, `line_table` gets one `LineMark { offset, newlines_before }` pair per `line_stride`
+(with an explicit offset since E1: a stride key would not survive rebasing after a length-changing save).
+`line_of(offset)` = binary search over the marks + counting newlines over at most `line_stride` bytes.
+Memory: 16 B / MiB (≈ 0.8 MB at 50 GB).
 
-**Checkpoint-szabály:** az első gyerek mindig checkpoint; utána a `k`-adik gyerek kap checkpointot, ha
-`child_start − utolsó_checkpoint ≥ C`. A checkpoint csak `(offset, ordinal)` párt tárol, parser-állapotot
-nem: a kontextus implicit („a konténer `ordinal`-adik gyereke itt kezdődik”), és a checkpointok
-konténerenként külön vektorban állnak.
-Következmény: `k`-adik gyerek megkeresése = bináris keresés ordinalra + előrescannelés < `C` bájton.
-Egy óriási gyerek átugrásához sem kell scannelni, mert az utána következő gyerek garantáltan checkpoint.
+**Checkpoint rule:** the first child is always a checkpoint; after that the `k`-th child gets a checkpoint if
+`child_start − last_checkpoint ≥ C`. A checkpoint stores only an `(offset, ordinal)` pair, no parser
+state: the context is implicit ("the container's `ordinal`-th child starts here"), and checkpoints
+are stored in a separate vector per container.
+Consequence: finding the `k`-th child = binary search on ordinal + forward scan over < `C` bytes.
+Skipping a huge child needs no scanning either, because the child following it is guaranteed to be a checkpoint.
 
-NDJSON ugyanez: a root egy virtuális tömb, a gyerek-elválasztó a `\n` (nyers újsor JSON stringben
-érvénytelen, ezért a `\n` mindig rekordhatár) → a chunkolás triviálisan párhuzamos, paritásfázis nélkül.
+NDJSON is the same: the root is a virtual array, the child separator is `\n` (a raw newline is invalid
+inside a JSON string, so `\n` is always a record boundary) → chunking is trivially parallel, with no parity phase.
 
-### 3.2 Ablak-tape (lokális, lusta)
+### 3.2 Window tape (local, lazy)
 
 ```rust
-/// Egy korlátos bájttartomány teljes tape-je. Pre-order sorrend → minden részfa összefüggő tartomány.
+/// Full tape of a bounded byte range. Pre-order → every subtree is a contiguous range.
 #[repr(C)]
 pub struct Node {
-    pub off: u32,  // ablak-relatív offset; objektumtagnál a KULCS nyitó idézőjele
-    pub skip: u32, // részfa mérete csomópontban (skalár = 1) → következő testvér = i + skip
-    pub info: u32, // kind:3 | key:1 | partial:1 | big:1 | n:26 — konténer: gyerekszám; skalár: bájthossz (szaturál)
+    pub off: u32,  // window-relative offset; for an object member, the opening quote of the KEY
+    pub skip: u32, // subtree size in nodes (scalar = 1) → next sibling = i + skip
+    pub info: u32, // kind:3 | key:1 | partial:1 | big:1 | n:26 — container: child count; scalar: byte length (saturating)
 }
 const _: () = assert!(std::mem::size_of::<Node>() == 12);
 ```
 
-**`u32`-túlcsordulás kizárása (2. pontosítás):** minden pozíció `usize`/`u64`; `off` csak a
-`base..=base + budget` tartományban képződik (`u32::try_from`, nem `as`), és `budget: u32`
-(alapból `2 × (T + C)` = 640 KiB). Két korlát van:
-- *puha* (`budget / 2`): új testvért csak ezen belül kezdünk → egy ott induló kicsi (< T) testvér
-  biztosan befér a kemény korlátba;
-- *kemény* (`budget`): ami ezen túllóg — csak egy T-nél nagyobb skalár lehet, pl. egy 5 GiB-os
-  string —, az `partial` jelzést kap, és a parse megáll. A következő testvér a checkpoint-szabály miatt
-  garantáltan checkpoint, így sosem scannelünk át rajta. Teszt: `huge_scalar_does_not_overflow_window`.
+**Ruling out `u32` overflow (refinement 2):** every position is `usize`/`u64`; `off` is only formed within
+`base..=base + budget` (`u32::try_from`, not `as`), and `budget: u32`
+(by default `2 × (T + C)` = 640 KiB). There are two limits:
+- *soft* (`budget / 2`): a new sibling is only started within this → a small (< T) sibling starting there
+  is guaranteed to fit within the hard limit;
+- *hard* (`budget`): whatever extends beyond it — which can only be a scalar larger than T, e.g. a 5 GiB
+  string — gets the `partial` flag, and the parse stops. Due to the checkpoint rule the next sibling is
+  guaranteed to be a checkpoint, so we never scan across it. Test: `huge_scalar_does_not_overflow_window`.
 
-Nincs benne: szöveg, kulcs-másolat, szülő-pointer, nyitott/csukott állapot.
-- **Szülő:** a sor-feloldás gyökértől lefelé halad, így a szülőlánc ingyen adódik (JSON Path-hoz is).
-- **Kulcs/érték szöveg:** csak látható sorokhoz, mmap-ből, max. 4 KiB prefix dekódolva
-  (escape-feloldás + `from_utf8_lossy` karakterhatáron vágva). Egy 500 MB-os base64 string sem lassít.
-- **Nyitott/csukott:** külön struktúrában (3.3), ordinal-útvonallal — nem kell globális csomópont-sorszám.
+Not included: text, key copy, parent pointer, expanded/collapsed state.
+- **Parent:** row resolution goes top-down from the root, so the parent chain comes for free (also for JSON Path).
+- **Key/value text:** only for visible rows, from mmap, at most a 4 KiB prefix decoded
+  (escape resolution + `from_utf8_lossy` cut at a character boundary). Even a 500 MB base64 string does not slow things down.
+- **Expanded/collapsed:** in a separate structure (3.3), by ordinal path — no global node ordinal needed.
 
-### 3.3 Virtualizált sor-modell (expand-fa)
+### 3.3 Virtualized row model (expand tree)
 
-Csomópont-azonosító = a virtuális gyökértől vezető **ordinal-útvonal** (`Vec<u64>`). A sor-modell
-offsetet nem tárol; a gyerekek eléréséhez az útvonalat a navigáció oldja fel `NodeRef`-re:
+Node identifier = the **ordinal path** from the virtual root (`Vec<u64>`). The row model stores
+no offsets; to access children, navigation resolves the path to a `NodeRef`:
 
 ```rust
 pub enum NodeRef {
-    Big(u32),   // skeleton-beli nagy konténer indexe (a 0. a virtuális gyökér)
-    Small(u64), // kicsi konténer: az érték kezdő bájt-offsetje ('{' / '[')
+    Big(u32),   // index of a large container in the skeleton (0 is the virtual root)
+    Small(u64), // small container: start byte offset of the value ('{' / '[')
 }
 
-// rows.rs — privát, a RowModel belseje
+// rows.rs — private, internals of RowModel
 struct Exp {
     child_count: u64,
-    kids: Vec<(u64 /*ordinal*/, Exp)>, // kinyitott gyerekek, ordinal szerint rendezve
-    prefix: Vec<u64>,                  // prefix[i] = a kids[..i] részfáinak látható sorai összesen
-    rows: u64,                         // látható sorok e csomópont alatt (önmaga nélkül)
+    kids: Vec<(u64 /*ordinal*/, Exp)>, // expanded children, sorted by ordinal
+    prefix: Vec<u64>,                  // prefix[i] = total visible rows of the subtrees of kids[..i]
+    rows: u64,                         // visible rows under this node (excluding itself)
 }
-// rows(X) = X.child_count + Σ rows(kinyitott gyerek)
+// rows(X) = X.child_count + Σ rows(expanded child)
 ```
 
-Fájl-offset tehát csak két helyen él a skeletonon kívül: a `NodeRef::Small`-ban és az app
-útvonal → `NodeRef` cache-ében (`OpenDoc::refs`).
+So file offsets live in only two places outside the skeleton: in `NodeRef::Small` and in the app's
+path → `NodeRef` cache (`OpenDoc::refs`).
 
-`row → ordinal-útvonal` (`RowModel::resolve`): szintenként bináris keresés a kinyitott gyerekek között
-→ O(mélység × log E). A memória a *felhasználó által kinyitott* csomópontok számával arányos,
-nem a fájllal. `ScrollArea::show_rows` csak a látható ~50 sort kéri; egymás utáni sorokhoz egyetlen
-ablak-parse elég. Záró zárójel-sorok nincsenek (tree-view stílus: `▸ users  [ 1 204 331 ]`).
+`row → ordinal path` (`RowModel::resolve`): binary search among the expanded children per level
+→ O(depth × log E). Memory is proportional to the number of nodes *expanded by the user*,
+not to the file. `ScrollArea::show_rows` requests only the ~50 visible rows; consecutive rows need a single
+window parse. There are no closing-bracket rows (tree-view style: `▸ users  [ 1 204 331 ]`).
 
-„Mindent kinyit”: csak az aktuális csomópont részfájában, plafon 10 000 újonnan kinyitott konténer
-vagy 5 szint — ami előbb jön (`RowModel::expand_all`).
+"Expand all": only within the current node's subtree, capped at 10,000 newly expanded containers
+or 5 levels — whichever comes first (`RowModel::expand_all`).
 
-**Keresési ugrás (3. pontosítás):** `Doc::locate(offset)` csak *olvas* és útvonalat ad vissza;
-a kinyitás a `RowModel::reveal(path)` dolga, amely kizárólag a cél őseit nyitja ki, a célt magát
-és más ágakat nem. A 10 000 tárolt találat csak offset (80 KB) — kinyitás csak arra történik,
-amelyikre a felhasználó ugrik. Teszt: `reveal_expands_only_the_target_ancestors`.
-Minden mutáció iteratív (50 000 szint mély lánc tesztelve), a drop is.
+**Search jump (refinement 3):** `Doc::locate(offset)` only *reads* and returns a path;
+expanding is the job of `RowModel::reveal(path)`, which expands only the target's ancestors, not the target
+itself and not other branches. The 10,000 stored matches are just offsets (80 KB) — expansion happens only for
+the one the user jumps to. Test: `reveal_expands_only_the_target_ancestors`.
+Every mutation is iterative (a 50,000-level deep chain tested), drop included.
 
-### 3.4 Memória, 1 millió csomópontra (mért fájl: 11,8 MB, 1 000 000 csomópont)
+### 3.4 Memory, for 1 million nodes (measured file: 11.8 MB, 1,000,000 nodes)
 
-| Tétel | Számítás | Bájt |
+| Item | Calculation | Bytes |
 |---|---|---|
-| Skeleton: nagy konténerek | 11,8 MB / 256 KiB ≈ 45 × ~80 B | ~3,6 KB |
-| Checkpointok | 11,8 MB / 64 KiB ≈ 180 × 16 B | ~2,9 KB |
+| Skeleton: large containers | 11.8 MB / 256 KiB ≈ 45 × ~80 B | ~3.6 KB |
+| Checkpoints | 11.8 MB / 64 KiB ≈ 180 × 16 B | ~2.9 KB |
 | Line table | 12 × 8 B | 96 B |
-| **Rezidens index összesen** | | **~7 KB** |
-| Ablak-tape, ha *minden* csomópont egyszerre tape-ben lenne | 1 000 000 × 12 B | 12 000 000 B (11,4 MiB) |
-| Ablak-tape ténylegesen | nincs cache: hívásonként egy ablak (budget 640 KiB), a hívás végén eldobva | átmeneti |
-| Látható sorok cache-e (`OpenDoc::cache`) | a legutóbbi `(top, n, version)` kérés sorai | ~50 sor |
+| **Resident index total** | | **~7 KB** |
+| Window tape, if *every* node were in a tape at once | 1,000,000 × 12 B | 12,000,000 B (11.4 MiB) |
+| Window tape in practice | no cache: one window per call (budget 640 KiB), dropped at the end of the call | transient |
+| Visible-row cache (`OpenDoc::cache`) | rows of the most recent `(top, n, version)` request | ~50 rows |
 
-50 GB-os fájlra (becslés ugyanezzel a képlettel): checkpointok ≤ 50 GB / 64 KiB × 16 B ≈ **12,2 MB**,
-nagy konténerek ~200 000 × 80 B ≈ 16 MB (felső becslés, csak ha a fájl sok 256 KiB feletti konténerből áll),
-line table 50 GB / 1 MiB × 8 B ≈ 0,4 MB → **~30 MB index**; tape-cache nincs. pread módban ehhez
-jön a 4 MiB-os lapcache (64 × 64 KiB, 13. F11).
-A folyamat teljes RSS-cél: < 150 MB (egui+renderer ~40–80 MB — becslés, a 3. fázisban mérjük).
+For a 50 GB file (estimate with the same formula): checkpoints ≤ 50 GB / 64 KiB × 16 B ≈ **12.2 MB**,
+large containers ~200,000 × 80 B ≈ 16 MB (upper estimate, only if the file consists of many containers over 256 KiB),
+line table 50 GB / 1 MiB × 8 B ≈ 0.4 MB → **~30 MB index**; there is no tape cache. In pread mode the
+4 MiB page cache (64 × 64 KiB, 13. F11) is added on top.
+Total process RSS target: < 150 MB (egui+renderer ~40–80 MB — estimate, to be measured in phase 3).
 
-## 4. Párhuzamos indexelés és chunk-határok
+## 4. Parallel indexing and chunk boundaries
 
-Chunkonként (4 MiB, az első 1 MiB) két menet, amíg a chunk forró a cache-ben
-(lemezről egyszer olvasunk, RAM-ból kétszer):
+Two passes per chunk (4 MiB, the first 1 MiB) while the chunk is hot in cache
+(read from disk once, from RAM twice):
 
-**Pass A — idézőjel-paritás, 4 belépő állapotra (chunk-lokális, párhuzamos):**
-64 bájtos blokkonként bitmaszkok (`"`, `\`), escape-elt idézőjelek kiszűrése a backslash-futamok
-paritásával (simdjson-módszer). Az `in_string` hatása triviális (XOR a paritással), az `escaped`
-hatása pedig csak a chunk eleji backslash-futamon múlik. Legyen `L` a futam hossza:
-- `L < len`: belépő `escaped = true` esetén a `chunk[L]` bájt escape-státusza megfordul, minden más
-  azonos → a paritás pontosan akkor fordul, ha `chunk[L] == '"'`;
-- `L == len` (csupa backslash): idézőjel nincs, a kilépő escape-állapot fordul.
+**Pass A — quote parity, for 4 entry states (chunk-local, parallel):**
+bitmasks per 64-byte block (`"`, `\`), escaped quotes filtered out using the parity of backslash
+runs (simdjson method). The effect of `in_string` is trivial (XOR with the parity), and the effect of
+`escaped` depends only on the backslash run at the start of the chunk. Let `L` be the run length:
+- `L < len`: with entry `escaped = true` the escape status of byte `chunk[L]` flips, everything else
+  is identical → the parity flips exactly when `chunk[L] == '"'`;
+- `L == len` (all backslashes): there is no quote, the exit escape state flips.
 
-Így egyetlen menet után `quote_odd[2]` és `exit_escaped[2]` írja le mind a 4 állapot átmenetét
-(`ChunkParity::apply`). NDJSON-ban, ha a chunkban van `\n`, a kilépő állapot a belépőtől független
-(az utolsó sorvég utáni szakaszból számolva). Teszt: minden vágási pont × 4 belépő állapot a
-bájtonkénti referenciával összevetve (`all_four_entry_states_match_reference`, `pass_a_four_states`).
+So after a single pass, `quote_odd[2]` and `exit_escaped[2]` describe the transitions of all 4 states
+(`ChunkParity::apply`). In NDJSON, if the chunk contains a `\n`, the exit state is independent of the entry state
+(computed from the segment after the last line end). Test: every split point × 4 entry states compared against
+the byte-by-byte reference (`all_four_entry_states_match_reference`, `pass_a_four_states`).
 
-**Sorrendi prefix (szekvenciális, O(chunkok száma) ≈ 12 800 db 50 GB-nál):** chunkonként
-`(in_string, escaped)` belépő állapot. Ez egyetlen bitpár chunkonként — nem szűk keresztmetszet.
+**Ordered prefix (sequential, O(number of chunks) ≈ 12,800 at 50 GB):** per chunk the
+`(in_string, escaped)` entry state. This is a single bit pair per chunk — not a bottleneck.
 
-**Pass B — strukturális scan (párhuzamos, ismert belépő állapottal):** `{ } [ ] , :` és (NDJSON) `\n`
-a stringeken kívül, lokális konténer-stackkel. A chunkon belül nyíló és záruló **kicsi** konténereket
-eldobja, a **nagyokat** teljes rekordként adja át; a chunk-határon átnyúló szinteket részleges
-rekordként (`gyerekszám`, `checkpointok`, `min. relatív mélység`). Ezen felül olcsó nyelvtani
-állapotgép a strukturális tokenekre (pl. `{,` vagy `[:` → hiba offsettel). Skalárok tartalmát a
-lusta ablak-parser validálja.
+**Pass B — structural scan (parallel, with known entry state):** `{ } [ ] , :` and (NDJSON) `\n`
+outside strings, with a local container stack. **Small** containers that open and close within the chunk
+are dropped, **large** ones are passed on as complete records; levels spanning the chunk boundary as partial
+records (`child count`, `checkpoints`, `min. relative depth`). On top of that, a cheap grammar
+state machine over the structural tokens (e.g. `{,` or `[:` → error with offset). The content of scalars is
+validated by the lazy window parser.
 
-**Stitcher:** chunk-sorrendben összefűzi a részleges rekordokat a globális stackkel, `IndexDelta`-t küld.
+**Stitcher:** stitches the partial records with the global stack in chunk order, sends `IndexDelta`.
 
-> **4. fázis:** a Stage 2 is párhuzamos lett, a szekvenciális rész csak a tokenek 2–4%-át játssza vissza — lásd 11.
+> **Phase 4:** Stage 2 became parallel too; the sequential part only replays 2–4% of the tokens — see 11.
 >
-> **Megvalósítva (2. fázis) — egyszerűbb, mint fent:** Pass B csak tokenpozíciókat ad (`u32`
-> chunk-relatív; a fajtát a bájt maga adja), a skeletont egyetlen szekvenciális `Builder`
-> (stage 2) építi a tokenekből — ez a simdjson stage1/stage2 felosztása. A builder token-
-> és nem bájtsebességgel fut. Hogy szűk keresztmetszet-e, azt a benchmark mutatja (9.); a
-> chunk-lokális részleges rekordokra épülő párhuzamos stage 2 (NDJSON-ban soronként) csak
-> akkor kerül be, ha a mérés ezt indokolja. Pipeline-RAM: `in_flight × (chunk + 4 B × token)`;
-> a buffer csak a builder után kerül vissza a poolba.
+> **Implemented (phase 2) — simpler than above:** Pass B only yields token positions (`u32`
+> chunk-relative; the kind is given by the byte itself), and the skeleton is built from the tokens by a single sequential
+> `Builder` (stage 2) — this is simdjson's stage1/stage2 split. The builder runs at token
+> speed, not byte speed. Whether it is a bottleneck is shown by the benchmark (9.); a parallel stage 2 built
+> on chunk-local partial records (per line in NDJSON) is only added if measurement
+> justifies it. Pipeline RAM: `in_flight × (chunk + 4 B × token)`;
+> a buffer only returns to the pool after the builder.
 
-**Hibás / csonka fájl:** az első N (=1 000) hiba rögzítve offsettel; az indexelés ott újraszinkronizál
-(NDJSON: következő `\n`; JSON: a hibát tartalmazó konténer hibásként jelölve). EOF-nál nyitott
-konténerek: „csonka fájl, 3 lezáratlan konténer” — a fa a beolvasott részig használható.
+**Malformed / truncated file:** the first N (=1,000) errors are recorded with offset; indexing resynchronizes there
+(NDJSON: next `\n`; JSON: the container holding the error is marked as erroneous). Containers open at EOF:
+„csonka fájl, 3 lezáratlan konténer” ("truncated file, 3 unclosed containers") — the tree is usable up to the part read.
 
-**SIMD stratégia:** 1) skalár referencia-implementáció (egyben teszt-orákulum), 2) autovektorizálásra
-írt 64 bájtos blokk-osztályozó, mérés, 3) explicit `std::arch` SSE2 (x86_64-en mindig elérhető) /
-AVX2 (runtime detect) / NEON. Minden SIMD-útvonalat differenciális proptest vet össze a skalárral.
-Saját scanner kell: a sonic-rs / simd-json értékfát ad, nem forrás-offseteket; technikákat
-átveszünk, a crate-et nem.
+**SIMD strategy:** 1) scalar reference implementation (also the test oracle), 2) a 64-byte block classifier written
+for autovectorization, measurement, 3) explicit `std::arch` SSE2 (always available on x86_64) /
+AVX2 (runtime detect) / NEON. Every SIMD path is checked against the scalar one by a differential proptest.
+An own scanner is needed: sonic-rs / simd-json produce a value tree, not source offsets; we adopt their
+techniques, not the crate.
 
-## 5. Keresés
+## 5. Search
 
-- Háttérszál, ugyanaz a reader + buffer-pool, chunkonként `memchr::memmem::Finder` (rayon),
-  `needle.len() − 1` átfedéssel a határokon. Kis-nagybetű-érzéketlen: `aho-corasick` (ASCII case-fold).
-- A tűt kétféleképpen is keressük, ha JSON-escape-t igényel (`"`, `\`, vezérlőkarakter, nem-ASCII
-  → `\uXXXX` formában is), mert a fájlban bármelyik alakban lehet.
-- Találat = offset → `locate(offset)`: skeletonon lefelé (bináris keresés checkpointokon) → ablak-parse
-  → ordinal-lánc → szülők kinyitása → sorindex → `scroll_to_row`. Kulcs/érték/írásjel besorolás
-  ugyanitt; írásjelbeli „találatot” kihagyjuk.
-- Az első 10 000 találat offsetje tárolva (80 KB), a számláló tovább fut.
+- Background thread, same reader + buffer pool, `memchr::memmem::Finder` per chunk (rayon),
+  with `needle.len() − 1` overlap at the boundaries. Case-insensitive: `aho-corasick` (ASCII case-fold).
+- The needle is searched in two forms if it requires JSON escaping (`"`, `\`, control character, non-ASCII
+  → also as `\uXXXX`), because it may appear in the file in either form.
+- Match = offset → `locate(offset)`: down the skeleton (binary search over checkpoints) → window parse
+  → ordinal chain → expand parents → row index → `scroll_to_row`. Key/value/punctuation classification
+  happens here too; a "match" inside punctuation is skipped.
+- The offsets of the first 10,000 matches are stored (80 KB); the counter keeps running.
 
-## 6. UX-elemek → megvalósítás
+## 6. UX elements → implementation
 
-| Funkció | Megoldás |
+| Feature | Solution |
 |---|---|
-| Fa-nézet, számozott tömbelemek | 3.3 sor-modell; ordinal a feloldásból jön |
-| Szintaktikai színezés | `egui::text::LayoutJob`, téma-függő paletta |
-| Kereső (`Ctrl/Cmd+F`) | `egui::Modifiers::COMMAND` (macOS-en Cmd) |
-| JSON Path másolás | ordinal-lánc + kulcsok → `$.users[42].email` (nem-azonosító kulcs: `$['a b']`) |
-| Érték / részfa másolás | `ctx.copy_text` (eframe `clipboard` feature); > 64 MiB → „Mentés fájlba…” |
+| Tree view, numbered array elements | 3.3 row model; ordinal comes from the resolution |
+| Syntax highlighting | `egui::text::LayoutJob`, theme-dependent palette |
+| Search (`Ctrl/Cmd+F`) | `egui::Modifiers::COMMAND` (Cmd on macOS) |
+| Copy JSON Path | ordinal chain + keys → `$.users[42].email` (non-identifier key: `$['a b']`) |
+| Copy value / subtree | `ctx.copy_text` (eframe `clipboard` feature); > 64 MiB → „Mentés fájlba…” ("Save to file…") |
 | Drag & Drop | `ctx.input(|i| i.raw.dropped_files)` |
-| Állapotsor | fájlméret, gyerekszám/elemszám, index-progress, hibák száma, sor:oszlop |
-| Téma | egui dark/light + `persistence` (téma, ablakméret, legutóbbi fájlok) |
+| Status bar | file size, child count/element count, index progress, error count, line:column |
+| Theme | egui dark/light + `persistence` (theme, window size, recent files) |
 
 ## 7. Cargo.toml (workspace)
 
-Verziók: `cargo search` / `cargo info` a crates.io indexből, 2026-11-26. Toolchain: rustc 1.100.0;
-az eframe 0.37.0 MSRV-je 1.95.
+Versions: `cargo search` / `cargo info` from the crates.io index, 2026-11-26. Toolchain: rustc 1.100.0;
+eframe 0.37.0's MSRV is 1.95.
 
 ```toml
-# Cargo.toml (workspace gyökér)
+# Cargo.toml (workspace root)
 [workspace]
 resolver = "3"
 members = ["crates/jv-core", "crates/jv-app"]
@@ -304,20 +304,20 @@ rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 
 [workspace.lints.clippy]
-unwrap_used = "deny"      # a „soha unwrap/expect” szabály fordítóval kikényszerítve
+unwrap_used = "deny"      # the "never unwrap/expect" rule enforced by the compiler
 expect_used = "deny"
 panic = "warn"
-indexing_slicing = "warn" # parser-útvonalon get() / ellenőrzött szeletelés
+indexing_slicing = "warn" # get() / checked slicing on the parser path
 
 [profile.release]
 lto = "fat"
 codegen-units = 1
-panic = "unwind"          # worker-pánik elkapható, a UI életben marad
+panic = "unwind"          # worker panic can be caught, the UI stays alive
 strip = true
 
 [profile.bench]
 inherits = "release"
-debug = true              # profilozáshoz
+debug = true              # for profiling
 ```
 
 ```toml
@@ -342,7 +342,7 @@ thiserror = "2.0.21"
 [dev-dependencies]
 proptest = "1.12.0"
 criterion = "0.8.2"
-serde_json = "1.0.154"    # CSAK teszt-orákulum: érvényesség és értékegyezés ellenőrzése
+serde_json = "1.0.154"    # test oracle ONLY: checking validity and value equality
 
 [[bench]]
 name = "index"
@@ -378,804 +378,804 @@ rfd = "0.18.0"
 crossbeam-channel = "0.5.17"
 ```
 
-Szándékosan kimarad: `arboard` (az eframe `clipboard` feature-je már hozza), `parking_lot` (a UI szál
-birtokolja az indexet, csatornán kap deltát — nincs megosztott zár), `serde_json` a release binárisból,
-`simd-json` / `sonic-rs` (lásd 4.).
+Deliberately left out: `arboard` (eframe's `clipboard` feature already brings it), `parking_lot` (the UI thread
+owns the index and receives deltas over a channel — no shared lock), `serde_json` from the release binary,
+`simd-json` / `sonic-rs` (see 4.).
 
-**Renderer:** `glow` (OpenGL) az alapértelmezett a `wgpu` (eframe 0.37 default) helyett: kisebb bináris,
-gyorsabb indulás, kevesebb RAM — következtetés, a 3. fázisban mérjük. macOS-en az OpenGL deprecated,
-de működik; ha gond lesz, `--no-default-features --features wgpu`.
+**Renderer:** `glow` (OpenGL) is the default instead of `wgpu` (eframe 0.37 default): smaller binary,
+faster startup, less RAM — inference, to be measured in phase 3. OpenGL is deprecated on macOS
+but works; if it becomes a problem, `--no-default-features --features wgpu`.
 
-## 8. Ismert csapdák
+## 8. Known pitfalls
 
-- **mmap + külső csonkítás Unixon = SIGBUS.** Ha egy másik folyamat lerövidíti a megnyitott fájlt
-  (logrotate), az olvasás a folyamatot öli meg, nem `Err`-t ad. A `Mmap::map` ezért `unsafe`; a
-  pread mód: `Source::Pread` (13. fejezet, F11) — automatikus fallback, `--no-mmap`, UI-opció. Windows a mappelt fájl
-  csonkítását eleve tiltja.
-- **u32 csomópontszám nem elég globálisan** (50 GB ≫ 4,29 milliárd csomópont lehet) — ezért a globális
-  azonosító az ordinal-útvonal (`u64` elemekkel), a kis konténer hivatkozása `u64` offset; `u32` csak
-  ablakon belül és a nagy konténerek indexeként van.
-- **Nagyon mély beágyazás** (pl. 10⁶ szint `[[[[…`): minden bejárás iteratív, explicit stackkel; nincs rekurzió.
+- **mmap + external truncation on Unix = SIGBUS.** If another process shortens the opened file
+  (logrotate), the read kills the process instead of returning an `Err`. That is why `Mmap::map` is `unsafe`; the
+  pread mode: `Source::Pread` (section 13, F11) — automatic fallback, `--no-mmap`, UI option. Windows forbids
+  truncating a mapped file in the first place.
+- **A u32 node count is not enough globally** (50 GB can be ≫ 4.29 billion nodes) — hence the global
+  identifier is the ordinal path (with `u64` elements), a small container is referenced by a `u64` offset; `u32` exists only
+  within a window and as the index of large containers.
+- **Very deep nesting** (e.g. 10⁶ levels `[[[[…`): every traversal is iterative, with an explicit stack; no recursion.
 
-## 9. Teszt- és benchmark-terv (2. fázis)
+## 9. Test and benchmark plan (phase 2)
 
-- Unit: escape-elt idézőjelek (`"a\\\"b"`, `\\\\"` paritás), páratlan/páros backslash-futam
-  pontosan chunkhatáron, mély beágyazás (10⁵ szint), UTF-8 (több bájtos karakter chunkhatáron
-  kettévágva, BOM), hibás JSON (hiányzó vessző, `]` vs `}` keveredés, csonka EOF), NDJSON (üres sorok,
-  `\r\n`, hibás sor középen).
-- Differenciális proptest: véletlen JSON × véletlen chunkméret (1 B … 64 KiB) → a párhuzamos
-  skeleton ≡ az egyszálú referencia; az ablak-tape értékei ≡ `serde_json` dekódolás.
-- Criterion: Pass A, Pass B GB/s egy magon; teljes index 1 GB szintetikus JSON-on és NDJSON-on;
-  `locate(offset)` és `row → node` késleltetés.
-- Célok (nem mért, terv): Pass A+B ≥ 1,5 GB/s/mag; első sorok < 100 ms; `row → node` < 50 µs.
+- Unit: escaped quotes (`"a\\\"b"`, `\\\\"` parity), odd/even backslash run
+  exactly at a chunk boundary, deep nesting (10⁵ levels), UTF-8 (multi-byte character split at a chunk boundary,
+  BOM), malformed JSON (missing comma, `]` vs `}` mix-up, truncated EOF), NDJSON (empty lines,
+  `\r\n`, malformed line in the middle).
+- Differential proptest: random JSON × random chunk size (1 B … 64 KiB) → the parallel
+  skeleton ≡ the single-threaded reference; the window tape's values ≡ `serde_json` decoding.
+- Criterion: Pass A, Pass B GB/s on one core; full index on 1 GB synthetic JSON and NDJSON;
+  `locate(offset)` and `row → node` latency.
+- Targets (not measured, plan): Pass A+B ≥ 1.5 GB/s/core; first rows < 100 ms; `row → node` < 50 µs.
 
-### Mért eredmények (2. fázis, `cargo bench -p jv-core`, 64 MiB szintetikus adat, fejlesztői gép, Windows)
+### Measured results (phase 2, `cargo bench -p jv-core`, 64 MiB synthetic data, developer machine, Windows)
 
-| Lépés | JSON | NDJSON |
+| Step | JSON | NDJSON |
 |---|---|---|
-| Pass A (paritás), 1 szál | 9,9 GiB/s | ~0 (csak az utolsó sorvég utáni szakasz) |
-| Pass B (tokenizálás), 1 szál | 1,98 GiB/s | 2,03 GiB/s |
-| **Stage 2 builder, 1 szál** | **583 MiB/s** | **637 MiB/s** |
-| Teljes index, szekvenciális | 439 MiB/s | 481 MiB/s |
-| Teljes index, párhuzamos pipeline | 496 MiB/s | 546 MiB/s |
-| Skeleton mérete | 16,7 KiB (0,026 %) | 16,6 KiB (0,025 %) |
+| Pass A (parity), 1 thread | 9.9 GiB/s | ~0 (only the segment after the last line end) |
+| Pass B (tokenization), 1 thread | 1.98 GiB/s | 2.03 GiB/s |
+| **Stage 2 builder, 1 thread** | **583 MiB/s** | **637 MiB/s** |
+| Full index, sequential | 439 MiB/s | 481 MiB/s |
+| Full index, parallel pipeline | 496 MiB/s | 546 MiB/s |
+| Skeleton size | 16.7 KiB (0.026 %) | 16.6 KiB (0.025 %) |
 
-| Navigáció (64 MiB, 412 000 elemű tömb) | Idő |
+| Navigation (64 MiB, 412,000-element array) | Time |
 |---|---|
-| 50 gyerek a tömb elejéről | 14,7 µs |
-| 50 gyerek a tömb közepéről (checkpoint + < 64 KiB scan) | 105 µs |
-| `locate` egy fájlközépi találatra | 551 µs |
-| Kis objektum ablak-parse | 0,42 µs |
+| 50 children from the start of the array | 14.7 µs |
+| 50 children from the middle of the array (checkpoint + < 64 KiB scan) | 105 µs |
+| `locate` for a match in the middle of the file | 551 µs |
+| Small object window parse | 0.42 µs |
 
-**Következtetés (2. fázis; a 4. fázisban megoldva, lásd 11.):** a párhuzamos pipeline **builder-korlátos** (~0,5 GB/s): a stage 1 bőven gyorsabb,
-de a szekvenciális stage 2 nem. NVMe-n (3+ GB/s) ez 50 GB-ra ~100 s indexelést jelent. A következő
-lépés a párhuzamos stage 2: NDJSON-ban soronkénti (chunk-lokális builder + sorrendi összefűzés),
-JSON-ban chunk-lokális részleges konténer-rekordokkal (4. eredeti terve). A UI-t ez nem blokkolja,
-a görgetés az indexelés alatt is működik.
+**Inference (phase 2; solved in phase 4, see 11.):** the parallel pipeline is **builder-bound** (~0.5 GB/s): stage 1 is much faster,
+but the sequential stage 2 is not. On NVMe (3+ GB/s) this means ~100 s of indexing for 50 GB. The next
+step is a parallel stage 2: per line in NDJSON (chunk-local builder + ordered stitching),
+in JSON with chunk-local partial container records (the original plan of 4.). This does not block the UI;
+scrolling works during indexing too.
 
-## 10. 3. fázis: egui UI — megvalósítás és mért eredmények
+## 10. Phase 3: egui UI — implementation and measured results
 
-**Felépítés (`crates/jv-app`):**
-- `doc.rs` — `OpenDoc`: mmap + delta-alapú skeleton + `RowModel` + útvonal→`NodeRef` cache. A látható
-  sorokat szülőnként egyetlen `children()` hívással kéri le, és csak akkor számolja újra, ha a
-  pozíció vagy a modell verziója változott.
-- `tree.rs` — **saját virtualizált lista** `u64` sorindexszel. Szándékosan nem `ScrollArea::show_rows`:
-  f32 tartalommagassággal 100 M sor × 20 px ≈ 2·10⁹ px, ahol az f32 felbontása ~128 px. Saját görgetősáv,
-  egérgörgő, billentyűk (↑↓, PgUp/PgDn, Home/End, ←→ nyit/zár/szülő, Enter, Ctrl+C), helyi menü.
-- `app.rs` — eszköztár, `Ctrl/Cmd+F` keresősáv (Enter/F3: következő, Shift+Enter: előző), állapotsor
-  (fájl, méret, formátum, elemszám, index-progress, hibák + ugrás az elsőre, indulási idő, képkocka-CPU,
-  RAM: working set/RSS + csúcs + privát), drag & drop, sötét/világos téma (perzisztálva).
-- **Háttérkeresés** (`jv_core::search`): saját szál, szekvenciális `read` 16 MiB-os blokkokban,
-  blokkon belül rayon-párhuzamos aho-corasick, átfedéssel a határokon. Az UI szál csak `try_recv`-vel
-  veszi át a találatokat (nem blokkol); az első találatra automatikusan ráugrik. 10 000 offset tárolva,
-  a darabszám tovább fut. Tétlenül 0 % CPU (repaint csak háttérmunka alatt, 20 Hz).
-- `measure.rs` — `--measure out.json [--search X] [--screenshot kép.png]`: valódi ablakban végigjátszik
-  egy forgatókönyvet és JSON-ba írja a mért értékeket. Futtatás: `testdata/measure.ps1`.
+**Structure (`crates/jv-app`):**
+- `doc.rs` — `OpenDoc`: mmap + delta-based skeleton + `RowModel` + path→`NodeRef` cache. It fetches the visible
+  rows with a single `children()` call per parent, and only recomputes them when the
+  position or the model version changed.
+- `tree.rs` — **custom virtualized list** with a `u64` row index. Deliberately not `ScrollArea::show_rows`:
+  with an f32 content height, 100 M rows × 20 px ≈ 2·10⁹ px, where f32 resolution is ~128 px. Own scrollbar,
+  mouse wheel, keys (↑↓, PgUp/PgDn, Home/End, ←→ expand/collapse/parent, Enter, Ctrl+C), context menu.
+- `app.rs` — toolbar, `Ctrl/Cmd+F` search bar (Enter/F3: next, Shift+Enter: previous), status bar
+  (file, size, format, element count, index progress, errors + jump to the first, startup time, frame CPU,
+  RAM: working set/RSS + peak + private), drag & drop, dark/light theme (persisted).
+- **Background search** (`jv_core::search`): own thread, sequential `read` in 16 MiB blocks,
+  rayon-parallel aho-corasick within a block, with overlap at the boundaries. The UI thread only takes the
+  matches with `try_recv` (non-blocking); it automatically jumps to the first match. 10,000 offsets stored,
+  the count keeps running. 0 % CPU when idle (repaint only during background work, 20 Hz).
+- `measure.rs` — `--measure out.json [--search X] [--screenshot kép.png]`: plays through a scenario
+  in a real window and writes the measured values to JSON. Run: `testdata/measure.ps1`.
 
-**Mért eredmények** (release, Windows 11, glow; a fájlokat a generálás után közvetlenül mértük, tehát
-az OS page cache-ében voltak — hideg lemezről az indexelés és a keresés I/O-korlátos lesz):
+**Measured results** (release, Windows 11, glow; the files were measured right after generation, so
+they were in the OS page cache — from a cold disk, indexing and search will be I/O-bound):
 
 | | tiny (31 B) | JSON 1 GiB | NDJSON 1 GiB | JSON 5 GiB |
 |---|---|---|---|---|
-| Folyamatindítás → első képkocka | 110 ms | 111 ms | 108 ms | 110 ms |
-| Megnyitás → első sorok | 47 ms | 48 ms | 50 ms | 50 ms |
-| Teljes index | — | 1,67 s (613 MiB/s) | 1,33 s (773 MiB/s) | 8,05 s (636 MiB/s) |
-| Görgetés (képkocka-CPU, átl. / p95) | 0,10 / 0,19 ms | 0,47 / 0,56 ms | 0,46 / 0,54 ms | 0,48 / 0,59 ms |
-| Keresés: első találat / teljes | 16 ms / 1 ms | 133 / 254 ms | 133 / 242 ms | 16 / 1162 ms (3,58 M találat) |
-| Ugrás találatra (locate + reveal) | <0,01 ms | 0,62 ms | 0,57 ms | 0,87 ms |
-| Working set index után | 83 MiB | 90 MiB | 92 MiB | 92 MiB |
-| Privát memória index után | 99 MiB | 102 MiB | 103 MiB | 108 MiB |
-| Working set csúcs (indexelés alatt) | 92 MiB | 140 MiB | 137 MiB | 143 MiB |
+| Process start → first frame | 110 ms | 111 ms | 108 ms | 110 ms |
+| Open → first rows | 47 ms | 48 ms | 50 ms | 50 ms |
+| Full index | — | 1.67 s (613 MiB/s) | 1.33 s (773 MiB/s) | 8.05 s (636 MiB/s) |
+| Scrolling (frame CPU, avg / p95) | 0.10 / 0.19 ms | 0.47 / 0.56 ms | 0.46 / 0.54 ms | 0.48 / 0.59 ms |
+| Search: first match / full | 16 ms / 1 ms | 133 / 254 ms | 133 / 242 ms | 16 / 1162 ms (3.58 M matches) |
+| Jump to match (locate + reveal) | <0.01 ms | 0.62 ms | 0.57 ms | 0.87 ms |
+| Working set after index | 83 MiB | 90 MiB | 92 MiB | 92 MiB |
+| Private memory after index | 99 MiB | 102 MiB | 103 MiB | 108 MiB |
+| Working set peak (during indexing) | 92 MiB | 140 MiB | 137 MiB | 143 MiB |
 
-Értelmezés:
-- **Alapvonal ≈ 83 MiB working set / 99 MiB privát** — ennyi egy üres egui + glow + GPU-driver
-  folyamat ezen a gépen. Az 5 GiB-os fájl ehhez index után **+9 MiB**-ot ad (0,17 %).
-- Az indexelés alatti +50 MiB a pipeline buffer-poolja (`in_flight` = min(szál, 4) + 2 chunk + tokenek);
-  a vége után felszabadul.
-- A görgetés legrosszabb esete (minden képkockán ~1000 sor ugrás, cache-találat nélkül) 0,6 ms CPU —
-  a 16,7 ms-os 60 FPS-keretnek ~4 %-a.
-- A working set a mmap-elt fájl éppen érintett lapjait is tartalmazza (megosztott, az OS visszaveheti);
-  az állapotsor ezért a privát memóriát is mutatja.
+Interpretation:
+- **Baseline ≈ 83 MiB working set / 99 MiB private** — that is what an empty egui + glow + GPU driver
+  process costs on this machine. The 5 GiB file adds **+9 MiB** to that after indexing (0.17 %).
+- The +50 MiB during indexing is the pipeline's buffer pool (`in_flight` = min(threads, 4) + 2 chunks + tokens);
+  it is freed when indexing ends.
+- The worst case for scrolling (a ~1000-row jump every frame, with no cache hits) is 0.6 ms CPU —
+  ~4 % of the 16.7 ms 60 FPS frame.
+- The working set also includes the currently touched pages of the mmap'd file (shared, the OS can reclaim them);
+  that is why the status bar also shows private memory.
 
-**Ismert korlátok:** a kis/nagybetű-érzéketlen keresés csak ASCII-re érvényes; a még nem indexelt
-részre eső találatra ugrás „még nem indexelt” üzenetet ad (az indexelés végén működik); az egui
-alapfontjaiban nincsenek emoji-ikonok, ezért a gombok szövegesek. A Stage 2 párhuzamosítása a
-4. fázis (opcionális gyorsítás).
+**Known limitations:** case-insensitive search only applies to ASCII; jumping to a match in the not-yet-indexed
+part gives a „még nem indexelt” ("not indexed yet") message (it works once indexing ends); egui's
+default fonts have no emoji icons, so the buttons are text. Parallelizing Stage 2 is
+phase 4 (optional speedup).
 
-## 11. 4. fázis: párhuzamos Stage 2
+## 11. Phase 4: parallel Stage 2
 
-**Ötlet (`jv_core::index::parallel`):** egy chunkon belül megnyitott konténer állapota a nyitásától
-kezdve lokálisan ismert, így a teljes belseje (gyerekszám, checkpointok, `T`-előléptetés, hibák és
-helyreállítás) a workeren, a szekvenciálissal azonos kóddal számolható — ez a **szegmens**. A stitcher
-csak azt játssza vissza a valódi builderen, ami a chunk elején nyitott, ismeretlen külső keretre hat
-(0. relatív mélységű tokenek), és befűzi a szegmensek eredményét:
-1. a külső keretek előléptetése a szegmens utolsó tokenjéig,
-2. a nyitó token `value_start`-ja a külső kereten,
-3. a szegmens konténerei index-, szülő- és mélységeltolással (a pre-order sorrend miatt bitre azonos),
-4. hibák sorrendben a globális korláttal (`error_floor`: szegmensenként legfeljebb `max_errors` tárolva),
-5. farok-szegmensnél a nyitva maradt keretek a globális stackre.
+**Idea (`jv_core::index::parallel`):** the state of a container opened within a chunk is known locally
+from its opening on, so its entire interior (child count, checkpoints, `T` promotion, errors and
+recovery) can be computed on the worker, with code identical to the sequential one — this is the **segment**. The stitcher
+only replays on the real builder what affects the unknown outer frame open at the start of the chunk
+(tokens at relative depth 0), and splices in the segments' results:
+1. promotion of the outer frames up to the segment's last token,
+2. the opening token's `value_start` on the outer frame,
+3. the segment's containers with index, parent and depth offsets (bit-identical thanks to pre-order),
+4. errors in order with the global limit (`error_floor`: at most `max_errors` stored per segment),
+5. for a tail segment, the frames left open go onto the global stack.
 
-Ahol a lokális döntéshez külső tudás kellene — lokális pár nélküli, nem egyező záró zárójel, illetve
-NDJSON-sorvég nyitott lokális keretben —, ott a szegmens elejétől a chunk végéig **nyers visszajátszás**
-jön: helyes, csak lassabb, és csak hibás bemenetnél fordul elő. NDJSON-ra ugyanez a mechanizmus a
-„chunk-lokális építés + sorrendi összefűzés”: soronként egy szegmens és egy visszajátszott sorvég.
+Where a local decision would need outside knowledge — an unmatched local closing bracket with no local pair, or
+an NDJSON line end inside an open local frame — **raw replay** follows from the start of the segment to the end of the chunk:
+correct, just slower, and it only occurs with malformed input. For NDJSON, the same mechanism is the
+"chunk-local build + ordered stitching": one segment per line and one replayed line end.
 
-**Ekvivalencia-bizonyíték (tesztek):** `index_slice_staged` (determinisztikus, egyszálú) és
-`index_stream` (valódi párhuzamos) ≡ `index_reference`, a deltákból felépített skeleton is.
-Proptestek: véletlen JSON 1 B–64 KiB chunkokkal, NDJSON, szemét-bemenet 0–5 `max_errors`-szal, elrontott
-és csonkolt valid JSON; célzott tesztek: chunkhatáron átnyúló nem egyező zárójelek (minden vágási pont),
-NDJSON lezáratlan sorok, 3000 szint mély beágyazás 1–7 bájtos chunkokkal, alapértelmezett `T`/`C`
-többmegabájtos dokumentumon, ahol 256 KiB feletti konténerek nyúlnak át chunkhatárokon. Mélyebb futtatás:
-`PROPTEST_CASES=5000 cargo test --release stage2` → 20 000 véletlen eset, 0 eltérés.
+**Equivalence proof (tests):** `index_slice_staged` (deterministic, single-threaded) and
+`index_stream` (truly parallel) ≡ `index_reference`, the skeleton built from the deltas included.
+Proptests: random JSON with 1 B–64 KiB chunks, NDJSON, garbage input with 0–5 `max_errors`, corrupted
+and truncated valid JSON; targeted tests: mismatched brackets spanning chunk boundaries (every split point),
+unterminated NDJSON lines, 3000-level deep nesting with 1–7-byte chunks, default `T`/`C`
+on a multi-megabyte document where containers over 256 KiB span chunk boundaries. Deeper run:
+`PROPTEST_CASES=5000 cargo test --release stage2` → 20,000 random cases, 0 mismatches.
 
-**Hangolás (mérve, `examples/index_file.rs`, 1 GiB JSON, meleg cache, 16 szál):**
+**Tuning (measured, `examples/index_file.rs`, 1 GiB JSON, warm cache, 16 threads):**
 
-| Chunk × in_flight | Sebesség | Csúcs RSS (folyamat) |
+| Chunk × in_flight | Speed | Peak RSS (process) |
 |---|---|---|
-| 4 MiB × 6 (3. fázis beállítása) | 1202 MiB/s | 80 MiB |
-| 1 MiB × 18 (globális rayon-pool) | 1673 MiB/s | 67 MiB |
-| **512 KiB × 17 (saját pool, n − 1 szál)** | **1904 MiB/s** | **36 MiB** |
+| 4 MiB × 6 (phase 3 setting) | 1202 MiB/s | 80 MiB |
+| 1 MiB × 18 (global rayon pool) | 1673 MiB/s | 67 MiB |
+| **512 KiB × 17 (own pool, n − 1 threads)** | **1904 MiB/s** | **36 MiB** |
 
-Új alapértékek: `chunk_size` = 512 KiB (az első blokk marad 1 MiB), `in_flight` = worker + 2,
-saját worker-pool `n − 1` szállal (egy mag mindig a UI-é), a token-vektor előre méretezve, tömör
-(36 B-os) szegmensrekord. Az indexelő és a kereső `notify` callbackkel ébreszti a UI-t (nincs polling),
-és a megnyitás legfeljebb 25 ms-ot vár az első deltára, hogy már az első képkocka tartalmat mutasson.
+New defaults: `chunk_size` = 512 KiB (the first block stays 1 MiB), `in_flight` = workers + 2,
+own worker pool with `n − 1` threads (one core always belongs to the UI), the token vector pre-sized, compact
+(36 B) segment record. The indexer and the search wake the UI with a `notify` callback (no polling),
+and opening waits at most 25 ms for the first delta so that the very first frame already shows content.
 
-**Benchmark (`cargo bench`, 64 MiB, ugyanazon a gépen):**
+**Benchmark (`cargo bench`, 64 MiB, same machine):**
 
-| | 3. fázis | 4. fázis |
+| | Phase 3 | Phase 4 |
 |---|---|---|
-| Stage 2, szekvenciális rész (JSON / NDJSON) | 583 / 637 MiB/s (teljes builder) | **6,9 / 5,8 GiB/s** (csak stitch) |
-| Visszajátszott tokenek aránya | 100% | 2,13% / 3,85% |
-| Teljes párhuzamos index (JSON / NDJSON) | 496 / 546 MiB/s | **1,69 / 1,66 GiB/s** |
+| Stage 2, sequential part (JSON / NDJSON) | 583 / 637 MiB/s (full builder) | **6.9 / 5.8 GiB/s** (stitch only) |
+| Share of replayed tokens | 100% | 2.13% / 3.85% |
+| Full parallel index (JSON / NDJSON) | 496 / 546 MiB/s | **1.69 / 1.66 GiB/s** |
 
-**Az app mérőmódjában (`testdata/measure.ps1`, meleg page cache, release, Windows 11):**
+**In the app's measurement mode (`testdata/measure.ps1`, warm page cache, release, Windows 11):**
 
 | | JSON 1 GiB (3. → 4.) | NDJSON 1 GiB (3. → 4.) | JSON 5 GiB (3. → 4.) |
 |---|---|---|---|
-| Megnyitás → első sorok | 48 → **11 ms** | 50 → **9 ms** | 50 → **10 ms** |
-| Folyamatindítás → első sorok | 158 → **127 ms** | 159 → **124 ms** | 158 → **129 ms** |
-| Teljes index | 1,67 → **0,59 s** | 1,33 → **0,48 s** | 8,05 → **2,56 s** |
-| Index-sebesség | 613 → **1733 MiB/s** | 773 → **2156 MiB/s** | 636 → **1998 MiB/s** |
-| Working set csúcs | 140 → **128 MiB** | 137 → **128 MiB** | 143 → **134 MiB** |
-| Working set / privát index után | 90 / 102 → 93 / 108 MiB | 92 / 103 → 93 / 109 MiB | 92 / 108 → 97 / 118 MiB |
-| Görgetés (CPU/képkocka, p95) | 0,56 → 0,76 ms | 0,54 → 0,90 ms | 0,59 → 0,62 ms |
-| Keresés / ugrás | változatlan | változatlan | változatlan |
+| Open → first rows | 48 → **11 ms** | 50 → **9 ms** | 50 → **10 ms** |
+| Process start → first rows | 158 → **127 ms** | 159 → **124 ms** | 158 → **129 ms** |
+| Full index | 1.67 → **0.59 s** | 1.33 → **0.48 s** | 8.05 → **2.56 s** |
+| Index speed | 613 → **1733 MiB/s** | 773 → **2156 MiB/s** | 636 → **1998 MiB/s** |
+| Working set peak | 140 → **128 MiB** | 137 → **128 MiB** | 143 → **134 MiB** |
+| Working set / private after index | 90 / 102 → 93 / 108 MiB | 92 / 103 → 93 / 109 MiB | 92 / 108 → 97 / 118 MiB |
+| Scrolling (CPU/frame, p95) | 0.56 → 0.76 ms | 0.54 → 0.90 ms | 0.59 → 0.62 ms |
+| Search / jump | unchanged | unchanged | unchanged |
 
-Megjegyzések:
-- Az első képkocka 10–15 ms-mal később jön (a megnyitás megvárja az első deltát), de már tartalommal;
-  a folyamatindítástól az első látható sorokig összességében ~30 ms-mal gyorsabb.
-- A görgetés p95 enyhe emelkedése mérési zaj a 16 szálas gépen (0,6–0,9 ms a 16,7 ms-os keretből).
-- **Hideg lemez:** a D: egy 7200 rpm-es SATA HDD (~200 MB/s). Cache nélkül az indexelés lemezkorlátos
-  (szekvenciális olvasás, fejugrálás nélkül): az 1–5 GiB-os fájlok 183–187 MiB/s-mal mentek. **Mért, 50 GiB
-  JSON (nagyobb a 32 GiB RAM-nál, tehát valódi hideg olvasás):** 360 s, 142 MiB/s, első delta 4,3 ms,
-  0 hiba, csúcs RSS 73 MiB (`examples/index_file.rs`, még 1 MiB-os chunkokkal; a sebességet a lemez
-  korlátozza, nem a chunk-méret).
-### 11.1 Javítás: `FILE_FLAG_SEQUENTIAL_SCAN` eltávolítva
+Notes:
+- The first frame comes 10–15 ms later (opening waits for the first delta), but already with content;
+  from process start to the first visible rows it is ~30 ms faster overall.
+- The slight rise in scrolling p95 is measurement noise on the 16-thread machine (0.6–0.9 ms of the 16.7 ms frame).
+- **Cold disk:** D: is a 7200 rpm SATA HDD (~200 MB/s). Without cache, indexing is disk-bound
+  (sequential read, no head seeking): the 1–5 GiB files ran at 183–187 MiB/s. **Measured, 50 GiB
+  JSON (larger than the 32 GiB RAM, so a truly cold read):** 360 s, 142 MiB/s, first delta 4.3 ms,
+  0 errors, peak RSS 73 MiB (`examples/index_file.rs`, still with 1 MiB chunks; the speed is limited by the disk,
+  not the chunk size).
+### 11.1 Fix: `FILE_FLAG_SEQUENTIAL_SCAN` removed
 
-Tünet (felhasználói jelzés): a release exe-ben ugyanaz az 1 GiB-os fájl minden megnyitáskor ~5,5 s
-alatt indexelődött — vagyis mindig a HDD-ről, sosem a gyorsítótárból. Mérve (`examples/diskread.rs`,
-ugyanazon tartomány kétszeri olvasása): a flaggel a második olvasás is lemezről jött (199 MiB/s),
-flag nélkül a gyorsítótárból (8012 MiB/s). A hideg olvasást a flag nem gyorsította (váltakozó,
-érintetlen tartományokon 134–197 MiB/s mindkét esetben). A kérésméret (512 KiB–16 MiB) sem számít HDD-n.
+Symptom (user report): in the release exe the same 1 GiB file was indexed in ~5.5 s on every open
+— i.e. always from the HDD, never from the cache. Measured (`examples/diskread.rs`,
+reading the same range twice): with the flag the second read also came from disk (199 MiB/s),
+without the flag from the cache (8012 MiB/s). The flag did not speed up the cold read (alternating,
+untouched ranges: 134–197 MiB/s in both cases). Request size (512 KiB–16 MiB) does not matter on HDD either.
 
-A flag a 2. fázis óta benne volt; a korábbi gyors mérések azért voltak gyorsak, mert a fájlok a
-generáláskor (írás) normál prioritással kerültek a gyorsítótárba. Javítás után, az appban, ugyanaz
-az 1 GiB-os fájl háromszor egymás után: **5,93 s (hideg HDD) → 0,62 s → 0,65 s**.
-## 12. Torture-tesztek (szerkezet- és tartalom-alapú szélsőségek)
+The flag had been there since phase 2; earlier fast measurements were fast because the files had entered the
+cache with normal priority when generated (written). After the fix, in the app, the same
+1 GiB file three times in a row: **5.93 s (cold HDD) → 0.62 s → 0.65 s**.
+## 12. Torture tests (structural and content extremes)
 
-Eszközök: `tests/common/torture.rs` (esetek), `tests/torture.rs` (automatikus; az ismert hibák
-`#[ignore = "ismert hiba ..."]`-ral, futtatás: `--include-ignored`), `examples/gen_torture.rs`
-(fájlok), `examples/torture_report.rs` (diagnosztika), `testdata/torture_ui.ps1` (valódi app,
-mérőmód + képernyőkép).
+Tools: `tests/common/torture.rs` (cases), `tests/torture.rs` (automatic; known bugs marked with
+`#[ignore = "ismert hiba ..."]` ("known bug ..."), run with `--include-ignored`), `examples/gen_torture.rs`
+(files), `examples/torture_report.rs` (diagnostics), `testdata/torture_ui.ps1` (real app,
+measurement mode + screenshot).
 
-**Ami átment:** egyik eset sem fagyott le (a folyamat minden esetben válaszolt, tétlen CPU-val), az
-index minden bemeneten — a bináris fájlokon is — bitre egyezik a referenciával. A 500 szint mély
-`locate` (0,18 ms, 501 elemű útvonal), az `é` → `é` keresés, a surrogate-párok és a magányos
-surrogate (U+FFFD) dekódolása, a csonkolt fájl hibajelzése és az NDJSON üres sorok rendben vannak.
-Futás közben: hozzáírás OK (a megnyitáskori hossz marad); csonkítást és törlést a Windows megtagadja,
-amíg a fájl mappelve van.
+**What passed:** none of the cases hung (the process responded in every case, with idle CPU), the
+index matches the reference bit for bit on every input — the binary files included. The 500-level deep
+`locate` (0.18 ms, 501-element path), the `é` → `é` search, decoding of surrogate pairs and a lone
+surrogate (U+FFFD), the truncated file's error report and NDJSON empty lines are all fine.
+While running: appending is OK (the length at open time is kept); Windows refuses truncation and deletion
+while the file is mapped.
 
-**Talált hibák:**
+**Bugs found:**
 
-| # | Eset | Tünet | Javaslat |
+| # | Case | Symptom | Proposal |
 |---|---|---|---|
-| F0 ✅ | ws_1_5mib | Ablakon túl kezdődő stringnél a hossz-kivonás alulcsordult: debugban **pánik**, release-ben hibás érték | javítva (telített kivonás) |
-| F1 ✅ | UTF-8 BOM | Valid JSON **üres nézet**, 0 hiba | BOM átugrása (tokenizer, felismerés) |
-| F2 ✅ | bináris / UTF-16 | Üres nézet, 200 000+ értelmetlen hiba | tartalom-szimat megnyitáskor, egyértelmű üzenet |
-| F3 ✅ | hibás skalár / nyers vezérlőkarakter | A lokális parser megáll, a konténer további elemei **eltűnnek**, „csonka/hibás” jelzés, miközben az index 0 hibát mutat | toleráns ablak-parser: `Invalid` csomópont és továbblépés |
-| F4 ✅ | 1 MiB kulcs, 50 MiB string, 1,5 MiB ws | Ablakon (640 KiB) túlnyúló kulcsnál a tag és az utána következők eltűnnek; valid érték „csonka/hibás” | string-szkennelés a string saját kezdetétől korlátozva; `children()` checkpointra ugrik, ha a tape nem folytatható |
-| F5 ✅ | 64 MiB ws, 50 MiB string | Első sorok 477 ms, ugrás 236 ms; a `decode_string` minden képkockán végigkeresi a string hátralévő 25–50 MB-ját (3 ms/képkocka, +50 MiB WS) | SIMD whitespace-átugrás, korlátos `decode_string`, checkpoint-ugrás |
-| F6 ✅ | 500 szint | 16 px/szint behúzás → ~60 szint felett a szöveg kilóg, a sorok üresnek látszanak | behúzás-plafon + mélységjelző |
-| F7 ✅ | spec. kulcsok | JSON Path nem escape-eli a vezérlőkaraktereket; `$` kulcs → `$.$` | `key_segment` javítása |
-| F8 ✅ | héber, arab, emoji, Zalgo | Tofu (□) — az alap egui-fontokban nincsenek ilyen glifek; Zalgo-jelek átfolynak a szomszéd sorokra; nincs bidi | eframe `system_fonts` feature (rendszerfontok fallbacknek), soronkénti clip; bidi: egui-korlát |
-| F9 ✅ | 400 KiB kulcs | A kulcs kitölti a sort, az érték nem látszik | kulcs-megjelenítés rövidebb plafonnal |
-| F10 ✅ | találat 25 MB-tal egy string belsejében | Az ugrás jó, de a sorban nem látszik, hol a találat | a találat környezete (±60 B) a keresősávban |
-| F11 ✅ | pread-fallback | Nincs megvalósítva (a terv állította). Windowson a mmap blokkolja a fájl csonkítását/törlését más folyamatoknak; Unixon külső csonkítás = SIGBUS | `Source::Pread` (pozicionált olvasás + kis lapcache), hálózati meghajtókra / opcióként |
-## 13. F1–F11 javítások és visszamérés
+| F0 ✅ | ws_1_5mib | For a string starting beyond the window, the length subtraction underflowed: **panic** in debug, wrong value in release | fixed (saturating subtraction) |
+| F1 ✅ | UTF-8 BOM | Valid JSON, **empty view**, 0 errors | skip the BOM (tokenizer, detection) |
+| F2 ✅ | binary / UTF-16 | Empty view, 200,000+ meaningless errors | content sniffing on open, clear message |
+| F3 ✅ | invalid scalar / raw control character | The local parser stops, the container's remaining elements **disappear**, „csonka/hibás” ("truncated/invalid") indication, while the index shows 0 errors | tolerant window parser: `Invalid` node and continue |
+| F4 ✅ | 1 MiB key, 50 MiB string, 1.5 MiB ws | For a key extending beyond the window (640 KiB) the member and the ones after it disappear; a valid value shows „csonka/hibás” ("truncated/invalid") | string scanning bounded from the string's own start; `children()` jumps to a checkpoint if the tape cannot be continued |
+| F5 ✅ | 64 MiB ws, 50 MiB string | First rows 477 ms, jump 236 ms; `decode_string` scans the remaining 25–50 MB of the string every frame (3 ms/frame, +50 MiB WS) | SIMD whitespace skipping, bounded `decode_string`, checkpoint jump |
+| F6 ✅ | 500 levels | 16 px/level indent → above ~60 levels the text runs off, rows look empty | indent cap + depth indicator |
+| F7 ✅ | special keys | JSON Path does not escape control characters; `$` key → `$.$` | fix `key_segment` |
+| F8 ✅ | Hebrew, Arabic, emoji, Zalgo | Tofu (□) — the default egui fonts have no such glyphs; Zalgo marks bleed into neighbouring rows; no bidi | eframe `system_fonts` feature (system fonts as fallback), per-row clip; bidi: egui limitation |
+| F9 ✅ | 400 KiB key | The key fills the row, the value is not visible | key display with a shorter cap |
+| F10 ✅ | match 25 MB inside a string | The jump is right, but the row does not show where the match is | context of the match (±60 B) in the search bar |
+| F11 ✅ | pread fallback | Not implemented (the plan claimed it). On Windows, mmap blocks other processes from truncating/deleting the file; on Unix, external truncation = SIGBUS | `Source::Pread` (positioned read + small page cache), for network drives / as an option |
+## 13. F1–F11 fixes and re-measurement
 
-| # | Megoldás |
+| # | Solution |
 |---|---|
-| F1 | A fájl eleji UTF-8 BOM-ot az indexelő **szóköznek** látja (a pozíciók nem tolódnak, az ekvivalencia chunkhatártól független — teszt 1–11 bájtos chunkokkal); `detect_format` átugorja. |
-| F2 | `sniff_content`: csak az első 8 KiB (UTF-16 BOM, NUL-bájtok aránya / páros-páratlan eloszlása, vezérlőkarakterek). Nem szövegnél az indexelő nem indul el; tájékoztató sáv „Megnyitás mégis” gombbal. |
-| F3 | Toleráns ablak-parser: hibás skalár → `Invalid` csomópont és továbblépés; vezérlőkarakter / ismeretlen escape stringben elfogadva; hiányzó vessző/kettőspont/kulcs/érték, felesleges vessző, nem egyező zárójel → a builderével azonos helyreállítás, a hiba rögzítve, a parse nem áll le. Végzetes csak a fájlvég és (NDJSON-ban) a sorvég maradt. |
-| F4 | String- és kulcsszkennelés a string SAJÁT kezdetétől `STRING_SCAN_CAP` = 16 MiB-ig; egy 0. szintű érték saját budgetet kap. A `Doc` a következő ordinal checkpointjára ugrik, ha a szalag nem folytatható. A `u32` offset-biztonságot a `rel()` ellenőrzött konverziója adja. |
-| F5 | SIMD whitespace-átugrás (`scan::skip_whitespace`, rövid futamnál bájtonként), 0. szinten a whitespace-futam hossza korlátos (→ checkpoint-ugrás); `decode_string` csak a szükséges hosszon keres. |
-| F6 | Behúzás 24 szintnél megáll, felette `»mélység` jelző. |
-| F7 | `key_segment`: vezérlőkarakterek escape-elve (`\n`, `\u0000`), `$` kulcs → `['$']`, csak ASCII-azonosító megy pont-jelöléssel. |
-| F8 | eframe `system_fonts` (igény szerinti rendszerfont-fallback, csak hiányzó glifnél tölt), soronkénti clip. Héber és arab (összekötve), emoji és Zalgo helyesen. |
-| F9 | Kulcs-megjelenítés 60 karakterig, az érték mindig látszik. |
-| F10 | A találat környezete (±40 B, a találat kiemelve) a keresősáv alatti sorban; a mintahossz a ténylegesen illeszkedő (pl. `é`-s) változatból. |
-| F11 | `Source` két móddal: **mmap** (alap, zero-copy) és **pread** (pozicionált olvasás, 64 × 64 KiB LRU). A navigáció egy `ByteSource` absztrakción fut (`Bytes`-nézet abszolút offsetekkel); pread-ben a `Doc` ablakot kér, és ha az a fájl vége előtt elfogy, négyszeres ablakkal újrapróbál (max. 64 MiB). Automatikus fallback, ha a map nem sikerül; `--no-mmap`; „mmap nélkül” UI-opció (perzisztálva); az állapotsor mutatja a módot. |
+| F1 | The indexer sees a UTF-8 BOM at the start of the file as **whitespace** (positions do not shift, equivalence is independent of chunk boundaries — tested with 1–11-byte chunks); `detect_format` skips it. |
+| F2 | `sniff_content`: only the first 8 KiB (UTF-16 BOM, ratio / even-odd distribution of NUL bytes, control characters). For non-text the indexer does not start; an info bar with a „Megnyitás mégis” ("Open anyway") button. |
+| F3 | Tolerant window parser: invalid scalar → `Invalid` node and continue; control character / unknown escape in a string accepted; missing comma/colon/key/value, extra comma, mismatched bracket → the same recovery as the builder's, the error is recorded, the parse does not stop. Only end of file and (in NDJSON) end of line remain fatal. |
+| F4 | String and key scanning from the string's OWN start up to `STRING_SCAN_CAP` = 16 MiB; a level-0 value gets its own budget. `Doc` jumps to the next ordinal's checkpoint if the tape cannot be continued. `u32` offset safety is provided by the checked conversion of `rel()`. |
+| F5 | SIMD whitespace skipping (`scan::skip_whitespace`, byte by byte for short runs), at level 0 the whitespace run length is bounded (→ checkpoint jump); `decode_string` only scans the needed length. |
+| F6 | Indentation stops at 24 levels, above that a `»mélység` ("»depth") indicator. |
+| F7 | `key_segment`: control characters escaped (`\n`, `\u0000`), `$` key → `['$']`, only ASCII identifiers use dot notation. |
+| F8 | eframe `system_fonts` (on-demand system font fallback, loads only for a missing glyph), per-row clip. Hebrew and Arabic (joined), emoji and Zalgo render correctly. |
+| F9 | Key display up to 60 characters, the value is always visible. |
+| F10 | The match context (±40 B, match highlighted) in the row below the search bar; the pattern length comes from the variant that actually matched (e.g. the one with `é`). |
+| F11 | `Source` with two modes: **mmap** (default, zero-copy) and **pread** (positioned read, 64 × 64 KiB LRU). Navigation runs on a `ByteSource` abstraction (`Bytes` view with absolute offsets); in pread the `Doc` requests a window, and if it runs out before the end of the file, retries with a four-times-larger window (max. 64 MiB). Automatic fallback if mapping fails; `--no-mmap`; „mmap nélkül” ("without mmap") UI option (persisted); the status bar shows the mode. |
 
-Tesztek: 81 (jv-core 61 unit + 2 integrációs + **12 torture, 0 `#[ignore]`**, jv-app 6). Új: pread ≡ mmap
-navigáció minden torture-esetre és egy 40 000 elemű dokumentumon, BOM-ekvivalencia apró chunkokkal,
-toleráns hibakezelés, tartalom-szimat, LRU-kilakoltatás. Stage 2 ekvivalencia: 5000 eset/proptest, 0 eltérés.
+Tests: 81 (jv-core 61 unit + 2 integration + **12 torture, 0 `#[ignore]`**, jv-app 6). New: pread ≡ mmap
+navigation for every torture case and on a 40,000-element document, BOM equivalence with tiny chunks,
+tolerant error handling, content sniffing, LRU eviction. Stage 2 equivalence: 5000 cases/proptest, 0 mismatches.
 
-**Visszamérés (`testdata/measure.ps1`, meleg cache; 4. fázis → most, két futás tartománya):**
+**Re-measurement (`testdata/measure.ps1`, warm cache; phase 4 → now, range of two runs):**
 
 | | tiny | JSON 1 GiB | NDJSON 1 GiB | JSON 5 GiB |
 |---|---|---|---|---|
-| Folyamatindítás → első képkocka | 122 → 117–119 ms | 123 → 123 ms | 119 → 121–128 ms | 125 → 133–145 ms |
-| Megnyitás → első sorok | 3 → 3 ms | 11 → 11–15 ms | 9 → 9–10 ms | 10 → 12–13 ms |
-| Teljes index | — | 0,59 → 0,61–0,63 s | 0,48 → 0,51–0,52 s | 2,56 → 2,60–2,62 s |
-| Görgetés p95 (CPU/képkocka) | 0,22 → 0,28 ms | 0,76 → 0,74 ms | 0,90 → 0,69 ms | 0,62 → 0,83 ms |
-| WS index után | 82,9 → **84,2 MiB** | 93,0 → 93,0 MiB | 92,9 → 93,6 MiB | 96,8 → 97,7 MiB |
-| WS csúcs | 92,4 → 93,4 MiB | 128,3 → **120,1 MiB** | 127,7 → **118,4 MiB** | 133,7 → **125,9 MiB** |
+| Process start → first frame | 122 → 117–119 ms | 123 → 123 ms | 119 → 121–128 ms | 125 → 133–145 ms |
+| Open → first rows | 3 → 3 ms | 11 → 11–15 ms | 9 → 9–10 ms | 10 → 12–13 ms |
+| Full index | — | 0.59 → 0.61–0.63 s | 0.48 → 0.51–0.52 s | 2.56 → 2.60–2.62 s |
+| Scrolling p95 (CPU/frame) | 0.22 → 0.28 ms | 0.76 → 0.74 ms | 0.90 → 0.69 ms | 0.62 → 0.83 ms |
+| WS after index | 82.9 → **84.2 MiB** | 93.0 → 93.0 MiB | 92.9 → 93.6 MiB | 96.8 → 97.7 MiB |
+| WS peak | 92.4 → 93.4 MiB | 128.3 → **120.1 MiB** | 127.7 → **118.4 MiB** | 133.7 → **125.9 MiB** |
 
-- **F8 (`system_fonts`):** az indulás és az alap-RAM érdemben nem változott (első képkocka ±10 ms, a
-  szórás határán; alap WS +1,3 MiB). A fontok igény szerint töltődnek — csak ha egy karakterhez nincs
-  glif (a speciális kulcsos fájlon: első sorok 3 ms, WS 96 MiB). A bináris 7,19 → 7,79 MiB.
-- Az index ±5%-a mérési zaj: a `cargo bench` szerint a pipeline 1,66–1,67 GiB/s (4. fázis: 1,66–1,69).
-- **Navigációs mikrobench:** 50 gyerek 110 → 126–130 µs, `locate` 0,58 → 0,70 ms, kis objektum
-  0,44 → 0,50–0,65 µs (+15–45%) — a toleráns állapotgép és a nézet-absztrakció ára. A felületen nem
-  látszik (görgetés p95 < 1 ms a 16,7 ms-os keretből).
-- **pread mód** (`--no-mmap`): 1 GiB / 5 GiB — első sorok 13 / 15 ms, görgetés p95 1,21 / 1,09 ms,
-  ugrás 0,9 / 1,2 ms, memória azonos az mmap-pel.
-- **Torture a UI-ban:** ws_64mib első sorok 477 → **63 ms**, ugrás 236 → **7,3 ms**; longkey_bigstr görgetés
-  p95 2,98 → **0,24 ms**, WS-csúcs 161 → **126 MiB**; BOM-os JSON megjelenik; bináris / UTF-16 / exe →
-  tájékoztató sáv. Maradék: a ws_64mib WS-csúcsa 233 MiB — ezek a 64 MiB-os whitespace-futamok mmap-elt,
-  megosztott (visszavehető) lapjai, amelyeket egy kulcs és értéke közti whitespace átugrása érint; a
-  privát memória ~100 MiB marad.
-## 14. F5: újratöltés és külső változásfigyelés
+- **F8 (`system_fonts`):** startup and baseline RAM did not change materially (first frame ±10 ms, at the edge of
+  the variance; baseline WS +1.3 MiB). Fonts load on demand — only when a character has no
+  glyph (on the special-keys file: first rows 3 ms, WS 96 MiB). The binary 7.19 → 7.79 MiB.
+- The ±5% on the index is measurement noise: per `cargo bench` the pipeline is 1.66–1.67 GiB/s (phase 4: 1.66–1.69).
+- **Navigation microbench:** 50 children 110 → 126–130 µs, `locate` 0.58 → 0.70 ms, small object
+  0.44 → 0.50–0.65 µs (+15–45%) — the price of the tolerant state machine and the view abstraction. Not visible
+  in the UI (scrolling p95 < 1 ms of the 16.7 ms frame).
+- **pread mode** (`--no-mmap`): 1 GiB / 5 GiB — first rows 13 / 15 ms, scrolling p95 1.21 / 1.09 ms,
+  jump 0.9 / 1.2 ms, memory identical to mmap.
+- **Torture in the UI:** ws_64mib first rows 477 → **63 ms**, jump 236 → **7.3 ms**; longkey_bigstr scrolling
+  p95 2.98 → **0.24 ms**, WS peak 161 → **126 MiB**; JSON with BOM is displayed; binary / UTF-16 / exe →
+  info bar. Remaining: the WS peak of ws_64mib is 233 MiB — these are the mmap'd,
+  shared (reclaimable) pages of the 64 MiB whitespace runs, touched when skipping the whitespace between a key and its value; the
+  private memory stays ~100 MiB.
+## 14. F5: reload and external change watching
 
-**Elv:** nincs automatikus újraindexelés (egy félig kiírt mentést nem olvasunk be magunktól, egy aktív
-log nem pörgeti a CPU-t). Változáskor csak egy jelzés jelenik meg; az újraolvasás a felhasználó döntése
-(F5, eszköztár „🔄 Újratöltés”, vagy a sáv gombja).
+**Principle:** no automatic reindexing (we do not read in a half-written save on our own, an active
+log does not spin the CPU). On a change only an indicator appears; rereading is the user's decision
+(F5, the toolbar's „🔄 Újratöltés” ("Reload"), or the bar's button).
 
-**Változásfigyelés (`jv-app/src/watch.rs`):**
-- Ujjlenyomat: `metadata()` → méret + `modified()`. A megnyitás **előtt** vesszük, így egy közben
-  történt írás legfeljebb fölösleges jelzést okoz, kimaradót nem. Ismert korlát: azonos méretű átírás
-  az időbélyeg felbontásán belül (NTFS 100 ns, FAT 2 s) nem látszik.
-- `FileWatch`: egy `jv-watch` nevű alvó szál. Fókuszban 1,5 s-onként egy `metadata()`, és **csak
-  változáskor** ébreszti a UI-t (`request_repaint`). Fókusz nélkül a condvaron alszik. Fókusz
-  megszerzésekor azonnal ellenőriz. A `metadata()` a zár nélkül fut (lassú hálózati meghajtó sem fogja meg a UI-t).
-  Az első változatban a képkocka-ciklusból ellenőriztünk, és ehhez 1,5 s-onként újrarajzoltunk:
-  ez fókuszban tétlenül ~140 ms CPU-t vitt el 20 s alatt. A szállal ez **0 ms**.
-- Generáció-számláló: egy újranyitás után a régi fájlra vonatkozó eredmény nem szivárog át.
-- Jelzések: *megváltozott* (+/− méretkülönbséggel), *törölték / átnevezték* (a nézet a megnyitáskori
-  tartalmat mutatja — nyitott handle / mmap mellett az adatok olvashatók maradnak), *nem érhető el*.
-  Az „Elrejtés” az adott fajtát a következő megnyitásig elnémítja (aktív lognál különben visszajönne).
+**Change watching (`jv-app/src/watch.rs`):**
+- Fingerprint: `metadata()` → size + `modified()`. Taken **before** opening, so a write happening
+  in between can at most cause a spurious indicator, never a missed one. Known limitation: a same-size rewrite
+  within the timestamp resolution (NTFS 100 ns, FAT 2 s) is not visible.
+- `FileWatch`: a sleeping thread named `jv-watch`. When focused, one `metadata()` every 1.5 s, and it wakes the UI
+  **only on change** (`request_repaint`). Without focus it sleeps on the condvar. On gaining
+  focus it checks immediately. `metadata()` runs without the lock (even a slow network drive does not hold up the UI).
+  The first version checked from the frame loop and repainted every 1.5 s for that:
+  this cost ~140 ms CPU over 20 s while focused and idle. With the thread it is **0 ms**.
+- Generation counter: after a reopen, a result concerning the old file does not leak through.
+- Indicators: *changed* (with +/− size difference), *deleted / renamed* (the view shows the content as
+  of opening — with an open handle / mmap the data stays readable), *unreachable*.
+  „Elrejtés” ("Hide") silences that kind until the next open (with an active log it would come back otherwise).
 
-**Életciklus (`App::open_with`):** keresés-handle eldobása (cancel) → `doc = None` (az `IndexHandle`
-Drop-ja cancel; a `Source` Drop-ja unmap / handle-zárás) → **csak utána** az új `Source::open`. Az
-mmap / pread a felhasználói beállításból jön (a `--no-mmap` és a „mmap nélkül” megmarad). Megnyitási
-hiba (zárolás: Windows 32/33, `NotFound`, `PermissionDenied`) → érthető üzenet + „Újrapróbálás (F5)”;
-a mentett nézet ilyenkor is megmarad, és a következő sikeres próbálkozás visszaállítja.
+**Lifecycle (`App::open_with`):** drop the search handle (cancel) → `doc = None` (the `IndexHandle`'s
+Drop cancels; the `Source`'s Drop unmaps / closes the handle) → **only then** the new `Source::open`. The
+mmap / pread choice comes from the user setting (`--no-mmap` and „mmap nélkül” ("without mmap") are kept). Open
+error (locking: Windows 32/33, `NotFound`, `PermissionDenied`) → understandable message + „Újrapróbálás (F5)” ("Retry (F5)");
+the saved view is kept in this case too, and the next successful attempt restores it.
 
-> **Windows-csapda (mmap mód):** amíg a fájl mappelve van, más program nem tudja **csonkítani**
-> (`ERROR_USER_MAPPED_FILE`, os error 1224): az átírva mentő szerkesztők hibát kapnak, a hozzáfűzés
-> működik. Teszt: `dropping_the_doc_releases_the_mapping`. Élő, átírt fájlhoz a pread mód való.
+> **Windows pitfall (mmap mode):** while the file is mapped, other programs cannot **truncate** it
+> (`ERROR_USER_MAPPED_FILE`, os error 1224): editors that save by rewriting get an error, appending
+> works. Test: `dropping_the_doc_releases_the_mapping`. For a live, rewritten file, pread mode is the right one.
 
-**Nézet-visszaállítás (`jv-app/src/restore.rs`):**
-- **Szemantikus útvonal**: objektumtagnál kulcs + a régi ordinal tippként (duplikált kulcsnál a tipp
-  dönt), tömbelemnél/NDJSON-sornál index. Egy elöl beszúrt kulcs így nem tolja el a nézetet.
-- Mentés: max. **300 kinyitott ág** pre-order sorrendben (`RowModel::expanded_paths`, az eleje mindig
-  ős-zárt), a kijelölt sor és a képernyő tetején lévő sor (+ al-sor pixel-eltolás). Költség: áganként
-  ~1 gyerek-lekérdezés, memoizálva.
-- Kulcskeresés: először a régi hely ±32 környezetében, aztán az elejétől legfeljebb 4096 gyereken.
-  Ennél nagyobb objektumban messzire került kulcsot nem keresünk tovább; ilyenkor a szülőnél áll meg.
-- **Progresszív:** indexelés közben a „még nem indexelt” rész nem jelent „törölt”-et. Egy csomópont
-  gyereklistája akkor végleges, ha lezárt Big konténer, vagy olyan Small, amelynek `start + T` tartománya már
-  indexelt. A függő elemre vár (szülő a gyerek előtt), 150 ms-onként újrapróbál, lépésenként 8 ms
-  időkerettel. Ami végleg eltűnt, annál a **legközelebbi létező szülőnél** áll meg (az kijelölve, középre görgetve).
-- A képernyő teteje a mentett sorhoz horgonyzódik (a fölötte kinyíló ágak nem tolják el). A felhasználó
-  első görgetése / kattintása / ugrása után a visszaállítás leáll: a nézetet nem rángatjuk.
-- Keresés: az új tartalomban a régi offsetek értelmetlenek → a találatok törlődnek, a kifejezés marad,
-  a sáv jelzi, hogy elavultak („Újrakeresés” / Enter). Automatikusan nem keres újra (50 GiB-on ez percekig
-  versenyezne az indexelővel a lemezért).
+**View restore (`jv-app/src/restore.rs`):**
+- **Semantic path**: for an object member, key + the old ordinal as a hint (for a duplicated key the hint
+  decides), for an array element/NDJSON line, the index. So a key inserted at the front does not shift the view.
+- Save: max. **300 expanded branches** in pre-order (`RowModel::expanded_paths`, the prefix is always
+  ancestor-closed), the selected row and the row at the top of the screen (+ sub-row pixel offset). Cost:
+  ~1 child query per branch, memoized.
+- Key lookup: first within ±32 of the old position, then from the start over at most 4096 children.
+  In larger objects, a key that moved far away is not searched further; in that case it stops at the parent.
+- **Progressive:** during indexing, the "not yet indexed" part does not mean "deleted". A node's
+  child list is final if it is a closed Big container, or a Small one whose `start + T` range is already
+  indexed. It waits for the pending element (parent before child), retries every 150 ms, with an 8 ms
+  time budget per step. For whatever is gone for good, it stops at the **nearest existing parent** (selected, scrolled to the middle).
+- The top of the screen is anchored to the saved row (branches expanding above it do not shift it). After the user's
+  first scroll / click / jump, restoring stops: we do not yank the view around.
+- Search: old offsets are meaningless in the new content → matches are cleared, the query stays,
+  the bar indicates they are stale („Újrakeresés” ("Search again") / Enter). It does not search again automatically (on 50 GiB this would
+  compete with the indexer for the disk for minutes).
 
-**Tesztek (jv-app 6 → 15):** módosulás-detektálás (méret, csak-mtime, átnevezés, törlés, újralétrehozás);
-háttérszál: fókusz nélkül 0 ellenőrzés, változás nélkül 0 ébresztés, változásra pontosan 1, generáció-
-izoláció, azonnali leállás; pread F5 külső **átírás** után (elöl beszúrt kulcs → minden ordinal eltolódik:
-ágak, kijelölés és a képernyő teteje visszaáll) és külső **hozzáfűzés** után (NDJSON, +500 sor, pozíció
-megmarad); törölt cél → legközelebbi szülő; függőben maradás 25 MiB-os, még indexelés alatt álló
-fájlon; a 300-as korlát és a görgetésre leálló visszaállítás; a `Source` eldobása feloldja a mappinget.
+**Tests (jv-app 6 → 15):** modification detection (size, mtime only, rename, delete, recreate);
+background thread: 0 checks without focus, 0 wakeups without change, exactly 1 on change, generation
+isolation, immediate shutdown; pread F5 after an external **rewrite** (key inserted at the front → every ordinal shifts:
+branches, selection and top of screen are restored) and after an external **append** (NDJSON, +500 lines, position
+kept); deleted target → nearest parent; staying pending on a 25 MiB file still being
+indexed; the 300 limit and restore stopping on scroll; dropping the `Source` releases the mapping.
 
-**Mérés (release, Windows, 2 000 soros NDJSON, pread mód):** F5 újratöltés 11 ms (megnyitás → első sorok
-11 ms). CPU tétlenül 20 s alatt: háttérben **0 ms**, fókuszban **0 ms**. Külső hozzáfűzés után a sáv
-≤ 1,5 s alatt, háttérből visszatérve a fókuszváltáskor azonnal megjelenik.
+**Measurement (release, Windows, 2,000-line NDJSON, pread mode):** F5 reload 11 ms (open → first rows
+11 ms). CPU while idle over 20 s: in the background **0 ms**, focused **0 ms**. After an external append the bar
+appears within ≤ 1.5 s, and immediately on the focus change when returning from the background.
 
 
-## 15. E1: szerkesztés — EditMap, sidecar, szerkesztő mód
+## 15. E1: editing — EditMap, sidecar, edit mode
 
-Terv és háttér: `docs/EDITING-PLAN.md` (E0), `docs/EDITING-RESEARCH.md`. Az E1-ben a .json-hoz
-**nem nyúlunk**: minden módosítás a `<fájl>.jvedit` sidecarba kerül, a logikai nézet a fizikai fájl
-fölött áll össze.
+Plan and background: `docs/EDITING-PLAN.md` (E0), `docs/EDITING-RESEARCH.md`. In E1 the .json is
+**not touched**: every modification goes into the `<fájl>.jvedit` sidecar, and the logical view is assembled on top
+of the physical file.
 
-**Rétegek (`jv-core/src/edit/`):**
+**Layers (`jv-core/src/edit/`):**
 
-| Modul | Tartalom |
+| Module | Content |
 |---|---|
-| `pieces.rs` | `PieceTable`: Orig/Add darabok, logikai kezdetek prefix-összege, `Anchor` (`Orig(o)`, `Add(o)`, `End`) ↔ logikai fordítás bináris kereséssel; `logical_floor_orig` kivett bájtra (monoton). Az egymás utáni darabok összevonódnak: a teljes undo bájtra az identitásba tér vissza. |
-| `patch.rs` | `StructPatch`: gyerekszám-delták (`ChildDelta`, inkluzív/nem inkluzív szabály), extra checkpointok, overlay-konténerek; `resolve()` minden változás után feloldja őket az aktuális koordinátákra. |
-| `map.rs` | `EditMap` + `Txn`: egy tranzakció a splice-t ÉS a szerkezeti tényeket is tárolja (kivett anchorú delták átkötése, kivett checkpointok, overlay-ek), így a redo és a sidecar-újrajátszás nem számol újra semmit. |
-| `view.rs` | `IndexView` (konténer-, checkpoint- és `big_at`-lekérdezés logikai koordinátában, `BigLookup` a parsernek) és `EditedSource` (logikai `ByteSource`). Szerkesztés nélkül mindkettő az alapot hívja. |
-| `validate.rs` | Szigorú RFC 8259 validátor (iteratív, a toleráns ablak-parsert nem érinti), kulcs-kódolás, NDJSON-sortörés → szóköz. |
-| `ops.rs` | Produkciók: `Replace`, `Rename`, `Insert`, `Delete` (JSON-tag / tömbelem / NDJSON-sor); a vázlatot bájtra megtartja (számok, stringek), a behúzást és a `:` utáni stílust a szomszédtól másolja. |
-| `sidecar.rs` | `.jvedit`: kétslotos 4 KiB-os fejléc (ujjlenyomat), CRC-s rekordok (`Add`, `Txn`, `Undo`, `Redo`), újrajátszás az első hibás rekordig. |
-| `guard.rs` | `BaseGuard`: zár, amíg függő módosítás van. |
-| `reader.rs` | `PieceReader: Read` (keresés, export, pipe), `export` (`.tmp` → fsync → rename). |
+| `pieces.rs` | `PieceTable`: Orig/Add pieces, prefix sum of logical starts, `Anchor` (`Orig(o)`, `Add(o)`, `End`) ↔ logical translation with binary search; `logical_floor_orig` for a removed byte (monotone). Adjacent pieces are merged: a full undo returns to the identity byte for byte. |
+| `patch.rs` | `StructPatch`: child-count deltas (`ChildDelta`, inclusive/non-inclusive rule), extra checkpoints, overlay containers; `resolve()` resolves them to current coordinates after every change. |
+| `map.rs` | `EditMap` + `Txn`: a transaction stores the splice AND the structural facts too (rebinding deltas with removed anchors, removed checkpoints, overlays), so redo and sidecar replay recompute nothing. |
+| `view.rs` | `IndexView` (container, checkpoint and `big_at` queries in logical coordinates, `BigLookup` for the parser) and `EditedSource` (logical `ByteSource`). Without edits both call the base. |
+| `validate.rs` | Strict RFC 8259 validator (iterative, does not touch the tolerant window parser), key encoding, NDJSON line break → space. |
+| `ops.rs` | Productions: `Replace`, `Rename`, `Insert`, `Delete` (JSON member / array element / NDJSON line); keeps the draft byte for byte (numbers, strings), copies indentation and the style after `:` from the neighbour. |
+| `sidecar.rs` | `.jvedit`: two-slot 4 KiB header (fingerprint), CRC'd records (`Add`, `Txn`, `Undo`, `Redo`), replay up to the first bad record. |
+| `guard.rs` | `BaseGuard`: lock while there are pending modifications. |
+| `reader.rs` | `PieceReader: Read` (search, export, pipe), `export` (`.tmp` → fsync → rename). |
 
-**A navigáció átállása.** A `nav::Doc` egy `IndexView`-n át látja az indexet (`Doc::with_index`); a
-`Doc::new` a régi viselkedés (`IndexView::plain`). A `Skeleton` és a fizikai `Source` (mmap / pread
-lapcache) eredeti koordinátában marad, szerkesztés nem érvényteleníti. A `NodeRef::Big(u32)` overlay-t a
-felső bittel kódol (`ContainerId`), mert az alap-Vec az indexelés alatt nő.
+**Navigation switchover.** `nav::Doc` sees the index through an `IndexView` (`Doc::with_index`);
+`Doc::new` is the old behaviour (`IndexView::plain`). The `Skeleton` and the physical `Source` (mmap / pread
+page cache) stay in original coordinates; editing does not invalidate them. `NodeRef::Big(u32)` encodes an overlay with the
+top bit (`ContainerId`), because the base Vec grows during indexing.
 
-**Checkpointok szerkesztés után (a lényegi rész):**
-- Egy élő eredeti checkpoint logikai ordinálisa `ordinal + D(pos)`, ahol `D(p)` a konténer azon deltáinak
-  összege, amelyek pozíciója `< p` (beszúrás), illetve `≤ p` (törlés).
-- A kivett (halott) checkpointok kulcsa `ordinal + D_strict(floor)`: a pozíciójukon lévő deltákat nem
-  számoljuk. E nélkül két törlés ugyanott a halott kulcsát az előző élő alá vitte, és a bináris keresés
-  rossz checkpointot adott (a proptest találta meg; regressziós teszt:
+**Checkpoints after editing (the essential part):**
+- A live original checkpoint's logical ordinal is `ordinal + D(pos)`, where `D(p)` is the sum of the container's
+  deltas whose position is `< p` (insertion) or `≤ p` (deletion).
+- The key of removed (dead) checkpoints is `ordinal + D_strict(floor)`: deltas at their position are not
+  counted. Without this, two deletes at the same spot moved the dead key below the previous live one, and the binary search
+  returned the wrong checkpoint (found by the proptest; regression test:
   `two_deletes_at_the_same_point_keep_checkpoint_order`).
-- Szerkesztéskor extra checkpoint kerül a szerkesztett / beszúrt gyerekre és a következő testvérre, így a
-  C-szabály a módosított környezetben is teljesül. Ha minden korábbi checkpoint halott, a parse a nyitó
-  zárójel után indul (E0-teszt).
-- Előléptetés: ha egy kis ős logikai span-je ≥ T lesz, vagy a beszúrt érték maga ≥ T konténer, az
-  `index_slice` lefut a régió logikai bájtjain, és az eredmény overlay-konténer lesz anchorokkal.
+- On edit, an extra checkpoint is placed on the edited / inserted child and on the next sibling, so the
+  C rule also holds in the modified neighbourhood. If every earlier checkpoint is dead, the parse starts after the opening
+  bracket (E0 test).
+- Promotion: if a small ancestor's logical span becomes ≥ T, or the inserted value itself is a ≥ T container,
+  `index_slice` runs over the region's logical bytes, and the result becomes an overlay container with anchors.
 
-**Sidecar és zár:**
-- A sidecar az első érvényes commitnál jön létre. Minden commit / undo / redo azonnal `write` (folyamat-
-  összeomlást túlél); a **Ctrl+S** `FlushFileBuffers` (áramkimaradás ellen).
-- Ha a függő módosítások elfogynak (mindent visszavontak, vagy „Sidecar elvetése”), a sidecar törlődik,
-  és a zár **azonnal** elenged. Egy ezutáni redo új sidecart nyit.
-- Megnyitáskor csak metaadattal keresünk (`Fingerprint::quick`, ~0,2 ms). A 64 tartalmi minta CRC-jét csak
-  akkor olvassuk be, ha van sidecar.
-  - Eltérő ujjlenyomatnál a sidecar **nem alkalmazódik**. Piros sáv: „Sidecar félretétele (.bak)” /
-    „Megnyitás nélküle”; addig a szerkesztés tiltott.
-  - Sérült farok: az utolsó ép rekordnál csonkolunk.
-- `BaseGuard`: **csak olvasási jog**, `FILE_SHARE_READ | FILE_SHARE_DELETE`. Idegen író nem nyithatja meg
-  (32); idegen olvasó igen.
-  - Az első változat írási jogot is kért. A UI-próba mutatta meg, hogy egy író handle mellett a csak
-    olvasási megosztást kérő olvasók is elbuknak (.NET `File.ReadAllText`). Teszt: `foreign_writer_is_blocked_while_readers_work`.
-  - Ha a zár nem szerezhető meg (más már írásra tartja), a sidecar ettől még működik, sárga figyelmeztetéssel.
+**Sidecar and lock:**
+- The sidecar is created at the first valid commit. Every commit / undo / redo is an immediate `write` (survives a process
+  crash); **Ctrl+S** does `FlushFileBuffers` (against power loss).
+- When the pending modifications run out (everything undone, or „Sidecar elvetése” ("Discard sidecar")), the sidecar is deleted,
+  and the lock is released **immediately**. A redo after that opens a new sidecar.
+- On open we look only with metadata (`Fingerprint::quick`, ~0.2 ms). The CRC of the 64 content samples is only
+  read if there is a sidecar.
+  - With a mismatching fingerprint the sidecar is **not applied**. Red bar: „Sidecar félretétele (.bak)” ("Set sidecar aside (.bak)") /
+    „Megnyitás nélküle” ("Open without it"); until then editing is disabled.
+  - Damaged tail: truncated at the last intact record.
+- `BaseGuard`: **read access only**, `FILE_SHARE_READ | FILE_SHARE_DELETE`. A foreign writer cannot open it
+  (32); a foreign reader can.
+  - The first version also requested write access. The UI trial showed that next to a writer handle, even readers
+    requesting read-only sharing fail (.NET `File.ReadAllText`). Test: `foreign_writer_is_blocked_while_readers_work`.
+  - If the lock cannot be acquired (someone else already holds it for writing), the sidecar still works, with a yellow warning.
 
 **UI (`jv-app/src/editing.rs`, `edit_ui.rs`):**
-- **Alapból olvasó mód.** Az Enter nyit/zár, a Delete/Insert nem csinál semmit, nincs sidecar, nincs zár.
-  A „✏ Szerkesztés” gomb / **Ctrl+E** vált. Ha megnyitáskor érvényes sidecar van, automatikusan
-  szerkesztő módba lép (az állapotsor jelzi).
-- Szerkesztő módban: Enter / F2 / dupla katt (skaláron) → vázlat-ablak (kulcs + érték, élő validálás sor:oszlop
-  hibával, Ctrl+Enter mentés); Insert = új elem utána; Shift+Insert = új elem a konténer elejére;
-  Delete = törlés; Ctrl+Z / Ctrl+Y (Ctrl+Shift+Z); a műveletek a jobb gombos menüben is.
-- Narancs sáv, amíg csak a sidecarban vannak módosítások: „● N nem véglegesített módosítás (Sidecar) — A
-  lemezen lévő .json még változatlan. [Véglegesítés a .json-ba] [Exportálás…] [Sidecar elvetése…]”.
-  - A Véglegesítés az E1-ben letiltott, tooltippel: teljes másolat nélkül még nincs mit tennie.
-  - Az elvetés megerősítést kér, utána a nézet-visszaállítással újranyit.
-- Export háttérszálon (`catch_unwind`, progress, megszakítható), az eredeti fájlra nem engedi.
-- CLI: `jsonviewer FÁJL --export KI|-` (a `-` = stdout; a GUI-alrendszerű release exe-ből is működik,
-  PowerShell-pipeline-ban és `cmd`-átirányítással ellenőrizve).
-- Szerkesztés után az offset-függő `refs` cache eldobódik, a `RowModel::splice_children` igazítja a
-  kinyitott ágakat, a keresési találatok elavultként jelölődnek.
+- **Reader mode by default.** Enter expands/collapses, Delete/Insert do nothing, no sidecar, no lock.
+  The „✏ Szerkesztés” ("✏ Edit") button / **Ctrl+E** switches. If a valid sidecar exists on open, it automatically
+  enters edit mode (the status bar indicates it).
+- In edit mode: Enter / F2 / double-click (on a scalar) → draft window (key + value, live validation with line:column
+  error, Ctrl+Enter saves); Insert = new element after; Shift+Insert = new element at the start of the container;
+  Delete = delete; Ctrl+Z / Ctrl+Y (Ctrl+Shift+Z); the operations are in the right-click menu too.
+- Orange bar while modifications exist only in the sidecar: „● N nem véglegesített módosítás (Sidecar) — A
+  lemezen lévő .json még változatlan. [Véglegesítés a .json-ba] [Exportálás…] [Sidecar elvetése…]” ("● N uncommitted modifications (Sidecar) — The .json on disk is still unchanged. [Commit to .json] [Export…] [Discard sidecar…]").
+  - Commit is disabled in E1, with a tooltip: without a full copy there is nothing for it to do yet.
+  - Discarding asks for confirmation, then reopens with view restore.
+- Export on a background thread (`catch_unwind`, progress, cancellable); it does not allow exporting onto the original file.
+- CLI: `jsonviewer FÁJL --export KI|-` (FILE, OUT; `-` = stdout; works from the GUI-subsystem release exe too,
+  verified in a PowerShell pipeline and with `cmd` redirection).
+- After an edit the offset-dependent `refs` cache is dropped, `RowModel::splice_children` adjusts the
+  expanded branches, and search matches are marked stale.
 
-**Szerkeszthetőség:**
-- Csak teljesen indexelt értéket lehet szerkeszteni.
-- A nyitott nagy szülőbe beszúrni szabad: a delta relatív.
-- NDJSON-ban a fájl végére csak kész index mellett lehet fűzni.
-- A JSON egyetlen gyökérértéke átírható, de nem törölhető, és a gyökér mellé nem szúrható be új érték.
+**Editability:**
+- Only fully indexed values can be edited.
+- Inserting into an open large parent is allowed: the delta is relative.
+- In NDJSON, appending at the end of the file is only possible with a complete index.
+- The single root value of a JSON document can be rewritten but not deleted, and no new value can be inserted next to the root.
 
-**Tesztek (91 → 112):**
-- Fő orákulum-proptest: véletlen szerkesztés-sorozatok JSON-on (tömör / pretty) és NDJSON-on, mmap és pread
-  módban, kis T/C-vel (nagy konténer, checkpoint, előléptetés is). Ellenőrzi:
-  - a teljes fa és minden érték-bájt `locate`-je ≡ a materializált bájtok friss indexe;
-  - a materializált bájtok hibátlan JSON-t adnak;
-  - minden undo-lépés bájtra a korábbi állapotot adja, a végén az identitást;
-  - a redo és a sidecar-újrajátszás ugyanazt adja.
+**Tests (91 → 112):**
+- Main oracle proptest: random edit sequences on JSON (compact / pretty) and NDJSON, in mmap and pread
+  mode, with small T/C (large containers, checkpoints, promotion too). It checks:
+  - the full tree and the `locate` of every value byte ≡ a fresh index of the materialized bytes;
+  - the materialized bytes are valid JSON;
+  - every undo step yields the previous state byte for byte, and the identity at the end;
+  - redo and sidecar replay yield the same.
 
-  4 000 esettel is lefuttatva, eltérés nélkül.
-- További tesztek:
-  - `PieceTable` ⇔ naiv modell;
-  - validátor ⇔ `serde_json` (a tartományon kívüli számot az RFC megengedi, a serde nem — ott nem orákulum);
-  - sidecar minden bájtpozícióban csonkolva / rontva;
-  - ujjlenyomat azonos méretű átírásra;
-  - zár-megosztási mátrix.
-- App-szint: életciklus mmap és pread módban (olvasó mód: nincs zár; első commit: sidecar + zár; teljes undo:
-  törlés + azonnali elengedés; redo + újranyitás: visszajátszás; elvetés). Továbbá: ütközés + félretétel,
-  NDJSON-sorok igazítása + export + keresés a logikai tartalomban.
+  Also run with 4,000 cases, no mismatches.
+- Further tests:
+  - `PieceTable` ⇔ naive model;
+  - validator ⇔ `serde_json` (the RFC allows an out-of-range number, serde does not — not an oracle there);
+  - sidecar truncated / corrupted at every byte position;
+  - fingerprint on a same-size rewrite;
+  - lock sharing matrix.
+- App level: lifecycle in mmap and pread mode (reader mode: no lock; first commit: sidecar + lock; full undo:
+  delete + immediate release; redo + reopen: replay; discard). Also: conflict + set aside,
+  NDJSON line adjustment + export + search in the logical content.
 
-**Mérés (release, Windows 11):**
+**Measurement (release, Windows 11):**
 
-| `benches/editmap.rs` (64 MiB JSON, egyenletesen szórt értékcserék) | identitás | 1 001 darab | 10 001 darab |
+| `benches/editmap.rs` (64 MiB JSON, evenly scattered value replacements) | identity | 1,001 pieces | 10,001 pieces |
 |---|---|---|---|
-| egy `anchor()` / `logical()` fordítás | — | 8,7 / 8,5 ns | 14,7 / 11,2 ns |
-| `children(nagy tömb, 50)` — egy görgetési képkocka magja, mmap | 82 µs | 122 µs | 131 µs |
-| ugyanez pread (zajos) | 303 µs | 232 µs | 355 µs |
-| 704 KiB-os ablak darabhatáron át, mmap / pread | 5,6 ns (zero-copy) / 15 µs | — | 20 µs / 135 µs |
-| 16 MiB-os vázlat validálása | 17 ms (939 MiB/s) | | |
+| one `anchor()` / `logical()` translation | — | 8.7 / 8.5 ns | 14.7 / 11.2 ns |
+| `children(large array, 50)` — core of one scroll frame, mmap | 82 µs | 122 µs | 131 µs |
+| same, pread (noisy) | 303 µs | 232 µs | 355 µs |
+| 704 KiB window across a piece boundary, mmap / pread | 5.6 ns (zero-copy) / 15 µs | — | 20 µs / 135 µs |
+| validating a 16 MiB draft | 17 ms (939 MiB/s) | | |
 
-- A kritérium (görgetési többlet < 1 ms 10 000 darabnál) teljesül: a legrosszabb többlet ~50 µs.
-- A `measure.ps1` (meleg cache, két futás) szerint az E1 a zajon belül van:
-  - az **E1** a „megnyitás → első sorok” mérőszámban 6–7 / 18–21 / 14–17 / 18–19 ms (tiny / JSON 1 GiB /
+- The criterion (scrolling overhead < 1 ms at 10,000 pieces) holds: the worst overhead is ~50 µs.
+- According to `measure.ps1` (warm cache, two runs) E1 is within the noise:
+  - **E1** in the "open → first rows" metric: 6–7 / 18–21 / 14–17 / 18–19 ms (tiny / JSON 1 GiB /
     NDJSON 1 GiB / JSON 5 GiB);
-  - az **`e816abf`** (F5) build ugyanebben a munkamenetben 7 / 19 / 15 / 19 ms;
-  - görgetés p95: 0,17–0,21 / 0,71–0,80 / 0,71–0,77 / 0,74–0,80 ms;
-  - az index ideje és a WS (85–100 MiB index után, ~122–128 MiB csúcs) nem változott.
-- A §13-hoz képesti +4–7 ms a „megnyitás → első sorok”-ban az F5-ös commitból jött. Az oka (időbélyeges
-  nyomkövetéssel kimérve): az eszköztár „🔄” (majd az E1 „✏”) emojija az **első képkockán** rendszer-
-  emojifontot töltött be (`system_fonts`, hiányzó glif), ez 3–6 ms; a megnyitás maga (Source, formátum-
-  felismerés, sidecar-keresés, első index-delta) változatlan. Javítás: emoji nélküli eszköztár-feliratok.
-  Utána (két futás): **3–4 / 15 / 10–11 / 12–14 ms** — ismét a §13 szintjén.
+  - the **`e816abf`** (F5) build in the same session: 7 / 19 / 15 / 19 ms;
+  - scrolling p95: 0.17–0.21 / 0.71–0.80 / 0.71–0.77 / 0.74–0.80 ms;
+  - index time and WS (85–100 MiB after index, ~122–128 MiB peak) did not change.
+- The +4–7 ms in "open → first rows" compared to §13 came from the F5 commit. The cause (measured with timestamped
+  tracing): the toolbar's "🔄" (and later E1's "✏") emoji loaded a system
+  emoji font on the **first frame** (`system_fonts`, missing glyph), costing 3–6 ms; opening itself (Source, format
+  detection, sidecar lookup, first index delta) is unchanged. Fix: toolbar labels without emoji.
+  After that (two runs): **3–4 / 15 / 10–11 / 12–14 ms** — back at the §13 level.
 
-**Eltérések az E0-tervtől:**
-- 1 MiB fölötti vázlatot nem worker validál, hanem mentéskor szinkronban fut (16 MiB = 17 ms).
-- A szerkesztőbe legfeljebb 256 KiB-os érték töltődik be. Az egui szövegmező minden leütésnél újratördel,
-  nagyobb értéknél ez érezhetően lassú lenne. Fölötte csak csere vagy törlés.
-- A kulcs átnevezése és az érték cseréje egy ablakból két tranzakció (két undo-lépés).
-- Overlay-checkpointokban lineáris a keresés (konténerenként ≤ span / C elem).
+**Deviations from the E0 plan:**
+- A draft over 1 MiB is not validated by a worker; validation runs synchronously on save (16 MiB = 17 ms).
+- At most a 256 KiB value is loaded into the editor. The egui text field re-wraps on every keystroke;
+  with a larger value this would be noticeably slow. Above that, only replace or delete.
+- Renaming the key and replacing the value from one window are two transactions (two undo steps).
+- Lookup in overlay checkpoints is linear (≤ span / C elements per container).
 
-**Ismert korlátok (E2-re):**
-- A Véglegesítés még nincs; a .json módosításához export kell. *(E2-ben megoldva: 16. fejezet.)*
-- Az add buffer memóriában él (vázlatonként ≤ 16 MiB).
-- Undo-előzmény a sidecarban marad, amíg el nem vetik / vissza nem vonják. Tömörítés még nincs.
-- Unixon a zár csak tanácsadó jellegű lehetne; ott a jv-watch eltérés-jelzése és a sidecar-ujjlenyomat véd.
+**Known limitations (for E2):**
+- Commit does not exist yet; modifying the .json requires export. *(Solved in E2: section 16.)*
+- The add buffer lives in memory (≤ 16 MiB per draft).
+- Undo history stays in the sidecar until it is discarded / undone. No compaction yet.
+- On Unix the lock could only be advisory; there, jv-watch's change indicator and the sidecar fingerprint protect.
 
 
-## 16. E2: helyben írás a .json-ba (A és D osztály) undo-naplóval
+## 16. E2: in-place write to the .json (classes A and D) with an undo log
 
-Kód: `jv-core/src/edit/inplace.rs` (terv, napló, írás, visszagörgetés, commit), `map.rs::materialize`,
-`sidecar.rs` (2-es formátum), `jv-app/src/editing.rs::commit_in_place`. A „Véglegesítés a .json-ba” gomb
-és a **Ctrl+S** (szerkesztő módban, kész indexnél) ugyanezt indítja.
+Code: `jv-core/src/edit/inplace.rs` (plan, log, write, rollback, commit), `map.rs::materialize`,
+`sidecar.rs` (format 2), `jv-app/src/editing.rs::commit_in_place`. The „Véglegesítés a .json-ba” ("Commit to .json") button
+and **Ctrl+S** (in edit mode, with a complete index) start the same thing.
 
-**Mi íródik helyben (osztályozás piszkos szakaszonként).** Szakasz = két egymást követő eredeti darab
-közti maximális nem-identitás futam: eredeti rés `[a, b)` → logikai tartalom `L`.
+**What is written in place (classification per dirty section).** Section = the maximal non-identity run
+between two consecutive original pieces: original gap `[a, b)` → logical content `L`.
 
-| Eset | Feltétel | Fizikai írás |
+| Case | Condition | Physical write |
 |---|---|---|
-| A / D-csere / D-törlés | `len(L) ≤ b − a` | `L` a rés elejére, a maradék `0x20`. Ha a rés után a sorban csak egy vessző és whitespace áll az LF-ig, a vessző `L` mögé költözik, a kitöltés az LF elé (`"x",␠␠␠\n`). Zárójel sosem mozdul. |
-| Fájlvég (D-append, utolsó NDJSON-sor törlése, fájlvégi csere) | `b` = fájlvég | `L` az `a`-ra, `set_len(a + len(L))` |
-| Marad a sidecarban | hosszabb lett középen | — (E3: whitespace-kölcsönzés / farok-eltolás); a jelentés JSON Path-szal mondja meg, mi maradt és miért |
+| A / D-replace / D-delete | `len(L) ≤ b − a` | `L` at the start of the gap, the rest `0x20`. If after the gap the line holds only a comma and whitespace up to the LF, the comma moves behind `L` and the padding goes before the LF (`"x",␠␠␠\n`). A bracket never moves. |
+| End of file (D-append, deleting the last NDJSON line, replace at end of file) | `b` = end of file | `L` at `a`, `set_len(a + len(L))` |
+| Stays in the sidecar | grew in the middle | — (E3: whitespace borrowing / tail shift); the report says with a JSON Path what remained and why |
 
-NDJSON-törlés középen: a rekord **és az LF-je** szóköz lesz (nincs üres sor), a szóközök a következő sor
-elejéhez tapadnak; egy későbbi törlés a sor eleji whitespace-t is viszi (különben csak-szóköz sor
-maradhatna). A szomszéd sor a kitöltéssel együtt legfeljebb 16 MiB. Egy véglegesítés pre-image-ei
-legfeljebb 64 MiB-ot tesznek ki; ami nem fér bele, a következő véglegesítéssel megy.
+NDJSON delete in the middle: the record **and its LF** become spaces (no empty line), the spaces stick to the start of the
+next line; a later delete also takes the leading whitespace of the line (otherwise a spaces-only line
+could remain). The neighbouring line together with the padding is at most 16 MiB. The pre-images of one commit
+total at most 64 MiB; whatever does not fit goes with the next commit.
 
-**A commit lépései és a crash-védelem:**
-1. Terv; az érintett, 4 KiB-ra igazított blokkok pre-image-e és a post-image CRC-je **`Intent` rekordként a
-   sidecarba**, `FlushFileBuffers`. Csak ezután nyúlunk a .json-hoz.
-2. A leképezés leválasztása: a `Mmap` egy `jv-unmap` szálon szűnik meg (csökkenő fájlméretnél
-   megvárjuk — Windows leképezett fájlt nem csonkol, 1224). A saját írás alatt nincs élő mmap-szelet.
-3. **Írási jog rés nélkül:** a `BaseGuard` (csak olvasási jog, írási megosztás nélkül) saját magunkat is
-   kizárná, ezért elengedjük, és **azonnal** RW-handle-t nyitunk `FILE_SHARE_READ | FILE_SHARE_DELETE`
-   megosztással. Ha a résben idegen író nyitotta meg a fájlt, ez 32-vel elbukik; ha a résben valaki írt,
-   a hossz- és pre-image-ellenőrzés bukik. Mindkét esetben **nem írunk**, a szándék kikerül a naplóból,
-   a zár és a leképezés visszaáll (teszt: `foreign_writer_blocks_commit_without_writing`).
-4. Írás, hossz-igazítás, `FlushFileBuffers`; új ujjlenyomat.
-5. **Commit-pont:** a sidecar atomi cseréje (`.tmp` → flush → rename) a megmaradt függő állapot
-   pillanatképével (`Snapshot` rekord, új alapfájl-ujjlenyomattal) — vagy, ha nem maradt függő
-   módosítás, a sidecar törlése (a zár ekkor végleg elenged).
-6. Új leképezés a UI-szálon (a mód — mmap / pread — megmarad), a zár vissza (ha maradt függő).
-7. A változásfigyelő a commit idejére leválasztva, utána az új ujjlenyomattal figyel tovább: a saját
-   írás nem „külső változás” (teszt: `commit_writes_in_place_and_releases_the_lock`).
+**Commit steps and crash protection:**
+1. Plan; the pre-image of the affected 4 KiB-aligned blocks and the post-image CRC go **into the sidecar as an `Intent`
+   record**, `FlushFileBuffers`. Only then do we touch the .json.
+2. Detaching the mapping: the `Mmap` is dropped on a `jv-unmap` thread (for a shrinking file size we
+   wait for it — Windows does not truncate a mapped file, 1224). During our own write there is no live mmap slice.
+3. **Write access without a gap:** the `BaseGuard` (read access only, no write sharing) would lock
+   us out too, so we release it and **immediately** open an RW handle with `FILE_SHARE_READ | FILE_SHARE_DELETE`
+   sharing. If a foreign writer opened the file in the gap, this fails with 32; if someone wrote in the gap,
+   the length and pre-image check fails. In both cases we **do not write**, the intent is removed from the log,
+   the lock and the mapping are restored (test: `foreign_writer_blocks_commit_without_writing`).
+4. Write, length adjustment, `FlushFileBuffers`; new fingerprint.
+5. **Commit point:** atomic replacement of the sidecar (`.tmp` → flush → rename) with a snapshot of the remaining pending
+   state (`Snapshot` record, with the new base-file fingerprint) — or, if no pending
+   modification remains, deleting the sidecar (the lock is then released for good).
+6. New mapping on the UI thread (the mode — mmap / pread — is kept), the lock back (if anything is pending).
+7. The change watcher is detached for the duration of the commit, then keeps watching with the new fingerprint: our own
+   write is not an "external change" (test: `commit_writes_in_place_and_releases_the_lock`).
 
-Ha a folyamat a 4–5. lépés között hal meg, a sidecar a régi tranzakciókat és a szándékot tartalmazza.
-A következő megnyitás **a `Source` (és a leképezés) előtt** visszaírja a pre-image-eket (idempotens),
-levágja a szándékot, és — ha a tartalom (méret, azonosító, minták) a régi — frissíti a fejléc mtime-ját.
-A .json a régi, a módosítások a sidecarban: adat nem vész el (teszt: `crash_during_write_is_rolled_back_on_open`,
-fél blokknyi írás után 0., 1., 2. blokknál „összeomolva”).
+If the process dies between steps 4 and 5, the sidecar contains the old transactions and the intent.
+The next open writes back the pre-images **before the `Source` (and the mapping)** (idempotent),
+cuts off the intent, and — if the content (size, identifier, samples) is the old one — updates the header mtime.
+The .json is the old one, the modifications are in the sidecar: no data is lost (test: `crash_during_write_is_rolled_back_on_open`,
+"crashing" after half a block of writing at blocks 0, 1, 2).
 
-**A logikai nézet a commit után (újraindexelés nélkül).** A beírt régió eredeti darabbá olvad vissza (a
-kitöltéssel együtt: a logikai nézet bájtra a lemez), a régi Skeleton viszont még a régi tartalmat írja le:
-- `StructPatch.epochs` (E2-ben még `stale`): véglegesítésenként a felülírt eredeti tartományok — az ottani
-  Skeleton-konténerek / -checkpointok érvénytelenek (az `IndexView` halottnak veszi őket); E3 óta egy
-  korszak a B osztályú régió-relokációkat is tartalmazza (17. fejezet);
-- a beírt szakaszok tényei a `committed_*` vektorokba, overlay-jeik a `frozen`-be kerülnek (csak a
-  munkamenetben élnek); a Skeleton checkpointjaira `D_összes`, a függő extrákra / overlay-kre `D_függő`
-  hat. Átkerüléskor a bázisokat normalizáljuk, hogy a logikai ordinálisok ne változzanak;
-- a konténer-azonosító az alap-konténer **kezdőoffsetje** (`ContainerId::Base(u64)`, sidecar 2-es
-  formátum): a függő tények egy újranyitás (friss index) után is ugyanarra a konténerre mutatnak.
-  Befagyott overlay tény-kulcsa is a kezdőoffsetje — újranyitáskor ott lesz a natív nagy konténer;
-- egy befagyott overlay-en belüli újabb szerkesztés a konténert újraindexeli (függő overlay lesz,
-  a sidecarba is), különben újranyitáskor egy logikailag nagy konténer kicsinek látszana.
+**The logical view after commit (without reindexing).** The written region melts back into an original piece (together with the
+padding: the logical view is byte for byte the disk), but the old Skeleton still describes the old content:
+- `StructPatch.epochs` (still `stale` in E2): per commit, the overwritten original ranges — the
+  Skeleton containers / checkpoints there are invalid (the `IndexView` treats them as dead); since E3 an
+  epoch also contains class B region relocations (section 17);
+- the facts of the written sections go into the `committed_*` vectors, their overlays into `frozen` (they live only
+  for the session); `D_total` affects the Skeleton's checkpoints, `D_pending` affects the pending extras / overlays.
+  On transfer the bases are normalized so that the logical ordinals do not change;
+- the container identifier is the base container's **start offset** (`ContainerId::Base(u64)`, sidecar format
+  2): pending facts point to the same container even after a reopen (fresh index).
+  A frozen overlay's fact key is also its start offset — on reopen the native large container will be there;
+- a further edit inside a frozen overlay reindexes the container (it becomes a pending overlay,
+  in the sidecar too); otherwise on reopen a logically large container would appear small.
 
-**UI:** a narancs sávban aktív „Véglegesítés a .json-ba” (tooltipben az ok, ha épp nem lehet: indexelés,
-export, ütközés). Sikernél az állapotsor: „Mentve helyben: N szakasz, X B (Y ms, 0 GB másolás)”; ami a
-sidecarban maradt, azt a sáv második sora JSON Path-szal és okkal sorolja fel. Teljes véglegesítés után
-a sidecar törlődik, a zár feloldódik. A véglegesítés előtti lépések egyenként már nem vonhatók vissza (a
-napló pillanatképpé tömörül); a „Sidecar elvetése” a megmaradt függő módosításokat dobja el, a már
-beírtakat nem érinti.
+**UI:** in the orange bar, „Véglegesítés a .json-ba” ("Commit to .json") is active (the tooltip gives the reason when it is not possible: indexing,
+export, conflict). On success the status bar shows: „Mentve helyben: N szakasz, X B (Y ms, 0 GB másolás)” ("Saved in place: N sections, X B (Y ms, 0 GB copied)"); whatever
+stayed in the sidecar is listed in the bar's second line with JSON Path and reason. After a full commit
+the sidecar is deleted and the lock released. Steps before the commit can no longer be undone individually (the
+log is compacted into a snapshot); „Sidecar elvetése” ("Discard sidecar") discards the remaining pending modifications and does not
+touch what was already written.
 
-**Tesztek (E2):**
-- Fő orákulum-proptest kibővítve: véletlen szerkesztések **közben véletlen véglegesítésekkel**, JSON
-  (tömör / pretty) és NDJSON, mmap és pread. Minden véglegesítés után:
-  - a logikai tartalom értéke nem változott;
-  - a lemez érvényes JSON / NDJSON, teljes véglegesítésnél bájtra a logikai nézet;
-  - a munkamenetbeli navigáció (régi Skeleton + véglegesített tények) ≡ friss index;
-  - újranyitva (friss index + a sidecar pillanatképe) ugyanaz.
-- Célzott tesztek: vessző-áthelyezés az LF elé; NDJSON-törlés középen / az utolsó sor csonkolással /
-  fájlvégi hozzáfűzés; hosszabb érték a sidecarban marad, a többi beíródik; összeomlás írás közben →
-  visszagörgetés; idegen író → nem írunk; regressziók (két törlés ugyanott, halott overlay-checkpoint,
-  függő szerkesztés újranyitás után).
-- App: helyben írás mmap és pread módban, a fájlhossz változatlan, a zár feloldva, nincs külső-változás
-  jelzés, a mód megmarad, újra szerkeszthető; a növekedés JSON Path-szal jelentve, újranyitáskor a
-  sidecarból jön.
+**Tests (E2):**
+- Main oracle proptest extended: random edits **with random commits in between**, JSON
+  (compact / pretty) and NDJSON, mmap and pread. After every commit:
+  - the value of the logical content did not change;
+  - the disk is valid JSON / NDJSON, and on a full commit byte-for-byte the logical view;
+  - in-session navigation (old Skeleton + committed facts) ≡ fresh index;
+  - reopened (fresh index + the sidecar's snapshot) the same.
+- Targeted tests: moving the comma before the LF; NDJSON delete in the middle / of the last line with truncation /
+  append at end of file; a longer value stays in the sidecar, the rest is written; crash during write →
+  rollback; foreign writer → we do not write; regressions (two deletes at the same spot, dead overlay checkpoint,
+  pending edit after reopen).
+- App: in-place write in mmap and pread mode, file length unchanged, lock released, no external-change
+  indicator, mode kept, editable again; growth reported with JSON Path, on reopen it comes
+  from the sidecar.
 
-**Mérés (release, Windows 11, meleg cache):**
-- Helyben mentés egy 1 GiB-os JSON-on (pread mód, egy rövidülő érték, a UI állapotsora szerint):
-  **8,3–10,8 ms**, a fájl hossza változatlan, 0 bájt másolás. Ez tartalmazza a napló flush-ét, az
-  írást, a `FlushFileBuffers`-t, az új ujjlenyomatot és a sidecar törlését. A kézi UI-próba (1 GiB-os
-  másolat) a sidecar eltűnését a `Ctrl+S` után ~2 ms-on belül látta.
-  - Mérési csapda: egy frissen másolt fájl lapjai még piszkosak a cache-ben, ilyenkor a commit
-    `FlushFileBuffers`-e az egész másolatot kiírja (másodpercek). Valódi használatban ez nem jellemző.
-- `benches/editmap.rs`, `children(…, 50)` mmap-en: 85 / 142 / 146 µs (identitás / 1 001 / 10 001 darab).
-  Az E1 értékei 82 / 122 / 131 µs voltak; a többletet a tartós konténer-azonosító és a felülírt-tartomány
-  ellenőrzés adja. Az 1 ms-os kritérium továbbra is bőven teljesül.
-- `measure.ps1` (két futás): első sorok 3–4 / 13–14 / 10–11 / 12–15 ms, görgetés p95 0,14–0,80 ms, WS a
-  §13–15 szintjén. Szerkesztés nélkül az E2 nem lassít.
+**Measurement (release, Windows 11, warm cache):**
+- In-place save on a 1 GiB JSON (pread mode, one shortened value, per the UI status bar):
+  **8.3–10.8 ms**, file length unchanged, 0 bytes copied. This includes the log flush, the
+  write, `FlushFileBuffers`, the new fingerprint and deleting the sidecar. The manual UI trial (1 GiB
+  copy) saw the sidecar disappear within ~2 ms after `Ctrl+S`.
+  - Measurement trap: the pages of a freshly copied file are still dirty in the cache; in that case the commit's
+    `FlushFileBuffers` writes out the whole copy (seconds). This is not typical in real use.
+- `benches/editmap.rs`, `children(…, 50)` on mmap: 85 / 142 / 146 µs (identity / 1,001 / 10,001 pieces).
+  E1's values were 82 / 122 / 131 µs; the overhead comes from the persistent container identifier and the overwritten-range
+  check. The 1 ms criterion is still met with a wide margin.
+- `measure.ps1` (two runs): first rows 3–4 / 13–14 / 10–11 / 12–15 ms, scrolling p95 0.14–0.80 ms, WS at the
+  §13–15 level. Without editing, E2 does not slow anything down.
 
-**Ismert korlátok / nincs benne (E3-ra és később):**
-- B és C osztály (hosszabb lett érték a fájl közepén): E2-ben a sidecarban maradt — E3 óta lásd a
-  17. fejezetet.
-- Az opcionális NDJSON „törlés + új verzió a fájl végére” mód nincs megvalósítva (sorrendet változtat;
-  csak fájlonkénti explicit opt-inként lenne értelmes).
-- Egy véglegesítés után a megmaradt függő módosítások egyenként már nem vonhatók vissza (pillanatkép).
-- A memóriabeli Skeleton sorszám-táblája (`line_table`) a helyben írás után a hibák sorszámában egy-két
-  sorral eltérhet (LF-et blankoló NDJSON-törlés), a következő újranyitásig.
-- A NDJSON-törlésnél a következő sor elejére tapadó szóközök a sorra szigorúan szűrő eszközöknek
-  (`^{` regex) szokatlanok lehetnek; a JSON-parserek (Python, Node, serde) elfogadják.
+**Known limitations / not included (for E3 and later):**
+- Classes B and C (a value that grew in the middle of the file): stayed in the sidecar in E2 — since E3 see
+  section 17.
+- The optional NDJSON "delete + new version at the end of the file" mode is not implemented (it changes order;
+  it would only make sense as an explicit per-file opt-in).
+- After a commit, the remaining pending modifications can no longer be undone individually (snapshot).
+- The in-memory Skeleton's line-number table (`line_table`) may be off by a line or two in error line numbers
+  after an in-place write (NDJSON delete that blanks an LF), until the next reopen.
+- With NDJSON deletes, the spaces sticking to the start of the next line may be unusual for tools that filter lines strictly
+  (`^{` regex); JSON parsers (Python, Node, serde) accept them.
 
-## 17. E3: hosszabb lett értékek a .json-ba — whitespace-kölcsönzés (B), reflink és farok-eltolás (C)
+## 17. E3: grown values into the .json — whitespace borrowing (B), reflink and tail shift (C)
 
-Kód: `jv-core/src/edit/inplace.rs` (`steal`, B a commitban), `patch.rs` (`Epoch`, `Reloc`),
-`map.rs::materialize` (relokáció), `shift.rs` (farok-eltolás, napló, meghajtó-becslés), `reflink.rs`
-(próba, splice, beiktatás, helyreállítás), `sidecar.rs` (`Shift`, `Step`, `Replace` rekord),
-`jv-app/src/finalize.rs` (megerősítő és haladás-ablak, háttérszál), `app.rs::finalize`.
+Code: `jv-core/src/edit/inplace.rs` (`steal`, B in the commit), `patch.rs` (`Epoch`, `Reloc`),
+`map.rs::materialize` (relocation), `shift.rs` (tail shift, log, drive estimate), `reflink.rs`
+(probe, splice, installation, recovery), `sidecar.rs` (`Shift`, `Step`, `Replace` records),
+`jv-app/src/finalize.rs` (confirmation and progress window, background thread), `app.rs::finalize`.
 
-**Mi történik a „Véglegesítés a .json-ba” gombra:**
-1. E2 + B osztály helyben (a **Ctrl+S** csak ezt az egy lépést végzi, sosem indít farok-eltolást).
-2. Ha maradt hosszabb lett szakasz: **reflink-próba** a fájl könyvtárában (két ideiglenes fájl, egy
-   klaszter `FSCTL_DUPLICATE_EXTENTS_TO_FILE`, bájtra ellenőrizve — a fájlrendszer nevét nem nézzük).
-   Siker → reflink-splice, kérdés nélkül (nincs nagy írás).
-3. Különben a **megerősítő ablak**; farok-eltolás csak az „Indítás” után.
+**What happens on the „Véglegesítés a .json-ba” ("Commit to .json") button:**
+1. E2 + class B in place (**Ctrl+S** performs only this one step and never starts a tail shift).
+2. If a grown section remains: **reflink probe** in the file's directory (two temporary files, one
+   cluster of `FSCTL_DUPLICATE_EXTENTS_TO_FILE`, verified byte for byte — we do not look at the file system name).
+   Success → reflink splice, without asking (no large write).
+3. Otherwise the **confirmation window**; tail shift only after „Indítás” ("Start").
 
-### 17.1 B osztály: whitespace-kölcsönzés helyben
+### 17.1 Class B: whitespace borrowing in place
 
-Ha egy szakasz `need = len(L) − (b − a)` bájttal hosszabb lett, a mögötte álló whitespace-ből lopunk:
-- feltétel: `need ≤ 64 KiB`, a régió `[a, r1) ≤ 4 MiB`, és nem nyúlik a következő szakaszba;
-- lopási sorrend (osztály): korábbi kitöltés (≥ 2 szóköz) → sorvégi szóköz → `\r` a CRLF-ből → `:` utáni
-  szóköz → behúzás. **LF és tokenen belüli bájt soha**; két érték-token között 1 bájt mindig marad;
-  egy futamon belül a végéről (a következő token elől) lopunk;
-- **csak a szakasz saját konténeréből vagy egy őséből** (relatív zárójel-mélység = az eddigi minimum).
-  Egy testvér konténer belsejéből lopva az zsugorodna, és a friss indexben „kicsivé” válhatna — a
-  hozzá kulcsolt függő tények (sidecar) újranyitáskor gazdátlanok lennének (proptest-regresszió).
+If a section grew by `need = len(L) − (b − a)` bytes, we steal from the whitespace behind it:
+- condition: `need ≤ 64 KiB`, the region `[a, r1) ≤ 4 MiB`, and it does not reach into the next section;
+- stealing order (class): earlier padding (≥ 2 spaces) → trailing space at line end → `\r` from CRLF → space after
+  `:` → indentation. **Never an LF or a byte inside a token**; between two value tokens 1 byte always remains;
+  within a run we steal from its end (in front of the next token);
+- **only from the section's own container or one of its ancestors** (relative bracket depth = the minimum so far).
+  Stealing from inside a sibling container would shrink it, and in a fresh index it could become "small" — the
+  pending facts (sidecar) keyed to it would be orphaned on reopen (proptest regression).
 
-A régió egy blokkban íródik, ugyanazzal az E2-protokollal (pre-image-ek `Intent` rekordban, flush,
-írás, commit-pont). A fájl hossza nem változik.
+The region is written in one block, with the same E2 protocol (pre-images in an `Intent` record, flush,
+write, commit point). The file length does not change.
 
-**Relokáció a munkameneten belül.** A régi Skeleton a régióban elcsúszott bájtokra mutat. Minden
-véglegesítés egy `Epoch { stale, relocs }` korszakot tesz a `StructPatch`-be; `Reloc { a, b, r1, stolen }`:
-`[b, r1)`-ben `fwd(o) = o + Δ − |{s ∈ stolen : s < o}|`, ellopott bájt → nincs megfelelője. A
-`skel_fwd` / `skel_fwd_floor` / `skel_inv` a korszakokon át fordít a Skeleton-koordináta és a mai
-fizikai offset között. Az alap-konténer kulcsa a **mai** fizikai kezdete (`skel_fwd_floor`); a
-`materialize` a régi `Base` kulcsú tényeket a relokáción átkulcsolja — a most befagyó overlay-ekét nem
-(azok már az új koordinátában vannak; regresszió).
+**Relocation within the session.** The old Skeleton points at the shifted bytes in the region. Every
+commit adds an `Epoch { stale, relocs }` epoch to the `StructPatch`; `Reloc { a, b, r1, stolen }`:
+in `[b, r1)`, `fwd(o) = o + Δ − |{s ∈ stolen : s < o}|`, a stolen byte → has no counterpart.
+`skel_fwd` / `skel_fwd_floor` / `skel_inv` translate across epochs between Skeleton coordinates and today's
+physical offset. A base container's key is its **current** physical start (`skel_fwd_floor`);
+`materialize` rekeys the old `Base`-keyed facts through the relocation — but not those of the overlays freezing now
+(they are already in the new coordinates; regression).
 
-### 17.2 C osztály, gyorsút: reflink-splice (Windows: ReFS / Dev Drive)
+### 17.2 Class C, fast path: reflink splice (Windows: ReFS / Dev Drive)
 
-Új fájl ugyanabban a könyvtárban (`.jvnew`): a változatlan, klaszterhatáros szakaszok **klónok**
-(metaadat), a szakaszok köré klaszterre igazított **híd** fizikailag íródik; a híd végére (a szakasz
-`L`-je után, tokenhatáron) annyi szóköz kerül, hogy a következő klón célja is klaszterhatárra essen
-(hidanként < 1 klaszter; 4 KiB-os klaszternél ≤ 4 095 B). A farok utolsó, nem teljes klasztere
-fizikailag másolódik. Utána: `.jvnew` flush → **commit-pont: `Replace(új hossz)` rekord a sidecarba +
-flush** → atomi átnevezés a régire → a sidecar törlése → újranyitás (a nézet megmarad).
+A new file in the same directory (`.jvnew`): the unchanged, cluster-aligned sections are **clones**
+(metadata), and a cluster-aligned **bridge** around the sections is written physically; at the end of the bridge (after the section's
+`L`, at a token boundary) enough spaces are added for the next clone's target to fall on a cluster boundary too
+(< 1 cluster per bridge; ≤ 4,095 B with 4 KiB clusters). The tail's last, partial cluster is
+copied physically. Then: `.jvnew` flush → **commit point: `Replace(new length)` record into the sidecar +
+flush** → atomic rename over the old one → deleting the sidecar → reopen (the view is kept).
 
-Összeomlás: a commit-pont előtt az eredeti érintetlen, az ottmaradt `.jvnew` a következő megnyitáskor
-törlődik; utána a megnyitás **előregörget** (átnevezés + sidecar-törlés).
+Crash: before the commit point the original is untouched, and a leftover `.jvnew` is deleted on the next open;
+after it, opening **rolls forward** (rename + sidecar deletion).
 
-Korlátok: csak Windows. A proptestek egy szimulált, klaszter-igazítást ellenőrző klónozóval futnak;
-a valódi blokk-klónt egy ReFS Dev Drive-on élő tesztek és UI-próba igazolja (18.1). Az átnevezés új fájlt tesz a régi helyére:
-az eredeti egyedi ACL-je, alternatív adatfolyamai és hard linkjei nem öröklődnek. Linux (XFS / Btrfs
-`FICLONERANGE`) és macOS: a próba `None`, ott a farok-eltolás fut.
+Limitations: Windows only. The proptests run with a simulated cloner that checks cluster alignment;
+real block cloning is verified by live tests on a ReFS Dev Drive and a UI trial (18.1). The rename puts a new file in the old one's place:
+the original's custom ACL, alternate data streams and hard links are not inherited. Linux (XFS / Btrfs
+`FICLONERANGE`) and macOS: the probe is `None`, the tail shift runs there.
 
-### 17.3 C osztály, végső út: farok-eltolás megerősítés után
+### 17.3 Class C, last resort: tail shift after confirmation
 
-**Terv (`ShiftPlan`).** `p` = az első piszkos eredeti offset, `N` = a régi hossz, `Δ` = növekedés. A
-`[p, N)` farok hátulról előre, 64 MiB-os blokkokban íródik a végleges helyére (a cél mindig a forrás
-mögött van, a forrás még érintetlen). Mmap nélkül, kizárólagos megnyitással (megosztás nélkül).
+**Plan (`ShiftPlan`).** `p` = the first dirty original offset, `N` = the old length, `Δ` = growth. The
+`[p, N)` tail is written to its final place back to front, in 64 MiB blocks (the target is always behind the
+source, the source still untouched). Without mmap, with an exclusive open (no sharing).
 
-**Napló és crash-védelem.** Indulás előtt a terv (darablistával) `Shift` rekordként a sidecarba kerül.
-Minden blokk előtt `Step { t0, t1, slot }` rekord + flush. Ha `Δ < blokk`, egy blokk forrása átfed a
-céljával (írás közben felülírnánk, amit még olvasni kell): ilyenkor a blokk **előbb a gyűrű-naplóba**
-(`.jvshift`, két slot, CRC-s fejléc) íródik flush-sel, és csak utána a helyére — ezért az írási forgalom
-**≈ 2 × (N − p)**. `Δ ≥ blokk` esetén nincs átfedés, nincs napló, a megszakadt lépés a forrásából
-újraírható (≈ 1 × (N − p)). Megszakadás után a megnyitás **nem** nyitja meg a fájlt (belül
-inkonzisztens), hanem a folytatást ajánlja; a CLI-export is elutasítja. Siker után a sidecar és a napló
-törlődik, a fájl **újraindexelődik** (eltérés a tervtől: a Skeleton relokálása helyett — az egész farok
-elmozdult, a friss index egyszerűbb és 1 GiB-on ~0,6 s).
+**Log and crash protection.** Before starting, the plan (with the piece list) goes into the sidecar as a `Shift` record.
+Before every block, a `Step { t0, t1, slot }` record + flush. If `Δ < block`, a block's source overlaps
+its target (during the write we would overwrite what still needs to be read): in that case the block is first written **into the ring log**
+(`.jvshift`, two slots, CRC'd header) with a flush, and only then to its place — hence the write traffic is
+**≈ 2 × (N − p)**. With `Δ ≥ block` there is no overlap, no log, and an interrupted step can be rewritten from its source
+(≈ 1 × (N − p)). After an interruption, opening does **not** open the file (it is internally
+inconsistent) but offers to continue; the CLI export refuses it too. On success the sidecar and the log
+are deleted and the file is **reindexed** (deviation from the plan: instead of relocating the Skeleton — the whole tail
+moved, a fresh index is simpler and ~0.6 s on 1 GiB).
 
-**Megerősítő ablak** (semmi nem történik, amíg nem választasz):
+**Confirmation window** (nothing happens until you choose):
 
-| Sor | Tartalom |
+| Row | Content |
 |---|---|
-| Eltolandó farok (N − p) | méret és a fájl hány %-a |
-| Fájlméret | régi → új (+Δ) |
-| Többlet lemezhely | ≤ Δ + 2 × 64 MiB napló (a végén törlődik), szabad hely; **nincs teljes fájlmásolat** |
-| Írási forgalom | `≈ 2 × (N − p) = X (adat + napló)`, ha `Δ < blokk` — külön magyarázattal, miért kétszeres; különben `≈ 1 × (N − p)` |
-| Olvasás, becsült idő | meghajtó-típus (`IOCTL_STORAGE_QUERY_PROPERTY`: NVMe / SSD / HDD) × óvatos MB/s, sáv: 40–100 % |
+| Tail to shift (N − p) | size and what % of the file it is |
+| File size | old → new (+Δ) |
+| Extra disk space | ≤ Δ + 2 × 64 MiB log (deleted at the end), free space; **no full file copy** |
+| Write traffic | `≈ 2 × (N − p) = X (data + log)` if `Δ < block` — with a separate explanation of why it is double; otherwise `≈ 1 × (N − p)` |
+| Read, estimated time | drive type (`IOCTL_STORAGE_QUERY_PROPERTY`: NVMe / SSD / HDD) × conservative MB/s, range: 40–100 % |
 
-Figyelmeztetések: áramszünet / akku (a naplóból folytatható), a fájl kizárólagosan zárolt és közben
-érvénytelen JSON, bezárás-védelem. Gombok: **[Indítás] [Maradjon a Sidecarban] [Mentés új fájlba…]**
-(utóbbi az export: a teljes logikai tartalom új fájlba, az eredeti érintetlen). Az „Indítás” letiltva,
-ha a szabad hely kevesebb a szükségesnél.
+Warnings: power cut / battery (resumable from the log), the file is exclusively locked and meanwhile
+invalid JSON, close protection. Buttons: **[Indítás] [Maradjon a Sidecarban] [Mentés új fájlba…]** ("Start", "Keep in sidecar", "Save to new file…")
+(the latter is the export: the full logical content into a new file, the original untouched). „Indítás” ("Start") is disabled
+if the free space is less than needed.
 
-**Futás:** a dokumentum (leképezés, zár, sidecar-író, index) elenged, `jv-shift` háttérszál
-(`catch_unwind`; ha egy épp leálló saját szál — `jv-unmap`, keresés — még tartja a fájlt, a
-kizárólagos megnyitás `retry_busy`-vel legfeljebb 5 s-ig vár; előtte semmi nem íródik). Modális
-haladás-ablak: %, MB/s, hátralévő idő, kész / összes. **Bezárás-védelem:** az ablak bezárása
-(`close_requested`) visszavonva (`CancelClose`), helyette „Megvárom / Bezárás mégis” — utóbbinál a
-következő megnyitás folytat. Befejezéskor újranyitás a nézet (kinyitott ágak, kijelölés, pozíció)
-megtartásával; a változásfigyelő a saját írást nem jelzi.
+**Run:** the document (mapping, lock, sidecar writer, index) lets go; a `jv-shift` background thread
+(`catch_unwind`; if one of our own threads that is just shutting down — `jv-unmap`, search — still holds the file, the
+exclusive open waits up to 5 s with `retry_busy`; nothing is written before that). Modal
+progress window: %, MB/s, remaining time, done / total. **Close protection:** closing the window
+(`close_requested`) is cancelled (`CancelClose`), replaced by „Megvárom / Bezárás mégis” ("I'll wait / Close anyway") — with the latter, the
+next open resumes. On completion, reopen while keeping the view (expanded branches, selection, position);
+the change watcher does not flag our own write.
 
-### 17.4 Navigációs tartalék
+### 17.4 Navigation fallback
 
-Egy véglegesítés kitöltése hosszú whitespace-futamot hagyhat két testvér között; a C-szabály szerint
-ott checkpointnak kell állnia. Ha egy újraindexelt (overlay) konténer befagyásakor egy ilyen régi
-checkpoint elveszik, a testvér-bejárás eddig megállt. Most a `Doc::skip_gap` lineárisan átlépi a
-whitespace-t (és egy vesszőt) a következő értékig: lassabb, de helyes; a következő újranyitás friss
-indexe újra checkpointot tesz oda (proptest-regresszió).
+A commit's padding can leave a long whitespace run between two siblings; by the C rule there
+must be a checkpoint there. If such an old checkpoint got lost when a reindexed (overlay) container froze,
+sibling traversal used to stop. Now `Doc::skip_gap` linearly steps over the
+whitespace (and one comma) to the next value: slower, but correct; the fresh index of the next reopen
+puts a checkpoint there again (proptest regression).
 
-### 17.5 Tesztek (E3)
+### 17.5 Tests (E3)
 
-- **Orákulum-proptestek:** a fő E2-proptest (véletlen szerkesztések közben véletlen véglegesítésekkel,
-  JSON tömör / pretty, NDJSON, mmap / pread) most a B osztályt is végigjárja (relokáció munkameneten
-  belül és újranyitva); farok-eltolás JSON-on és NDJSON-on, blokk ∈ {3, 7, 64, 4096} B (napló / napló
-  nélkül), **véletlen „összeomlással”** egy lépés közepén (fél blokk írva) és folytatással — a lemez
-  bájtra a logikai dokumentum, a friss index ugyanazt a fát adja; reflink-splice szimulált klónnal,
-  klaszter ∈ {1, 4, 16, 64, 4096}, E2 előtte / nélküle, **összeomlással a commit-pont után** és
-  előregörgetéssel. Futtatás 3000 esettel is (`PROPTEST_CASES=3000`).
-- **Célzott:** pretty fájlban a hosszabb e-mail helyben (hossz változatlan, újranyitva is helyes);
-  összeomlás a B-régió írása közben → visszagörgetés; napló csak `Δ < blokk` esetén; megszakadt naplózott
-  lépés folytatása a gyűrűből; reflink: szinte minden klón, csak a hidak íródnak.
-- **App:** pretty fájlban B osztály (nincs sidecar, hossz változatlan); minifikált fájlban a növekedés
-  JSON Path-szal jelentve; az ajánlat számai (`N − p`, `≈ 2 × (N − p)`, többlethely, becslés);
-  összeomlás → a megnyitás folytatást kér, az export elutasít → háttérszálas befejezés → újranyitás;
-  megszakítás nélküli háttérfutás.
+- **Oracle proptests:** the main E2 proptest (random edits with random commits in between,
+  JSON compact / pretty, NDJSON, mmap / pread) now also exercises class B (relocation within the session
+  and after reopen); tail shift on JSON and NDJSON, block ∈ {3, 7, 64, 4096} B (with / without
+  log), with a **random "crash"** in the middle of a step (half a block written) and resumption — the disk is
+  byte for byte the logical document, the fresh index yields the same tree; reflink splice with a simulated clone,
+  cluster ∈ {1, 4, 16, 64, 4096}, with / without E2 before it, **with a crash after the commit point** and
+  roll-forward. Also run with 3000 cases (`PROPTEST_CASES=3000`).
+- **Targeted:** a longer e-mail in place in a pretty file (length unchanged, correct after reopen too);
+  crash while writing the B region → rollback; log only when `Δ < block`; resuming an interrupted logged
+  step from the ring; reflink: almost everything cloned, only the bridges are written.
+- **App:** class B in a pretty file (no sidecar, length unchanged); in a minified file the growth is
+  reported with JSON Path; the numbers of the offer (`N − p`, `≈ 2 × (N − p)`, extra space, estimate);
+  crash → opening asks to resume, export refuses → completion on a background thread → reopen;
+  an uninterrupted background run.
 
-### 17.6 Mérés (release, Windows 11)
+### 17.6 Measurement (release, Windows 11)
 
-- **Farok-eltolás, UI-próba** (1 GiB-os NDJSON-másolat a D: kötetén — Seagate HDD, a felismerés
-  helyesen „HDD”; minifikált, nincs ellopható whitespace; egy rekord +395 B): az ablak 1024 MiB
-  farkat, `≈ 2 × (N − p) = 2,0 GiB` írást és 21–54 s becslést mutatott. A valós futás kb. 8–9 s volt
-  (a képernyőképek időzítéséből; a frissen másolt fájl a lapgyorsítótárban volt, ezért gyorsabb a
-  becslésnél). A fájl +395 B, 5 060 024 sor, a mintavételezett sorok érvényes JSON-ok, sidecar és
-  napló törölve, a nézet (kijelölés) visszaállt. A bezárás-védelem a futás közben a „Megvárom /
-  Bezárás mégis” kérdést hozta; a „Maradjon a Sidecarban” ág a .json-t érintetlenül hagyta.
-- **`measure.ps1`** (két futás, szerkesztés nélkül): első sorok 3–4 / 13 / 10–11 / 12 ms, görgetés
-  p95 0,14–0,74 ms, index 537–541 / 442–453 / 2 282–2 319 ms, WS-csúcs 121–127 MiB — az E2 szintjén.
-- **`benches/editmap.rs`**, `children(…, 50)` mmap-en: 89 / 191 / 199 µs (1 / 1 001 / 10 001 darab).
-  Ugyanazon a napon a HEAD (E2) egy külön worktree-ben 91 / 208 / 164 µs-ot mért: az E2-fejezet
-  85 / 142 / 146 µs-a ma nem jön ki, az eltérés gépállapot / zaj, nem az E3 kódja. Az 1 ms-os
-  kritérium bőven teljesül.
-- Proptestek **3000 esettel** (`PROPTEST_CASES=3000`, 35 edit-teszt, ~9 perc): zöld. A korábbi
-  3000-es körök négy hibát találtak, mind javítva, a magok a `proptest-regressions`-ben:
-  befagyó overlay tényeinek téves relokációja; testvér konténerből lopott whitespace (újranyitáskor
-  gazdátlan tények); elveszett C-szabály-checkpoint egy kitöltés után (`skip_gap`); és egy verseny:
-  a háttérbeli `jv-unmap` még tartotta a fájlt, amikor a farok-eltolás kizárólagosan nyitott —
-  `retry_busy` (megosztási hibánál max. 5 s várakozás, csak író művelet előtt).
+- **Tail shift, UI trial** (1 GiB NDJSON copy on volume D: — Seagate HDD, detection
+  correctly "HDD"; minified, no whitespace to steal; one record +395 B): the window showed a 1024 MiB
+  tail, `≈ 2 × (N − p) = 2,0 GiB` of writing and a 21–54 s estimate. The real run took about 8–9 s
+  (from the screenshot timings; the freshly copied file was in the page cache, hence faster than the
+  estimate). The file +395 B, 5,060,024 lines, the sampled lines are valid JSON, sidecar and
+  log deleted, the view (selection) restored. During the run, close protection brought up the „Megvárom /
+  Bezárás mégis” ("I'll wait / Close anyway") question; the „Maradjon a Sidecarban” ("Keep in sidecar") branch left the .json untouched.
+- **`measure.ps1`** (two runs, no editing): first rows 3–4 / 13 / 10–11 / 12 ms, scrolling
+  p95 0.14–0.74 ms, index 537–541 / 442–453 / 2,282–2,319 ms, WS peak 121–127 MiB — at the E2 level.
+- **`benches/editmap.rs`**, `children(…, 50)` on mmap: 89 / 191 / 199 µs (1 / 1,001 / 10,001 pieces).
+  On the same day HEAD (E2) in a separate worktree measured 91 / 208 / 164 µs: the E2 section's
+  85 / 142 / 146 µs cannot be reproduced today; the difference is machine state / noise, not E3's code. The 1 ms
+  criterion is met with a wide margin.
+- Proptests **with 3000 cases** (`PROPTEST_CASES=3000`, 35 edit tests, ~9 minutes): green. Earlier
+  3000-case rounds found four bugs, all fixed, seeds in `proptest-regressions`:
+  wrong relocation of the facts of a freezing overlay; whitespace stolen from a sibling container (orphaned
+  facts on reopen); a lost C-rule checkpoint after padding (`skip_gap`); and a race:
+  the background `jv-unmap` still held the file when the tail shift opened it exclusively —
+  `retry_busy` (on a sharing error max. 5 s wait, only before a write operation).
 
-### 17.7 Ismert korlátok
+### 17.7 Known limitations
 
-- Reflink csak Windowson (ReFS / Dev Drive-on élesben igazolva: 18.1).
-- A farok-eltolás futás közben nem szakítható meg „szépen” — csak bezárással, ilyenkor a következő
-  megnyitás folytatja. A fájl közben kizárólagosan zárolt.
-- A becslés durva modell (meghajtó-típus × óvatos MB/s); meleg lapgyorsítótárral a valós idő jóval
-  kisebb lehet.
-- A B osztály legfeljebb 64 KiB-ot lop egy ≤ 4 MiB-os régióban, csak a saját konténerből / ősből.
-- Nincs külön billentyű a teljes véglegesítésre: a Ctrl+Shift+S-t a fejlesztői gépen egy rendszerszintű
-  gyorsbillentyű elnyelte (a lenyomás el sem jutott az ablakig), ezért a gomb az egyetlen út.
+- Reflink only on Windows (verified live on ReFS / Dev Drive: 18.1).
+- The tail shift cannot be stopped "gracefully" while running — only by closing, in which case the next
+  open resumes it. The file is exclusively locked meanwhile.
+- The estimate is a rough model (drive type × conservative MB/s); with a warm page cache the real time can be
+  much shorter.
+- Class B steals at most 64 KiB in a ≤ 4 MiB region, only from its own container / an ancestor.
+- There is no separate key for the full commit: on the development machine Ctrl+Shift+S was swallowed by a system-wide
+  hotkey (the keypress never reached the window), so the button is the only way.
 
-## 18. E3.2: reflink élesben (ReFS Dev Drive) és egyfájlos hordozható buildek
+## 18. E3.2: reflink live (ReFS Dev Drive) and single-file portable builds
 
-### 18.1 Reflink valódi ReFS Dev Drive-on (E:, 100 GB)
+### 18.1 Reflink on a real ReFS Dev Drive (E:, 100 GB)
 
-**Kötet:** ReFS, `DevDrive` címke, **4 KiB-os klaszter** (`Get-Volume … AllocationUnitSize`). A
-képesség-próba (`reflink::probe`) itt `Some(4096)`-ot ad — valódi `FSCTL_DUPLICATE_EXTENTS_TO_FILE`.
+**Volume:** ReFS, `DevDrive` label, **4 KiB cluster** (`Get-Volume … AllocationUnitSize`). The
+capability probe (`reflink::probe`) returns `Some(4096)` here — a real `FSCTL_DUPLICATE_EXTENTS_TO_FILE`.
 
-**Élő tesztek** (`JV_REFLINK_DIR=<könyvtár egy ReFS / Dev Drive köteten>`; beállítatlanul kihagyódnak,
-csak Windowson fordulnak):
-- `live_reflink_with_real_block_clone`: a reflink-orákulum (véletlen szerkesztések, E2 előtte /
-  nélküle, összeomlás a commit-pont után, mmap / pread) **valódi blokk-klónnal**, 64 eset; 7 ×
-  futtatva, mind zöld;
-- `live_reflink_large_file_clones_almost_everything`: ~3,6 MB-os JSON, **nem klaszter-többszörös
-  hosszal** (részklaszteres farok), mmap és pread: a klón a fájl szinte egésze, a fizikai írás
-  ≤ 4 klaszter, a beiktatás és az újranyitás után a tartalom értékre egyezik.
+**Live tests** (`JV_REFLINK_DIR=<könyvtár egy ReFS / Dev Drive köteten>` (a directory on a ReFS / Dev Drive volume); skipped when unset,
+compiled only on Windows):
+- `live_reflink_with_real_block_clone`: the reflink oracle (random edits, with / without E2
+  before, crash after the commit point, mmap / pread) **with real block cloning**, 64 cases; run 7
+  times, all green;
+- `live_reflink_large_file_clones_almost_everything`: ~3.6 MB JSON, **with a length that is not a cluster
+  multiple** (partial-cluster tail), mmap and pread: the clone is almost the whole file, the physical write is
+  ≤ 4 clusters, after installation and reopen the content matches by value.
 
-**UI-próba 1 GiB-os fájlokon** (release exe, a „Véglegesítés a .json-ba” gombbal):
+**UI trial on 1 GiB files** (release exe, with the „Véglegesítés a .json-ba” ("Commit to .json") button):
 
-| Fájl | Mód | Szerkesztés | Eredmény |
+| File | Mode | Edit | Result |
 |---|---|---|---|
-| minifikált NDJSON, 1 073 741 880 B | pread | 1. rekord +~420 B | reflink, **megerősítő ablak nélkül**; a fájl +4 096 B (a hídvégi kitöltés a klaszterhatárig); 5 060 024 sor, a mintasorok érvényesek |
-| minifikált JSON-tömb, 1 073 741 881 B | **mmap** | `[1]` +~430 B | reflink kérdés nélkül; 5 060 024 elem, az újraindexelés hibátlan, a fej / farok rendben, a nézet (kijelölés) visszaállt |
-| ugyanaz, második kör | mmap | `[2]` +~450 B | **„Reflink: 273 ms · 8,1 KiB írás · 1,0 GiB klón”** (splice + flush + commit-pont + átnevezés + újranyitás együtt) |
+| minified NDJSON, 1,073,741,880 B | pread | record 1 +~420 B | reflink, **without the confirmation window**; the file +4,096 B (the bridge-end padding up to the cluster boundary); 5,060,024 lines, the sample lines are valid |
+| minified JSON array, 1,073,741,881 B | **mmap** | `[1]` +~430 B | reflink without asking; 5,060,024 elements, reindexing error-free, head / tail fine, the view (selection) restored |
+| same, second round | mmap | `[2]` +~450 B | **„Reflink: 273 ms · 8,1 KiB írás · 1,0 GiB klón”** ("Reflink: 273 ms · 8.1 KiB written · 1.0 GiB cloned") (splice + flush + commit point + rename + reopen combined) |
 
-**Szabad hely** (`Get-Volume E`, előtte → utána): nettó −120 KiB / +61 KiB / +12 KiB — **nincs
-dupla másolat**. Megfigyelés: közvetlenül a csere után a szabad hely átmenetileg ~1 GiB-tal kevesebb,
-és 6–20 s alatt áll vissza; ugyanez látszik egy sima fájltörlés után is (az 1 GiB-os tesztfájl
-törlése után ~20 s-mal állt vissza a kiinduló 105 316 155 392 B-ra). Következtetés: a ReFS a felszabadult
-(itt: már csak a régi fájlhoz tartozó) klasztereket késleltetve könyveli vissza; a csere nem foglal
-tartósan helyet.
+**Free space** (`Get-Volume E`, before → after): net −120 KiB / +61 KiB / +12 KiB — **no
+double copy**. Observation: right after the replacement the free space is temporarily ~1 GiB lower,
+and recovers within 6–20 s; the same is visible after a plain file deletion too (after deleting the 1 GiB test file
+it returned to the initial 105,316,155,392 B after ~20 s). Inference: ReFS credits back freed
+clusters (here: those belonging only to the old file) with a delay; the replacement does not occupy
+space permanently.
 
-Talált és javított furcsaságok:
-- az újranyitás utáni újraindexelés (hideg cache-en ~8 s) haladásjelzője eltakarta a „Mentve
-  reflinkkel …” üzenetet → indexelés közben az üzenet is látszik (az elemszám helyén), és a számok
-  kerültek előre („Reflink: 273 ms · 8,1 KiB írás · …”);
-- ReFS-specifikus hiba (igazítás, `SetEndOfFile`-sorrend, Dev Drive-szűrő) **nem** jött elő: a
-  `.jvnew` hossza a klónok előtt be van állítva (`set_len`), minden klón-cél klaszterhatáros, a
-  részklaszteres farok fizikailag másolódik.
+Quirks found and fixed:
+- the progress indicator of the reindexing after reopen (~8 s on a cold cache) covered the „Mentve
+  reflinkkel …” ("Saved with reflink …") message → the message is now visible during indexing too (in place of the element count), and the numbers
+  moved to the front („Reflink: 273 ms · 8,1 KiB írás · …”);
+- no ReFS-specific bug (alignment, `SetEndOfFile` ordering, Dev Drive filter) **showed up**: the
+  `.jvnew` length is set before the clones (`set_len`), every clone target is cluster-aligned, the
+  partial-cluster tail is copied physically.
 
-### 18.2 Egyfájlos, telepítés nélküli buildek
+### 18.2 Single-file, install-free builds
 
-**Windows (kész, mérve).** `.cargo/config.toml`: `+crt-static` (x86_64 és aarch64 MSVC). A
-`tools/pe_imports.py` (függőség nélküli PE-import-olvasó, a CI is futtatja) szerint:
-- előtte: 29 DLL, köztük `VCRUNTIME140.dll` és 6 db `api-ms-win-crt-*` (UCRT);
-- utána: 22 DLL, **csak a Windows részei** (kernel32, user32, gdi32, opengl32, dwrite, combase,
-  uiautomationcore, …); `VCRUNTIME` / `api-ms-win-crt-*` nincs.
-- Méret: 9 149 440 → **9 324 544 B** (+171 KiB).
-- Próba: egyetlen `jsonviewer.exe` egy üres mappában, `PATH=C:\Windows\System32;C:\Windows` mellett,
-  `--measure` / `--search` / `--screenshot`: fut, első sorok 4 ms, keresés + ugrás rendben.
-- Teljesítmény: A/B (ugyanaz a kód `-crt-static`-kal, felváltva mérve) — index 1 GiB JSON
-  562–569 vs 569–574 ms, NDJSON 467–492 vs 464–475 ms, 5 GiB 2 501–2 524 vs 2 555–2 641 ms,
-  keresés azonos: **nincs mérhető különbség** (a futások közti szóráson belül).
+**Windows (done, measured).** `.cargo/config.toml`: `+crt-static` (x86_64 and aarch64 MSVC). According to
+`tools/pe_imports.py` (dependency-free PE import reader, also run by CI):
+- before: 29 DLLs, including `VCRUNTIME140.dll` and 6 `api-ms-win-crt-*` (UCRT);
+- after: 22 DLLs, **only parts of Windows** (kernel32, user32, gdi32, opengl32, dwrite, combase,
+  uiautomationcore, …); no `VCRUNTIME` / `api-ms-win-crt-*`.
+- Size: 9,149,440 → **9,324,544 B** (+171 KiB).
+- Trial: a single `jsonviewer.exe` in an empty folder, with `PATH=C:\Windows\System32;C:\Windows`,
+  `--measure` / `--search` / `--screenshot`: runs, first rows 4 ms, search + jump fine.
+- Performance: A/B (same code with `-crt-static`, measured alternately) — index 1 GiB JSON
+  562–569 vs 569–574 ms, NDJSON 467–492 vs 464–475 ms, 5 GiB 2,501–2,524 vs 2,555–2,641 ms,
+  search identical: **no measurable difference** (within run-to-run variance).
 
-**Linux és macOS (keresztellenőrizve, nem linkelve).** A `x86_64-unknown-linux-gnu` és az
-`aarch64-apple-darwin` target telepítve; mindkettőre `cargo check --workspace --all-targets` és
-`cargo clippy --workspace --all-targets -- -D warnings` **tiszta**. Egyetlen lelet volt: a `guard.rs`
-teszt-modulja Unixon üres maradt (nem használt import) → a modul `#[cfg(all(test, windows))]`.
-A criterion dev-függősége (`alloca`) C-fordítót kér a build scriptben; Windowsról a telepített LLVM
-`clang` a keresztfordító (`CC_<target>=clang`, `AR_<target>=llvm-ar` — csak lokálisan, a CI natív
-fordítót használ). Linkelés / futtatás nincs (ahhoz a célrendszer libc-je / SDK-ja kellene) — azt a
-CI végzi. Amit ellenőriztem:
-- minden `windows-sys` / `std::os::windows` használat `#[cfg(windows)]` mögött van, mindegyiknek van
-  `#[cfg(unix)]` / `#[cfg(not(windows))]` párja (pozicionált I/O, fájlazonosító, zár, meghajtó-típus,
-  szabad hely, reflink-próba → `None`); a `windows-sys` csak `cfg(windows)` függőség;
-- az `rfd` explicit `default-features = false, features = ["xdg-portal", "wayland"]` — Linuxon
-  XDG-portál (D-Bus, tiszta Rust), **GTK nélkül**;
-- az eframe `x11` / `wayland` / `glow` ága a rendszerkönyvtárakat (libxkbcommon, libwayland,
-  libX11 / xcb, libEGL / libGL) futásidőben `dlopen`-nel tölti — a bináris link-időben csak a
-  glibc-től függ (következtetés a függőségek feature-jeiből; a CI `ldd`-vel ellenőrzi);
-- az élő reflink-tesztek és a megosztási hibára váró teszt `#[cfg(windows)]`.
+**Linux and macOS (cross-checked, not linked).** The `x86_64-unknown-linux-gnu` and
+`aarch64-apple-darwin` targets are installed; for both, `cargo check --workspace --all-targets` and
+`cargo clippy --workspace --all-targets -- -D warnings` are **clean**. There was a single finding: the test module of
+`guard.rs` stayed empty on Unix (unused import) → the module is `#[cfg(all(test, windows))]`.
+The criterion dev dependency (`alloca`) wants a C compiler in its build script; from Windows the installed LLVM
+`clang` is the cross compiler (`CC_<target>=clang`, `AR_<target>=llvm-ar` — only locally, CI uses a native
+compiler). No linking / running (that would need the target system's libc / SDK) — CI
+does that. What I checked:
+- every `windows-sys` / `std::os::windows` use is behind `#[cfg(windows)]`, and each has a
+  `#[cfg(unix)]` / `#[cfg(not(windows))]` counterpart (positioned I/O, file identifier, lock, drive type,
+  free space, reflink probe → `None`); `windows-sys` is a `cfg(windows)`-only dependency;
+- `rfd` is explicitly `default-features = false, features = ["xdg-portal", "wayland"]` — on Linux
+  XDG portal (D-Bus, pure Rust), **without GTK**;
+- eframe's `x11` / `wayland` / `glow` path loads the system libraries (libxkbcommon, libwayland,
+  libX11 / xcb, libEGL / libGL) at runtime with `dlopen` — at link time the binary depends only on
+  glibc (inference from the dependencies' features; CI checks with `ldd`);
+- the live reflink tests and the test that waits on a sharing error are `#[cfg(windows)]`.
 
-`.github/workflows/release.yml` (tag `v*` vagy kézi indítás): teszt + clippy mindhárom OS-en, utána
-- **Windows:** `jsonviewer-windows-x86_64.exe` (`+crt-static`, import-tábla ellenőrzéssel);
-- **Linux:** `ubuntu-22.04`-en fordított `jsonviewer-linux-x86_64` (glibc ≥ 2.35; a log kiírja az
-  `ldd`-t és a legmagasabb igényelt `GLIBC_` szimbólumot) + **AppImage** (`packaging/linux`,
+`.github/workflows/release.yml` (tag `v*` or manual trigger): test + clippy on all three OSes, then
+- **Windows:** `jsonviewer-windows-x86_64.exe` (`+crt-static`, with import-table check);
+- **Linux:** `jsonviewer-linux-x86_64` built on `ubuntu-22.04` (glibc ≥ 2.35; the log prints the
+  `ldd` output and the highest required `GLIBC_` symbol) + **AppImage** (`packaging/linux`,
   `packaging/jsonviewer.png`, `appimagetool` continuous);
-- **macOS:** a CI-ból kivéve (a hosztolt macOS-runnerre 10+ percet kellett várni); helyben, saját Macen
-  `packaging/macos/build-universal.sh`: `aarch64` + `x86_64` → `lipo` **Universal** bináris és `.app`
-  (zip), ad-hoc aláírással
+- **macOS:** removed from CI (the hosted macOS runner took 10+ minutes to become available); locally, on your own Mac,
+  `packaging/macos/build-universal.sh`: `aarch64` + `x86_64` → `lipo` **Universal** binary and `.app`
+  (zip), with ad-hoc signing
   (`MACOSX_DEPLOYMENT_TARGET=11.0`, bundle ID `io.github.jsonviewer.app`);
-- tagnél GitHub Release a fájlokkal.
+- on a tag, a GitHub Release with the files.
 
-A workflow-t még nem futtattam. Az action-verziók a GitHub API `releases/latest` szerint (2026-12-01):
-`checkout@v7` (v7.0.1), `upload-artifact@v7` (v7.0.2), `download-artifact@v8` (v8.0.2; a hash-eltérés
-már hibát ad), `action-gh-release@v3` (v3.0.5, Node 24). Runnerek az `actions/runner-images` README
-szerint: `macos-14` már nincs (a macOS-job azóta kikerült a CI-ból), `ubuntu-22.04`
-még elérhető, de a GA-képek száma legfeljebb kettő, így a kivezetése várható.
+I have not run the workflow yet. Action versions per the GitHub API `releases/latest` (2026-12-01):
+`checkout@v7` (v7.0.1), `upload-artifact@v7` (v7.0.2), `download-artifact@v8` (v8.0.2; a hash mismatch
+now fails), `action-gh-release@v3` (v3.0.5, Node 24). Runners per the `actions/runner-images` README:
+`macos-14` is gone (the macOS job has since been removed from CI), `ubuntu-22.04`
+is still available, but there are at most two GA images, so its retirement is expected.
 
-**A hordozhatóság valós korlátai:**
+**Real limits of portability:**
 
-| Platform | Ami egyfájlos | Ami nem az / korlát |
+| Platform | What is single-file | What is not / limitation |
 |---|---|---|
-| Windows 10+ | a teljes program egy `.exe`, statikus CRT | OpenGL 2+ illesztő kell (`opengl32.dll` a rendszer része; RDP / VM alatt a szoftveres GL lassú lehet); SmartScreen figyelmeztet aláíratlan exe-re |
-| Linux | egy ELF, link-időben csak glibc | **glibc ≥ a build-gépé** (22.04 → 2.35; musl-lel teljesen statikus lehetne, de az OpenGL / X11 / Wayland `dlopen` musl alatt nem működik); futásidőben kell X11 vagy Wayland, libxkbcommon, libEGL / libGL (minden asztali disztróban ott van); a fájl-dialógushoz egy XDG-portál szolgáltatás (`xdg-desktop-portal`) |
-| macOS 11+ | Universal bináris / `.app` | csak rendszer-frameworkök (AppKit, OpenGL — utóbbi elavult, de működik); **Gatekeeper**: ad-hoc aláírással a letöltött app karanténba kerül (jobb klikk → Megnyitás, vagy `xattr -d com.apple.quarantine`); zökkenőmentes indításhoz Developer ID-aláírás + notarizálás kell |
+| Windows 10+ | the whole program is one `.exe`, static CRT | needs an OpenGL 2+ driver (`opengl32.dll` is part of the system; under RDP / VM software GL can be slow); SmartScreen warns about an unsigned exe |
+| Linux | one ELF, only glibc at link time | **glibc ≥ that of the build machine** (22.04 → 2.35; with musl it could be fully static, but the OpenGL / X11 / Wayland `dlopen` does not work under musl); at runtime needs X11 or Wayland, libxkbcommon, libEGL / libGL (present in every desktop distro); the file dialog needs an XDG portal service (`xdg-desktop-portal`) |
+| macOS 11+ | Universal binary / `.app` | only system frameworks (AppKit, OpenGL — the latter deprecated but working); **Gatekeeper**: with ad-hoc signing the downloaded app is quarantined (right-click → Open, or `xattr -d com.apple.quarantine`); a smooth launch needs Developer ID signing + notarization |

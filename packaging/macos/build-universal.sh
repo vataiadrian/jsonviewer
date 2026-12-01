@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# macOS Universal (Apple Silicon + Intel) bináris és .app — helyi build saját Macen.
-# (A CI-ból kivettük: a hosztolt macOS-runnerre sokat kellett várni.)
+# macOS Universal (Apple Silicon + Intel) binary and .app — local build on your own Mac.
+# (Removed from CI: hosted macOS runners meant long queue waits.)
 #
-# Előfeltétel: Xcode Command Line Tools, rustup. Futtatás a repó gyökeréből:
+# Prerequisites: Xcode Command Line Tools, rustup. Run from the repo root:
 #   ./packaging/macos/build-universal.sh
-# Eredmény: dist/jsonviewer-macos-universal, dist/jsonviewer-macos-universal.app.zip
+# Output: dist/jsonviewer-macos-universal, dist/jsonviewer-macos-universal.app.zip
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -28,9 +28,9 @@ rm -rf dist/jsonviewer.app
 mkdir -p "$APP/MacOS" "$APP/Resources"
 cp dist/jsonviewer-macos-universal "$APP/MacOS/jsonviewer"
 sed "s/VERSION/$VERSION/g" packaging/macos/Info.plist > "$APP/Info.plist"
-# Ad-hoc aláírás (Apple Siliconon kötelező). Más gépre vitt példánynál a Gatekeeper karanténba
-# teszi: jobb klikk → Megnyitás, vagy `xattr -d com.apple.quarantine`; zökkenőmentesen csak
-# Developer ID-aláírással + notarizálással indul.
+# Ad-hoc signature (mandatory on Apple Silicon). A copy moved to another machine gets
+# quarantined by Gatekeeper: right-click → Open, or `xattr -d com.apple.quarantine`; it launches
+# seamlessly only with a Developer ID signature + notarization.
 codesign --force --deep --sign - dist/jsonviewer.app
 codesign --force --sign - dist/jsonviewer-macos-universal
 (cd dist && rm -f jsonviewer-macos-universal.app.zip \

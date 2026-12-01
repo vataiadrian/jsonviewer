@@ -1,6 +1,6 @@
-//! Torture-tesztek: szerkezet- és tartalom-alapú szélsőséges esetek.
+//! Torture tests: structure- and content-based edge cases.
 //!
-//! Az F1–F11 hibák (ARCHITECTURE.md 12.) javítva; az egykor `#[ignore]`-olt tesztek most aktívak.
+//! Bugs F1–F11 (ARCHITECTURE.md ch. 12) are fixed; the once `#[ignore]`d tests are now active.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -59,7 +59,7 @@ fn case(name: &str) -> Case {
         .unwrap()
 }
 
-/// A top-level érték gyerekei (a JSON-gyökér egyetlen értéke alatt).
+/// Children of the top-level value (the single value under the JSON root).
 fn top_children<S: jv_core::bytes::ByteSource + ?Sized>(
     doc: &Doc<'_, S>,
 ) -> (NodeRef, u64, Vec<ChildInfo>) {
@@ -71,7 +71,7 @@ fn top_children<S: jv_core::bytes::ByteSource + ?Sized>(
     (top, n, doc.children(top, 0, n as usize))
 }
 
-// ------------------------------------------------------------------ ami most is működik
+// ------------------------------------------------------------------ what already works
 
 #[test]
 fn every_case_indexes_identically_and_never_panics() {
@@ -101,7 +101,7 @@ fn every_case_indexes_identically_and_never_panics() {
         )
         .unwrap();
         assert_eq!(par, reference, "{}: párhuzamos ≠ referencia", c.name);
-        // Navigáció és locate pánik nélkül, bármilyen bemeneten.
+        // Navigation and locate must not panic, on any input.
         let doc = Doc::new(&c.bytes, &reference, &cfg);
         let n = doc.child_count(doc.root());
         let _ = doc.children(doc.root(), 0, n.min(10_000) as usize);
@@ -150,7 +150,7 @@ fn special_keys_decode_and_search_escaped_e() {
     let cfg = cfg_for(&c);
     let skel = index(&c.bytes, &cfg);
     let doc = Doc::new(&c.bytes, &skel, &cfg);
-    // `é` keresése a fájlban `é`-ként szereplő szövegre.
+    // Searching for `é` finds text stored in the file as the `\u00e9` escape.
     let hits = search(&c.bytes, "élément");
     assert_eq!(hits.len(), 1);
     assert_eq!(doc.json_path(&doc.locate(hits[0])), "$['café']");
@@ -203,7 +203,7 @@ fn ndjson_blank_lines_between_records() {
     assert_eq!(doc.json_path(&doc.locate(hit)), "$[1].cel");
 }
 
-// ------------------------------------------------------------------ ismert hibák (elvárt viselkedés)
+// ---------------------------------------------------------------- known bugs (expected behaviour)
 
 #[test]
 fn utf8_bom_is_ignored() {
@@ -302,7 +302,8 @@ fn every_case_navigates_identically_on_pread() {
         let (dm, dp) = (Doc::new(&mm, &skel, &cfg), Doc::new(&pr, &skel, &cfg));
         let n = dm.child_count(dm.root()).min(200) as usize;
         let (km, kp) = (dm.children(dm.root(), 0, n), dp.children(dp.root(), 0, n));
-        // A 16 MiB-os string-korlát pread-ben az ablakhoz igazodik: hosszú string ott „partial”.
+        // The 16 MiB string limit in pread mode follows the window: a long string is
+        // "partial" there.
         let strip = |v: Vec<ChildInfo>| {
             v.into_iter()
                 .map(|k| (k.ordinal, k.start, k.kind))

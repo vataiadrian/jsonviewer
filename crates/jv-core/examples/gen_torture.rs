@@ -1,4 +1,4 @@
-//! A torture-tesztfájlok kiírása (a UI-ban történő kézi / mérőmódos vizsgálathoz).
+//! Writes out the torture test files (for manual / measurement-mode inspection in the UI).
 //!
 //! ```text
 //! cargo run --release -p jv-core --example gen_torture -- testdata/torture

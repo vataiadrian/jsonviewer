@@ -1,11 +1,11 @@
-//! Fájlforrás a megjelenítéshez és formátum-/tartalom-felismerés.
+//! File source for display, plus format / content detection.
 //!
-//! Két mód (F11):
-//! - **mmap** (alapértelmezett): zero-copy, a navigáció a teljes fájl nézetén dolgozik.
-//! - **pread**: pozicionált olvasás kis LRU lapcache-sel (64 × 64 KiB = 4 MiB). Nem tartja
-//!   mappelve a fájlt, így más folyamat csonkíthatja / törölheti (Windowson a mmap ezt tiltja,
-//!   Unixon a csonkítás SIGBUS-t okozna), és hálózati meghajtón is megbízható. Automatikus
-//!   fallback, ha a map nem sikerül; kézzel: `--no-mmap` / UI-opció.
+//! Two modes (F11):
+//! - **mmap** (default): zero-copy; navigation works on a view of the whole file.
+//! - **pread**: positioned reads with a small LRU page cache (64 × 64 KiB = 4 MiB). Does not
+//!   keep the file mapped, so another process can truncate / delete it (on Windows mmap forbids
+//!   this, on Unix truncation would cause SIGBUS), and it is reliable on network drives.
+//!   Automatic fallback if mapping fails; manually: `--no-mmap` / UI option.
 
 use crate::bytes::{ByteSource, Bytes, Win};
 use crate::config::Format;
@@ -25,7 +25,7 @@ pub enum Mode {
     Pread,
 }
 
-/// pread-lap mérete és a cache-ben tartott lapok száma.
+/// pread page size and the number of pages kept in the cache.
 pub const PAGE: usize = 64 * 1024;
 pub const CACHE_PAGES: usize = 64;
 
@@ -65,7 +65,7 @@ fn read_at(file: &File, buf: &mut [u8], off: u64) -> std::io::Result<usize> {
     }
 }
 
-/// `buf` feltöltése az `off` pozíciótól; visszaadja a ténylegesen olvasott bájtok számát.
+/// Fills `buf` from position `off`; returns the number of bytes actually read.
 fn read_full_at(file: &File, buf: &mut [u8], off: u64) -> usize {
     let mut filled = 0;
     while filled < buf.len() {
@@ -126,7 +126,7 @@ impl PreadFile {
                 .unwrap_or(usize::MAX)
                 .min(page.len().saturating_sub(in_page));
             if take == 0 {
-                break; // rövidebb olvasás (pl. a fájl közben rövidült): csonka ablak, nem pánik
+                break; // short read (e.g. the file shrank meanwhile): truncated window, no panic
             }
             out.extend_from_slice(page.get(in_page..in_page + take).unwrap_or(&[]));
             pos += take as u64;
@@ -136,7 +136,8 @@ impl PreadFile {
 }
 
 impl Source {
-    /// Megnyitás a kért módban. mmap-hiba esetén automatikusan pread (lásd [`Self::fallback_reason`]).
+    /// Opens in the requested mode. On mmap failure, falls back to pread automatically
+    /// (see [`Self::fallback_reason`]).
     pub fn open(path: &Path, mode: Mode) -> Result<Self, CoreError> {
         let file = File::open(path)?;
         let len = file.metadata()?.len();
@@ -163,9 +164,9 @@ impl Source {
         };
         match mode {
             Mode::Pread => Ok(pread(file, None)),
-            // SAFETY: a map csak olvasható. Ismert korlát: ha egy MÁSIK folyamat csonkítja a fájlt,
-            // Unixon a levágott lapok olvasása SIGBUS-t okoz (Windows a csonkítást tiltja, amíg
-            // mappelve van) — ezért van a pread mód. Ez a crate egyetlen ilyen `unsafe`-je.
+            // SAFETY: the map is read-only. Known limitation: if ANOTHER process truncates the
+            // file, reading the cut-off pages causes SIGBUS on Unix (Windows forbids truncation
+            // while mapped) — hence the pread mode. This is the crate's only such `unsafe`.
             Mode::Mmap => match unsafe { Mmap::map(&file) } {
                 Ok(map) => Ok(Self {
                     inner: Inner::Mapped(map),
@@ -180,7 +181,7 @@ impl Source {
         }
     }
 
-    /// Üres forrás (helyőrző, amíg a valódit E2-ben a saját írás idejére leválasztjuk).
+    /// Empty source (placeholder while the real one is detached for our own write in E2).
     pub fn empty() -> Self {
         Self {
             inner: Inner::Empty,
@@ -189,9 +190,10 @@ impl Source {
         }
     }
 
-    /// A forrás felbontása: a leképezés (ha van) `Send`-ként visszaadva, hogy egy másik szálon
-    /// lehessen eldobni — az unmap nagy rezidens lapszámnál több tíz ms is lehet (E2: a saját
-    /// írás előtt KÖTELEZŐ, mert élő mmap-szelet alatt a fájl módosítása Rust-szinten UB).
+    /// Decomposes the source: the mapping (if any) is returned as `Send` so it can be dropped
+    /// on another thread — unmapping can take tens of ms with many resident pages (E2: MANDATORY
+    /// before our own write, since modifying the file under a live mmap slice is UB at the Rust
+    /// level).
     pub fn into_unmap(self) -> Option<Box<dyn Send>> {
         match self.inner {
             Inner::Mapped(m) => Some(Box::new(m)),
@@ -218,7 +220,7 @@ impl Source {
         self.fallback_reason.as_deref()
     }
 
-    /// A teljes fájl szelete, ha mmap-elt (pread módban `None`).
+    /// Slice of the whole file if mmapped (`None` in pread mode).
     pub fn mapped_bytes(&self) -> Option<&[u8]> {
         match &self.inner {
             Inner::Mapped(m) => Some(m),
@@ -227,7 +229,7 @@ impl Source {
         }
     }
 
-    /// `[a, b)` bájtjai (mmap: kölcsönzött, pread: olvasott).
+    /// Bytes of `[a, b)` (mmap: borrowed, pread: read).
     pub fn read_range(&self, a: u64, b: u64) -> Cow<'_, [u8]> {
         let b = b.min(self.len);
         let (Ok(s), Ok(e)) = (usize::try_from(a), usize::try_from(b)) else {
@@ -245,7 +247,8 @@ impl Source {
         }
     }
 
-    /// `[a, b)` kiírása darabonként (nagy részfa mentése pread módban sem tölti be egyben).
+    /// Writes `[a, b)` piece by piece (saving a large subtree does not load it at once, even in
+    /// pread mode).
     pub fn copy_range_to(&self, a: u64, b: u64, w: &mut impl Write) -> std::io::Result<()> {
         const STEP: u64 = 8 * 1024 * 1024;
         let mut pos = a;
@@ -257,7 +260,7 @@ impl Source {
         Ok(())
     }
 
-    /// pread-cache találatok / hiányok (diagnosztika).
+    /// pread cache hits / misses (diagnostics).
     pub fn cache_stats(&self) -> Option<(u64, u64)> {
         match &self.inner {
             Inner::Pread(p) => {
@@ -287,14 +290,14 @@ impl ByteSource for Source {
     }
 }
 
-/// A fájl tartalma az első bájtok alapján (F2). Csak a megadott előtagot nézi (≤ 8 KiB).
+/// File content kind based on the first bytes (F2). Only looks at the given prefix (≤ 8 KiB).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Content {
-    /// UTF-8 / ASCII szöveg (UTF-8 BOM-mal vagy anélkül).
+    /// UTF-8 / ASCII text (with or without a UTF-8 BOM).
     Text,
     Utf16Le,
     Utf16Be,
-    /// NUL-bájtok vagy sok vezérlőkarakter: nem szöveg.
+    /// NUL bytes or many control characters: not text.
     Binary,
 }
 
@@ -318,7 +321,7 @@ pub fn sniff_content(prefix: &[u8]) -> Content {
             Content::Text
         };
     }
-    // BOM nélküli UTF-16: a NUL-ok szinte mind páros vagy páratlan pozíción vannak.
+    // UTF-16 without BOM: the NULs are almost all at even or almost all at odd positions.
     let even = p.iter().step_by(2).filter(|&&b| b == 0).count();
     let odd = nul - even;
     let half = p.len() / 2;
@@ -330,7 +333,7 @@ pub fn sniff_content(prefix: &[u8]) -> Content {
         Content::Binary
     }
 }
-/// NDJSON-felismerés: kiterjesztés, különben az első érték után sorvég + újabb érték.
+/// NDJSON detection: by extension, otherwise a line end + another value after the first value.
 pub fn detect_format(prefix: &[u8], extension: Option<&str>) -> Format {
     if let Some(ext) = extension {
         let ext = ext.to_ascii_lowercase();
@@ -338,7 +341,7 @@ pub fn detect_format(prefix: &[u8], extension: Option<&str>) -> Format {
             return Format::Ndjson;
         }
     }
-    // UTF-8 BOM átugrása (F1).
+    // Skip the UTF-8 BOM (F1).
     let prefix = prefix
         .strip_prefix(&crate::index::BOM[..])
         .unwrap_or(prefix);
@@ -433,7 +436,7 @@ mod tests {
             );
             assert_eq!(b.file_len(), data.len() as u64);
         }
-        // 70+ lap végigolvasása: a cache nem nő 64 lap fölé, a második olvasás találat.
+        // Read through 70+ pages: the cache doesn't grow beyond 64 pages; the second read hits.
         let _ = src.window(0, data.len());
         let (h0, m0) = src.cache_stats().unwrap();
         let _ = src.window((data.len() - PAGE) as u64, 16);

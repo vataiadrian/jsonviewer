@@ -3,13 +3,13 @@
 **/*.rs.bk
 *.pdb
 
-# Criterion / profilozás
+# Criterion / profiling
 /criterion/
 perf.data*
 *.profraw
 flamegraph.svg
 
-# Tesztadatok (nagy generált fájlok ne kerüljenek a repóba)
+# Test data (large generated files must not end up in the repo)
 /testdata/*
 !/testdata/measure.ps1
 !/testdata/tiny.json
@@ -24,5 +24,5 @@ flamegraph.svg
 .DS_Store
 Thumbs.db
 
-# Claude Code helyi beállítások
+# Claude Code local settings
 .claude/settings.local.json

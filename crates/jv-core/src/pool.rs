@@ -1,12 +1,12 @@
-//! Saját worker-pool az indexeléshez és a kereséshez: `n − 1` szál, hogy a UI-szálnak mindig
-//! maradjon egy szabad logikai mag (a 4. fázisban a teljesen leterhelt globális rayon-pool
-//! mérhetően lassította az első képkockákat).
+//! Dedicated worker pool for indexing and search: `n − 1` threads, so the UI thread always
+//! keeps a free logical core (in phase 4 the fully saturated global rayon pool measurably
+//! slowed down the first frames).
 
 use std::sync::OnceLock;
 
 static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
 
-/// A worker-szálak száma (legalább 1).
+/// Number of worker threads (at least 1).
 pub fn worker_threads() -> usize {
     std::thread::available_parallelism()
         .map_or(4, |n| n.get())
@@ -25,7 +25,7 @@ fn pool() -> Option<&'static rayon::ThreadPool> {
     .as_ref()
 }
 
-/// Feladat indítása a worker-poolon (ha a pool nem jött létre, a globális rayon-poolon).
+/// Spawns a task on the worker pool (on the global rayon pool if the pool was not created).
 pub fn spawn(f: impl FnOnce() + Send + 'static) {
     match pool() {
         Some(p) => p.spawn(f),
@@ -33,7 +33,7 @@ pub fn spawn(f: impl FnOnce() + Send + 'static) {
     }
 }
 
-/// Párhuzamos iterátorok futtatása a worker-poolon.
+/// Runs parallel iterators on the worker pool.
 pub fn install<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     match pool() {
         Some(p) => p.install(f),

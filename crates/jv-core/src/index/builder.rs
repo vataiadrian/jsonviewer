@@ -1,5 +1,5 @@
-//! Stage 2: token-állapotgép → skeleton. Szekvenciális, de bájtok helyett tokeneken fut
-//! (tipikusan 6–10× kevesebb elem), és nyelvtani hibákat is rögzít helyreállítással.
+//! Stage 2: token state machine → skeleton. Sequential, but runs on tokens instead of bytes
+//! (typically 6–10× fewer items), and also records grammar errors with recovery.
 
 use super::skeleton::{
     BigContainer, Checkpoint, ContainerKind, ContainerUpdate, LineMark, OPEN_END, Skeleton,
@@ -28,7 +28,7 @@ pub(super) struct Frame {
     pub(super) child_count: u64,
     pub(super) first_child: Option<u64>,
     pub(super) last_ckpt: u64,
-    /// Előléptetés előtti checkpointok (ordinal > 0). Csak > C span-ű konténernél allokál.
+    /// Checkpoints before promotion (ordinal > 0). Only allocates for containers with span > C.
     pub(super) ckpts: Vec<Checkpoint>,
     pub(super) skel: Option<u32>,
 }
@@ -53,7 +53,7 @@ impl Frame {
     }
 }
 
-/// Sorszám-tábla adatai egy chunkra: `\n` darabszám a chunk elejétől minden stride-határig.
+/// Line table data for a chunk: `\n` count from the chunk start to every stride boundary.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LineCounts {
     pub at_boundaries: Vec<u64>,
@@ -61,7 +61,8 @@ pub struct LineCounts {
 }
 
 impl LineCounts {
-    /// `base`: a chunk abszolút kezdete. Határ: `k * stride`, ahol `base < határ <= base + len`.
+    /// `base`: absolute start of the chunk. Boundary: `k * stride`, where
+    /// `base < boundary <= base + len`.
     pub fn compute(chunk: &[u8], base: u64, stride: u64, out: &mut LineCounts) {
         out.at_boundaries.clear();
         out.total = 0;
@@ -94,7 +95,7 @@ pub struct Builder {
     big_threshold: u64,
     checkpoint_gap: u64,
     max_errors: usize,
-    /// Hibatárolási korlát alapja: a chunk-lokális builder szegmensenként max_errors-t tárol.
+    /// Basis of the error storage limit: the chunk-local builder stores max_errors per segment.
     pub(super) error_floor: usize,
     ndjson: bool,
     pub(super) skel: Skeleton,
@@ -102,7 +103,7 @@ pub struct Builder {
     pub(super) promoted: usize,
     pub(super) last_string_start: Option<u64>,
     newlines_before: u64,
-    // publikálási vízjelek a deltákhoz
+    // publication watermarks for deltas
     pub_containers: usize,
     pub_ckpts: Vec<usize>,
     pub_errors: usize,
@@ -156,7 +157,7 @@ impl Builder {
         self.skel.file_len = len;
     }
 
-    /// Egy Pass B-n átesett chunk tokenjeinek feldolgozása (sorrendben kell hívni).
+    /// Processes the tokens of a chunk that went through Pass B (must be called in order).
     pub fn feed_chunk(&mut self, bytes: &[u8], base: u64, toks: &ChunkTokens, lines: &LineCounts) {
         let mut resets = toks.string_resets.iter().peekable();
         for &p in &toks.positions {
@@ -179,7 +180,7 @@ impl Builder {
         self.newlines_before += lines.total;
     }
 
-    /// Egyetlen token (abszolút pozíció, bájt, NDJSON string-reset jelző).
+    /// A single token (absolute position, byte, NDJSON string-reset flag).
     pub(crate) fn token(&mut self, pos: u64, b: u8, string_reset: bool) {
         self.promote(pos);
         match tok_kind(b) {
@@ -240,7 +241,8 @@ impl Builder {
         }
     }
 
-    /// A stack alján lévő, T-t már elérő konténerek előléptetése (szülő mindig a gyerek előtt).
+    /// Promotes containers at the bottom of the stack that have reached T (parent always
+    /// before child).
     pub(super) fn promote(&mut self, pos: u64) {
         while let Some(f) = self.stack.get(self.promoted) {
             if pos + 1 - f.start < self.big_threshold {
@@ -374,7 +376,7 @@ impl Builder {
             self.pop(pos + 1, false);
             return;
         }
-        // Nem egyező zárójel: ha mélyebben van illeszkedő, addig zárunk; különben eldobjuk.
+        // Mismatched bracket: if a matching one is deeper, close up to it; otherwise drop it.
         let matching = self
             .stack
             .iter()
@@ -433,7 +435,7 @@ impl Builder {
         self.set_expect(Expect::Value);
     }
 
-    /// Fájlvég: lezáratlan string / konténerek → hiba, a konténerek csonkaként zárulnak.
+    /// End of file: unclosed string / containers → error; containers close as truncated.
     pub fn finish(&mut self, exit: ScanState) {
         let len = self.skel.file_len;
         if exit.in_string {
@@ -441,7 +443,8 @@ impl Builder {
             self.error(at, ErrorKind::UnterminatedString);
         }
         if self.stack.len() > 1 {
-            // A fájlvégig nyitott konténer span-je len - start: ha ez >= T, a skeletonba kerül.
+            // A container open until EOF has span len - start: if that is >= T, it goes into
+            // the skeleton.
             self.promote(len.saturating_sub(1));
             self.error(len, ErrorKind::UnexpectedEof);
             while self.stack.len() > 1 {
@@ -460,7 +463,7 @@ impl Builder {
         self.skel.complete = true;
     }
 
-    /// Az utolsó hívás óta történt változások.
+    /// Changes since the last call.
     pub fn take_delta(&mut self) -> SkeletonDelta {
         let published = self.pub_containers;
         let new_containers = self

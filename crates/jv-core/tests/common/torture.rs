@@ -1,19 +1,19 @@
-//! Szerkezet- és tartalom-alapú szélsőséges tesztesetek („torture”).
-//! Közös: a `tests/torture.rs` és az `examples/gen_torture.rs` is ezt használja.
+//! Structure- and content-based edge-case inputs ("torture").
+//! Shared by `tests/torture.rs` and `examples/gen_torture.rs`.
 #![allow(dead_code)]
 
 pub struct Case {
-    /// Rövid azonosító (fájlnév alapja).
+    /// Short identifier (file name stem).
     pub name: &'static str,
     pub ext: &'static str,
     pub bytes: Vec<u8>,
-    /// Keresendő szöveg (UI-ban erre ugrik a mérőmód), ha van.
+    /// Text to search for (the UI's measurement mode jumps to it), if any.
     pub needle: Option<String>,
-    /// Mit vizsgál.
+    /// What the case exercises.
     pub about: &'static str,
 }
 
-/// Determinisztikus xorshift64* — nincs `rand` függőség.
+/// Deterministic xorshift64* — no `rand` dependency.
 pub struct Rng(u64);
 impl Rng {
     pub fn new(seed: u64) -> Self {
@@ -31,7 +31,8 @@ impl Rng {
 
 const MIB: usize = 1024 * 1024;
 
-/// 1. 1+ MiB összefüggő whitespace elemek, kulcs és érték, valamint NDJSON-sorok között.
+/// Case 1: 1+ MiB of contiguous whitespace between elements, between key and value, and
+/// between NDJSON lines.
 pub fn whitespace(ws: usize) -> Vec<u8> {
     let pad = |n: usize| -> String {
         let mut s = String::with_capacity(n);
@@ -61,7 +62,7 @@ pub fn whitespace_ndjson(ws: usize) -> Vec<u8> {
     s.into_bytes()
 }
 
-/// 2. Nagyon hosszú kulcs és nagyon hosszú string, a közepén a keresett szóval.
+/// Case 2: Very long key and very long string, with the search word in the middle.
 pub fn long_key_and_string(key_len: usize, str_len: usize) -> Vec<u8> {
     let mut s = String::with_capacity(key_len + str_len + 256);
     s.push_str("{\"rovid\":0,\"");
@@ -81,7 +82,7 @@ pub fn long_key_and_string(key_len: usize, str_len: usize) -> Vec<u8> {
     s.into_bytes()
 }
 
-/// 3. `depth` szint mély beágyazás, minden szinten testvérekkel; a legmélyén a cél.
+/// Case 3: `depth`-level deep nesting with siblings on every level; the target at the bottom.
 pub fn deep(depth: usize) -> Vec<u8> {
     let mut s = String::new();
     for d in 0..depth {
@@ -102,7 +103,7 @@ pub fn deep(depth: usize) -> Vec<u8> {
     s.into_bytes()
 }
 
-/// 4a. Véletlen bájtok.
+/// 4a. Random bytes.
 pub fn random_bytes(len: usize, seed: u64) -> Vec<u8> {
     let mut r = Rng::new(seed);
     let mut v = Vec::with_capacity(len + 8);
@@ -115,7 +116,7 @@ pub fn random_bytes(len: usize, seed: u64) -> Vec<u8> {
 
 const SAMPLE: &str = "{\"név\": \"érték\", \"n\": [1, 2, 3], \"ok\": true}";
 
-/// 4b. UTF-16LE (BOM-mal).
+/// 4b. UTF-16LE (with BOM).
 pub fn utf16le() -> Vec<u8> {
     let mut v = vec![0xFF, 0xFE];
     for u in SAMPLE.encode_utf16() {
@@ -124,14 +125,14 @@ pub fn utf16le() -> Vec<u8> {
     v
 }
 
-/// 4c. UTF-8 BOM-mal (Windows-os eszközök gyakran így mentenek).
+/// 4c. UTF-8 with BOM (Windows tools often save it this way).
 pub fn utf8_bom() -> Vec<u8> {
     let mut v = vec![0xEF, 0xBB, 0xBF];
     v.extend_from_slice(SAMPLE.as_bytes());
     v
 }
 
-/// 5. Speciális kulcsok: escape-ek, Zalgo, RTL, `é`, emoji, vezérlőkarakter, üres kulcs...
+/// Case 5: Special keys: escapes, Zalgo, RTL, `é`, emoji, control characters, empty key...
 pub fn special_keys() -> Vec<u8> {
     let mut r = Rng::new(7);
     let mut zalgo = String::new();
@@ -180,7 +181,7 @@ pub fn special_keys() -> Vec<u8> {
     s.into_bytes()
 }
 
-/// 6. Csonkolt fájl: egy string közepén vágva.
+/// Case 6: Truncated file: cut in the middle of a string.
 pub fn truncated() -> Vec<u8> {
     let mut s = String::from("{\"items\":[");
     for i in 0..20_000 {
@@ -196,7 +197,7 @@ pub fn truncated() -> Vec<u8> {
     s.into_bytes()
 }
 
-/// Az összes eset. `big = false`: kisebb méretek (gyors debug tesztekhez).
+/// All cases. `big = false`: smaller sizes (for fast debug tests).
 pub fn cases(big: bool) -> Vec<Case> {
     let (ws, key, string) = if big {
         (MIB + MIB / 2, 400 * 1024, 50 * MIB)

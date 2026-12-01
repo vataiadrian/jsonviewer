@@ -1,23 +1,26 @@
-//! Virtualizált sor-modell: csak a KINYITOTT csomópontokat tárolja (felhasználó-arányos memória).
+//! Virtualized row model: stores only the EXPANDED nodes (memory proportional to user
+//! actions).
 //!
-//! Sorok: a virtuális gyökér gyerekei (mélység 0), alattuk a kinyitott konténerek gyerekei
-//! pre-order sorrendben. Záró zárójel-sor nincs. Egy sor azonosítója az ordinal-útvonal.
+//! Rows: children of the virtual root (depth 0), followed by the children of expanded
+//! containers in pre-order. There are no closing-bracket rows. A row is identified by its
+//! ordinal path.
 //!
-//! `row → path`: szintenként bináris keresés a kinyitott gyerekek prefix-összegein, O(mélység × log E).
-//! Minden mutáció iteratív (a mély láncok nem okoznak stack overflow-t).
+//! `row → path`: per-level binary search over prefix sums of the expanded children,
+//! O(depth × log E). Every mutation is iterative (deep chains cause no stack overflow).
 
 #[derive(Debug, Default)]
 struct Exp {
     child_count: u64,
-    /// Kinyitott gyerekek, ordinal szerint rendezve.
+    /// Expanded children, sorted by ordinal.
     kids: Vec<(u64, Exp)>,
-    /// `prefix[i]` = a `kids[..i]` részfáinak látható sorszáma összesen.
+    /// `prefix[i]` = total visible row count of the subtrees of `kids[..i]`.
     prefix: Vec<u64>,
-    /// Látható sorok e csomópont alatt (önmaga nélkül).
+    /// Visible rows under this node (excluding itself).
     rows: u64,
 }
 
-/// Iteratív drop: egy több tízezer szint mély kinyitott lánc rekurzív drop-ja stack overflow lenne.
+/// Iterative drop: recursively dropping an expanded chain tens of thousands of levels deep would
+/// overflow the stack.
 impl Drop for Exp {
     fn drop(&mut self) {
         let mut stack = std::mem::take(&mut self.kids);
@@ -62,7 +65,7 @@ pub struct RowModel {
 }
 
 impl RowModel {
-    /// `root_children`: a virtuális gyökér gyerekszáma (indexelés közben növekszik).
+    /// `root_children`: child count of the virtual root (grows during indexing).
     pub fn new(root_children: u64) -> Self {
         Self {
             root: Exp::leaf(root_children),
@@ -73,7 +76,7 @@ impl RowModel {
         self.root.rows
     }
 
-    /// Hány csomópont van kinyitva (a gyökér nélkül) — memória-diagnosztika és tesztek.
+    /// Number of expanded nodes (excluding the root) — memory diagnostics and tests.
     pub fn expanded_count(&self) -> usize {
         let mut n = 0;
         let mut stack = vec![&self.root];
@@ -84,9 +87,9 @@ impl RowModel {
         n
     }
 
-    /// A kinyitott csomópontok útvonalai pre-order sorrendben (szülő a gyerekei előtt), legfeljebb
-    /// `limit` darab. Bármely prefixe ős-zárt: minden visszaadott útvonal összes őse is benne van —
-    /// így sorban visszajátszva (újratöltés után) mindig kinyitható.
+    /// Paths of the expanded nodes in pre-order (parent before its children), at most `limit`.
+    /// Every prefix is ancestor-closed: all ancestors of every returned path are included — so
+    /// replaying them in order (after a reload) can always expand them.
     pub fn expanded_paths(&self, limit: usize) -> Vec<Vec<u64>> {
         let mut out = Vec::new();
         let mut stack: Vec<(Vec<u64>, &Exp)> = self
@@ -110,7 +113,7 @@ impl RowModel {
         out
     }
 
-    /// Sor → ordinal-útvonal.
+    /// Row → ordinal path.
     pub fn resolve(&self, row: u64) -> Option<Vec<u64>> {
         let mut out = Vec::new();
         let mut e = &self.root;
@@ -119,7 +122,7 @@ impl RowModel {
             if r >= e.rows {
                 return None;
             }
-            // Első kinyitott gyerek, amelynek sora > r (bináris keresés a monoton kid_row-on).
+            // First expanded child whose row is > r (binary search over the monotonic kid_row).
             let (mut lo, mut hi) = (0usize, e.kids.len());
             while lo < hi {
                 let mid = lo + (hi - lo) / 2;
@@ -151,7 +154,7 @@ impl RowModel {
         }
     }
 
-    /// Útvonal → sor. `None`, ha egy ős nincs kinyitva vagy az ordinal érvénytelen.
+    /// Path → row. `None` if an ancestor is not expanded or an ordinal is invalid.
     pub fn row_of(&self, path: &[u64]) -> Option<u64> {
         let mut e = &self.root;
         let mut total = 0u64;
@@ -191,8 +194,8 @@ impl RowModel {
         true
     }
 
-    /// Lemegy az útvonalon (hiányzó csomópontot `create(mélység)` gyerekszámával létrehoz, ha
-    /// az `Some`), alkalmazza `f`-et, majd alulról felfelé újraszámolja az összegeket.
+    /// Walks down the path (creating a missing node with the child count from `create(depth)`
+    /// if that is `Some`), applies `f`, then recomputes the sums bottom-up.
     fn walk_mut(
         &mut self,
         path: &[u64],
@@ -243,7 +246,7 @@ impl RowModel {
         ok
     }
 
-    /// Kinyit egy csomópontot (az őseinek már kinyitva kell lenniük).
+    /// Expands a node (its ancestors must already be expanded).
     pub fn expand(&mut self, path: &[u64], child_count: u64) -> bool {
         if path.is_empty() {
             return false;
@@ -252,7 +255,7 @@ impl RowModel {
         self.walk_mut(path, |d| (d == last).then_some(child_count), |_| {})
     }
 
-    /// Becsukja a csomópontot és vele a teljes kinyitott részfáját.
+    /// Collapses the node together with its entire expanded subtree.
     pub fn collapse(&mut self, path: &[u64]) -> bool {
         let Some((&last, parent)) = path.split_last() else {
             return false;
@@ -279,23 +282,23 @@ impl RowModel {
         }
     }
 
-    /// Kinyitott csomópont (vagy `[]` = gyökér) gyerekszámának frissítése (növekvő nagy konténer).
+    /// Updates the child count of an expanded node (or `[]` = root) (growing big container).
     pub fn set_count(&mut self, path: &[u64], child_count: u64) -> bool {
         self.walk_mut(
             path,
             |_| None,
             |e| {
                 e.child_count = child_count;
-                // Ha a gyerekszám csökkenne, a már nem létező kinyitott gyerekeket eldobjuk.
+                // If the child count shrinks, drop expanded children that no longer exist.
                 e.kids.retain(|(o, _)| *o < child_count);
             },
         )
     }
 
-    /// Szerkesztés (EDITING-PLAN §4): a `path` konténer `[at, at + removed)` gyerekei helyére
-    /// `inserted` új gyerek kerül. A kiesők kinyitott részfája eldobódik, a későbbi kinyitott
-    /// gyerekek ordinálisa `inserted − removed`-del csúszik. `false`, ha a konténer nincs kinyitva
-    /// (a gyökér `[]` mindig az) — ilyenkor nincs mit igazítani.
+    /// Editing (EDITING-PLAN §4): the children `[at, at + removed)` of container `path` are
+    /// replaced by `inserted` new children. Expanded subtrees of the removed ones are dropped;
+    /// ordinals of later expanded children shift by `inserted − removed`. `false` if the
+    /// container is not expanded (the root `[]` always is) — then there is nothing to adjust.
     pub fn splice_children(&mut self, path: &[u64], at: u64, removed: u64, inserted: u64) -> bool {
         if !self.is_expanded(path) {
             return false;
@@ -316,8 +319,8 @@ impl RowModel {
         )
     }
 
-    /// Ugrás egy találatra: CSAK a cél őseit nyitja ki (a célt magát nem, más ágat sem),
-    /// majd visszaadja a cél sorát. `count_of(útvonal)`: az adott konténer gyerekszáma.
+    /// Jump to a hit: expands ONLY the target's ancestors (not the target itself, nor other
+    /// branches), then returns the target's row. `count_of(path)`: that container's child count.
     pub fn reveal(&mut self, path: &[u64], mut count_of: impl FnMut(&[u64]) -> u64) -> Option<u64> {
         if let Some((_, ancestors)) = path.split_last()
             && !ancestors.is_empty()
@@ -332,9 +335,9 @@ impl RowModel {
         self.row_of(path)
     }
 
-    /// „Mindent kinyit” korlátokkal: legfeljebb `max_new` új csomópont, `max_depth` szint mélyen.
-    /// `containers_of(útvonal)`: a konténer-gyerekek (ordinal, gyerekszám) listája — a hívó felel
-    /// azért, hogy óriási konténernél ezt is korlátozza.
+    /// "Expand all" with limits: at most `max_new` new nodes, `max_depth` levels deep.
+    /// `containers_of(path)`: list of container children (ordinal, child count) — the caller is
+    /// responsible for bounding this too for huge containers.
     pub fn expand_all(
         &mut self,
         path: &[u64],
@@ -377,7 +380,7 @@ mod tests {
     use proptest::prelude::*;
     use std::collections::BTreeSet;
 
-    /// Tesztfa: minden csomópont gyerekszáma determinisztikusan az útvonalból.
+    /// Test tree: every node's child count is derived deterministically from its path.
     fn count(path: &[u64]) -> u64 {
         if path.len() >= 4 {
             return 0;
@@ -388,7 +391,7 @@ mod tests {
         h % 5
     }
 
-    /// Brute-force: látható sorok DFS-sel a kinyitott halmazból.
+    /// Brute force: visible rows via DFS over the expanded set.
     fn visible(expanded: &BTreeSet<Vec<u64>>, root_n: u64) -> Vec<Vec<u64>> {
         fn go(p: &mut Vec<u64>, n: u64, exp: &BTreeSet<Vec<u64>>, out: &mut Vec<Vec<u64>>) {
             for o in 0..n {
@@ -421,7 +424,7 @@ mod tests {
             vec![3, 0],
         ];
         assert_eq!(all, want);
-        // Korlát: a prefix is ős-zárt.
+        // Limit: the prefix is ancestor-closed as well.
         assert_eq!(m.expanded_paths(3), want[..3].to_vec());
         assert!(m.expanded_paths(0).is_empty());
     }
@@ -446,7 +449,8 @@ mod tests {
             [500, 7] => 9,
             _ => 0,
         });
-        // Csak [500] és [500,7] nyílt ki; a cél [500,7,2] nem, és más ág sem.
+        // Only [500] and [500,7] were expanded; the target [500,7,2] was not, nor any other
+        // branch.
         assert_eq!(m.expanded_count(), before + 2);
         assert!(m.is_expanded(&[500]) && m.is_expanded(&[500, 7]));
         assert!(!m.is_expanded(&[500, 7, 2]));
@@ -459,7 +463,7 @@ mod tests {
         let mut m = RowModel::new(10);
         assert!(m.set_count(&[], 1_000_000));
         assert_eq!(m.row_count(), 1_000_000);
-        // 50 000 mély lánc: iteratív mutáció, nincs stack overflow.
+        // 50,000-deep chain: iterative mutation, no stack overflow.
         let path: Vec<u64> = vec![0; 50_000];
         assert_eq!(m.reveal(&path, |_| 1), Some(49_999));
         assert_eq!(m.row_count(), 1_000_000 + 49_999);
@@ -485,15 +489,15 @@ mod tests {
             m.expand(&[1, o], 3);
         }
         m.expand(&[1, 7, 0], 2);
-        // [1] alatt a 5. törlése (removed 1) és két új beszúrása a helyére.
+        // Under [1]: delete the 5th (removed 1) and insert two new ones in its place.
         assert!(m.splice_children(&[1], 5, 1, 2));
         assert!(m.is_expanded(&[1, 2]));
         assert!(!m.is_expanded(&[1, 5]));
         assert!(m.is_expanded(&[1, 8]) && m.is_expanded(&[1, 8, 0]));
         assert!(!m.is_expanded(&[1, 7]));
-        // sorok: 4 gyökér + 11 gyerek + 3 + 3 + 2
+        // rows: 4 root + 11 children + 3 + 3 + 2
         assert_eq!(m.row_count(), 4 + 11 + 3 + 3 + 2);
-        // Gyökérszintű beszúrás és törlés.
+        // Root-level insert and delete.
         assert!(m.splice_children(&[], 0, 0, 1));
         assert!(m.is_expanded(&[2, 8, 0]));
         assert!(m.splice_children(&[], 2, 1, 0));
@@ -508,7 +512,7 @@ mod tests {
             let mut m = RowModel::new(root_n);
             let mut expanded: BTreeSet<Vec<u64>> = BTreeSet::new();
             for (path, expand) in ops {
-                // csak érvényes, látható csomópontra alkalmazzuk (mint a UI)
+                // apply only to a valid, visible node (as the UI does)
                 let valid = path.iter().enumerate().all(|(d, &o)| o < if d == 0 { root_n } else { count(&path[..d]) })
                     && (1..path.len()).all(|d| expanded.contains(&path[..d]));
                 if !valid { continue; }

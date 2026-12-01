@@ -1,12 +1,12 @@
-//! Szöveg kiolvasása a forrásból — csak a látható sorokhoz, korlátos hosszon.
+//! Reading text from the source — only for visible rows, with bounded length.
 
 use crate::bytes::Bytes;
 
-/// Egy JSON string dekódolása a nyitó idézőjeltől, legfeljebb `max_out` bájt kimenetig.
-/// Visszaad: (szöveg, csonkolva-e). Hibás escape / UTF-8 → U+FFFD, nem pánik.
+/// Decodes a JSON string starting at the opening quote, producing at most `max_out` output
+/// bytes. Returns (text, truncated?). Bad escape / UTF-8 → U+FFFD, never panics.
 ///
-/// Korlátos (F5): legfeljebb ~`max_out` bájtot olvas akkor is, ha a string 50 MB-os — korábban
-/// a záró idézőjelet a string teljes hátralévő részében kereste, minden képkockán.
+/// Bounded (F5): reads at most ~`max_out` bytes even if the string is 50 MB — previously it
+/// searched the entire remainder of the string for the closing quote, on every frame.
 pub fn decode_string<'a>(
     src: impl Into<Bytes<'a>>,
     quote_pos: u64,
@@ -23,7 +23,7 @@ pub fn decode_string<'a>(
             return (lossy_truncated(raw, max_out), true);
         }
         let Some(&b) = src.get(i) else {
-            // A nézet vége (pread-ablak) csonkolásnak számít, a fájl vége nem.
+            // End of the view (pread window) counts as truncation; end of file does not.
             let cut = (i as u64) < src.file_len();
             return (lossy_truncated(raw, max_out), cut);
         };
@@ -51,10 +51,10 @@ pub fn decode_string<'a>(
                 }
             }
             _ => {
-                // Escape nélküli futam másolása egyben — csak a még szükséges hosszon keresve.
+                // Copy an escape-free run in one go — searching only as far as still needed.
                 let want = max_out.saturating_sub(raw.len()).max(1);
                 let rest = src.range(i..i.saturating_add(want)).unwrap_or(&[]);
-                // `b` itt nem idézőjel / backslash, így a futam legalább 1 bájt.
+                // `b` is not a quote / backslash here, so the run is at least 1 byte.
                 let run = memchr::memchr2(b'"', b'\\', rest)
                     .unwrap_or(rest.len())
                     .max(1);
@@ -65,7 +65,8 @@ pub fn decode_string<'a>(
     }
 }
 
-/// `\uXXXX` (és surrogate-pár) a `\u` utáni 4 hex-jegytől. Visszaad: (karakter, felhasznált bájtok).
+/// `\uXXXX` (and surrogate pair) from the 4 hex digits after `\u`.
+/// Returns (char, bytes consumed).
 fn decode_unicode_escape(src: Bytes<'_>, at: usize) -> (char, usize) {
     let hex4 = |p: usize| -> Option<u32> {
         let h = src.range(p..p + 4).filter(|h| h.len() == 4)?;
@@ -88,7 +89,7 @@ fn lossy_truncated(mut raw: Vec<u8>, max_out: usize) -> String {
     if raw.len() > max_out {
         raw.truncate(max_out);
     }
-    // Karakterhatáron vágás: a csonka UTF-8 végét levágjuk, nem cseréljük U+FFFD-re.
+    // Cut at a char boundary: a truncated UTF-8 tail is dropped, not replaced with U+FFFD.
     match std::str::from_utf8(&raw) {
         Ok(_) => String::from_utf8(raw).unwrap_or_default(),
         Err(e) if e.error_len().is_none() => {
@@ -99,8 +100,8 @@ fn lossy_truncated(mut raw: Vec<u8>, max_out: usize) -> String {
     }
 }
 
-/// Kulcs utáni érték eleje: kulcs-string vége, whitespace, `:`, whitespace.
-/// Hiányzó kettőspontnál (hibás bemenet) a kulcs utáni első nem-whitespace.
+/// Start of the value after a key: end of key string, whitespace, `:`, whitespace.
+/// If the colon is missing (malformed input), the first non-whitespace after the key.
 pub fn value_after_key<'a>(src: impl Into<Bytes<'a>>, key_start: u64) -> Option<u64> {
     let src = src.into();
     let mut i = usize::try_from(key_start).ok()? + 1;
@@ -122,7 +123,7 @@ pub fn value_after_key<'a>(src: impl Into<Bytes<'a>>, key_start: u64) -> Option<
     Some(i as u64)
 }
 
-/// JSON Path kulcs-szegmens: `.name` ASCII-azonosítónál, egyébként `['...']` escape-elve (F7).
+/// JSON Path key segment: `.name` for ASCII identifiers, otherwise `['...']` escaped (F7).
 pub fn key_segment(key: &str) -> String {
     let mut chars = key.chars();
     let ident = chars
@@ -153,7 +154,7 @@ pub fn key_segment(key: &str) -> String {
     out
 }
 
-/// Skalár nyers szövege (szám/literál) legfeljebb `max` bájton.
+/// Raw text of a scalar (number/literal), at most `max` bytes.
 pub fn raw_slice<'a>(src: impl Into<Bytes<'a>>, start: u64, len: u64, max: usize) -> String {
     let src = src.into();
     let s = usize::try_from(start).unwrap_or(usize::MAX);
@@ -166,7 +167,7 @@ mod tests {
 
     #[test]
     fn decodes_escapes_and_surrogates() {
-        // A `\uXXXX` szekvenciákat programból rakjuk össze, hogy a forrásfájl tisztán ASCII maradjon.
+        // `\uXXXX` sequences are assembled programmatically to keep the source file pure ASCII.
         let bs = '\\';
         let src = format!("\"a{bs}\"b{bs}{bs}c{bs}n{bs}u00e9{bs}ud83e{bs}udd80\"");
         let expected = format!("a\"b{bs}c\n{}{}", '\u{e9}', '\u{1F980}');

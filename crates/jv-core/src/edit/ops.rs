@@ -1,7 +1,8 @@
-//! Érték-szintű szerkesztési produkciók (EDITING-PLAN §4). Minden művelet egész számú teljes
-//! értéket / tagot cserél egész számú teljesre (elválasztóival), így a lexer-állapot és a
-//! zárójelmélység a szerkesztés után változatlan — a Skeleton checkpointjai érvényesek maradnak.
-//! A vázlat a szigorú [`super::validate`]-en megy át; számokat, stringeket bájtra megtartunk.
+//! Value-level edit productions (EDITING-PLAN §4). Every operation replaces a whole number of
+//! complete values / members with a whole number of complete ones (with their separators), so
+//! the lexer state and bracket depth are unchanged after the edit and the Skeleton's
+//! checkpoints stay valid. Drafts go through the strict [`super::validate`]; numbers and strings
+//! are kept byte-for-byte.
 
 use super::map::{Facts, RowSplice};
 use super::patch::{ContainerId, OverlayContainer};
@@ -14,24 +15,25 @@ use crate::nav::{ChildInfo, Doc, NodeRef};
 use crate::text::decode_string;
 use crate::window::Kind;
 
-/// Vázlat felső korlátja (EDITING-PLAN §9/6).
+/// Upper limit for a draft (EDITING-PLAN §9/6).
 pub const MAX_DRAFT: usize = 16 * 1024 * 1024;
-/// Duplikált kulcsot eddig a tagszámig ellenőrzünk szinkronban.
+/// Duplicate keys are checked synchronously up to this member count.
 pub const DUP_CHECK_LIMIT: u64 = 4096;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Op {
-    /// Érték cseréje JSON-vázlatra.
+    /// Replace a value with a JSON draft.
     Replace {
         path: Vec<u64>,
         value: String,
     },
-    /// Objektumtag kulcsának átnevezése (sima szöveg; a kódolást mi végezzük).
+    /// Rename an object member's key (plain text; we do the encoding).
     Rename {
         path: Vec<u64>,
         key: String,
     },
-    /// Új gyerek a `parent` konténer `at`-adik helyére (`0..=gyerekszám`); objektumnál kulccsal.
+    /// New child at position `at` (`0..=child_count`) of container `parent`; with a key for
+    /// objects.
     Insert {
         parent: Vec<u64>,
         at: u64,
@@ -49,7 +51,8 @@ pub struct Outcome {
     pub label: String,
     pub warning: Option<String>,
     pub rows: RowSplice,
-    /// A szerkesztett / beszúrt elem útvonala (kijelöléshez); törlésnél a helyére lépő vagy a szülő.
+    /// Path of the edited / inserted element (for selection); on delete, the element taking its
+    /// place, or the parent.
     pub select: Vec<u64>,
 }
 
@@ -61,7 +64,7 @@ struct Plan {
     rows: RowSplice,
     label: String,
     warning: Option<String>,
-    /// Előléptetendő régió a splice UTÁN: (logikai kezdet, hossz).
+    /// Region to promote AFTER the splice: (logical start, length).
     promote: Option<(u64, u64)>,
     select: Vec<u64>,
 }
@@ -91,7 +94,7 @@ fn check_draft(text: &str, ndjson_line: bool) -> Result<(String, VKind), String>
     }
 }
 
-/// A `k` nyitó idézőjelű string vége (a záró idézőjel utáni offset).
+/// End of the string whose opening quote is at `k` (offset after the closing quote).
 fn string_end(doc: &D<'_>, k: u64) -> Option<u64> {
     let mut len = 64 * 1024usize;
     loop {
@@ -115,7 +118,7 @@ fn string_end(doc: &D<'_>, k: u64) -> Option<u64> {
     }
 }
 
-/// A `start` előtti whitespace-futam, ha `,` / `[` / `{` előzi meg (a behúzás másolásához).
+/// The whitespace run before `start`, if preceded by `,` / `[` / `{` (to copy indentation).
 fn ws_before(doc: &D<'_>, start: u64) -> Vec<u8> {
     let from = start.saturating_sub(256);
     let raw = doc.src.read_range(from, start);
@@ -131,8 +134,8 @@ fn ws_before(doc: &D<'_>, start: u64) -> Vec<u8> {
     }
 }
 
-/// Az NDJSON-sor eleje: a `start` előtti szóköz / tab / CR futam kezdete, ha egy `\n` (vagy a
-/// fájl eleje) előzi meg; különben maga a `start`. Legfeljebb `NDJSON_LINE_CAP`-ig néz vissza.
+/// Start of the NDJSON line: start of the space / tab / CR run before `start` if a `\n` (or the
+/// file start) precedes it; otherwise `start` itself. Looks back at most `NDJSON_LINE_CAP`.
 fn line_start(doc: &D<'_>, start: u64) -> u64 {
     const STEP: u64 = 64 * 1024;
     let mut pos = start;
@@ -162,7 +165,7 @@ fn line_start(doc: &D<'_>, start: u64) -> u64 {
     }
 }
 
-/// Egy tag kulcsa és értéke közti elválasztó (`:`, `: ` …) — a meglévő stílus másolása.
+/// Separator between a member's key and value (`:`, `: ` …), copying the existing style.
 fn key_sep(doc: &D<'_>, c: &ChildInfo) -> Vec<u8> {
     let Some(k) = c.key else { return b":".to_vec() };
     match string_end(doc, k) {
@@ -184,7 +187,7 @@ struct Parent {
     is_obj: bool,
     is_root: bool,
     count: u64,
-    /// Kis (nem nagy) ősök a szülőtől felfelé az első nagyig: (érték eleje, régi hossz).
+    /// Small (non-big) ancestors from the parent up to the first big one: (value start, old len).
     smalls: Vec<(u64, u64)>,
 }
 
@@ -192,9 +195,9 @@ fn parent_of(doc: &D<'_>, path: &[u64]) -> Result<Parent, String> {
     let chain = doc.resolve(path).ok_or("a cél nem található")?;
     let mut smalls = Vec::new();
     for c in chain.iter().rev() {
-        // Egy véglegesítéskor befagyott overlay csak a munkamenetben él (a sidecarba nem kerül):
-        // a benne történő új szerkesztésnél kicsiként kezeljük, így újraindexelődik és függő
-        // overlay lesz — különben újranyitáskor a logikailag nagy konténer kicsinek látszana.
+        // An overlay frozen by a commit lives only in the session (it never reaches the sidecar): a
+        // new edit inside it treats it as small, so it gets reindexed and becomes a pending
+        // overlay. Otherwise, after a reopen, the logically big container would look small.
         let frozen = c
             .big
             .and_then(ContainerId::overlay_of)
@@ -274,9 +277,10 @@ fn plan(doc: &D<'_>, op: &Op, t: u64) -> Result<Plan, String> {
             let delta = text.len() as i64 - (end - c.value) as i64;
             let mut facts = Facts::default();
             if let Some(id) = p.id {
-                // Objektumtagnál a kulcs (és vele a gyerek checkpointja) megmarad; extra csak
-                // tömbelemre / NDJSON-sorra kell, ahol a gyerek eleje maga a cserélt érték. Így
-                // minden tény a saját szakaszán belül vagy közvetlenül utána áll (E2 szétválogatás).
+                // For an object member the key (and with it the child checkpoint) survives; an
+                // extra is only needed for an array element / NDJSON line, where the child starts
+                // at the replaced value itself. This way every fact lies within its own section or
+                // right after it (E2 sorting).
                 if c.key.is_none() {
                     facts.extras.push((id, c.start, k));
                 }
@@ -375,7 +379,7 @@ fn plan(doc: &D<'_>, op: &Op, t: u64) -> Result<Plan, String> {
             let mut item = key_part.clone();
             item.extend_from_slice(text.as_bytes());
             let (at, insert, child_pos) = if p.is_root {
-                // NDJSON: soronként egy rekord.
+                // NDJSON: one record per line.
                 if k < p.count {
                     let c = doc.child(p.node, k).ok_or("a cél nem található")?;
                     ensure_indexed(doc, c.start)?;
@@ -432,7 +436,8 @@ fn plan(doc: &D<'_>, op: &Op, t: u64) -> Result<Plan, String> {
                 facts.deltas.push((id, child_pos, false, 1));
                 facts.extras.push((id, child_pos, k));
                 if k < p.count {
-                    // a régi k. gyerek az új elem (és elválasztója, behúzása) után
+                    // the old k-th child now follows the new element (and its separator and
+                    // indentation)
                     facts.extras.push((id, at + insert.len() as u64, k + 1));
                 }
             }
@@ -476,8 +481,9 @@ fn plan(doc: &D<'_>, op: &Op, t: u64) -> Result<Plan, String> {
                     .position(|&x| !matches!(x, b' ' | b'\t' | b'\r'))
                     .unwrap_or(tail.len());
                 let nl = (tail.get(skip) == Some(&b'\n')).then_some(skip as u64 + 1);
-                // A sor eleji whitespace (pl. egy korábbi helyben törlés kitöltése) is a sorral
-                // megy: különben egy későbbi törlés / hozzáfűzés csak-szóköz sort hagyna.
+                // Leading whitespace of the line (e.g. filler from an earlier in-place delete) goes
+                // with the line; otherwise a later delete / append would leave a whitespace-only
+                // line behind.
                 (line_start(doc, c.start), e + nl.unwrap_or(0))
             } else if p.count == 1 {
                 (c.start, doc.value_end(&c))
@@ -546,8 +552,8 @@ fn split(path: &[u64]) -> Result<(&[u64], u64), String> {
     }
 }
 
-/// Az előléptetendő régió (a splice után): a legkülső kis ős, amely ≥ T lett, vagy maga a
-/// beszúrt nagy konténer-érték (EDITING-PLAN §4).
+/// The region to promote (after the splice): the outermost small ancestor that became ≥ T, or
+/// the inserted big container value itself (EDITING-PLAN §4).
 fn promote_region(
     t: u64,
     p: &Parent,
@@ -565,7 +571,7 @@ fn promote_region(
 }
 
 impl EditedSource {
-    /// Egy szerkesztési művelet: validálás, terv, splice, szerkezeti tények, előléptetés.
+    /// One edit operation: validate, plan, splice, structural facts, promotion.
     pub fn edit(&mut self, skel: &Skeleton, cfg: &IndexConfig, op: &Op) -> Result<Outcome, String> {
         let plan = {
             let doc = Doc::with_index(&*self, self.index(skel), cfg);
@@ -598,7 +604,7 @@ impl EditedSource {
         })
     }
 
-    /// Mini-index egy logikai régióra (egyetlen konténer-érték): overlay-konténerek anchorokkal.
+    /// Mini-index of a logical region (a single container value): overlay containers with anchors.
     fn build_overlays(&self, start: u64, len: u64, cfg: &IndexConfig) -> Vec<OverlayContainer> {
         let bytes = self.read_range(start, start + len);
         let mut c = cfg.clone();
@@ -625,7 +631,7 @@ impl EditedSource {
             .collect()
     }
 
-    /// Visszavonás: a visszavont tranzakció sor-splice-ának inverze (a hívó alkalmazza).
+    /// Undo: the inverse of the undone transaction's row splice (applied by the caller).
     pub fn undo(&mut self) -> Option<RowSplice> {
         let t = self.map.undo()?;
         Some(inverse(&t.rows))
@@ -636,7 +642,7 @@ impl EditedSource {
     }
 }
 
-/// Egy sor-splice inverze (a beszúrt sorok kivétele / a kivettek visszatétele).
+/// Inverse of a row splice (removes the inserted rows / restores the removed ones).
 pub fn inverse(r: &RowSplice) -> RowSplice {
     RowSplice {
         parent: r.parent.clone(),

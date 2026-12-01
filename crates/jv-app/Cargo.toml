@@ -23,13 +23,13 @@ eframe = { version = "0.37.0", default-features = false, features = [
     "accesskit",
     "clipboard",
     "default_fonts",
-    # F8: rendszerfontok IGÉNY SZERINT (csak hiányzó glifnél) — héber, arab, emoji, CJK.
+    # F8: system fonts ON DEMAND (only for missing glyphs) — Hebrew, Arabic, emoji, CJK.
     "system_fonts",
     "persistence",
     "wayland",
     "x11",
 ] }
-# Linuxon XDG-portál (D-Bus, tiszta Rust) — GTK3 nélkül, hogy a bináris ne függjön a GTK-tól.
+# On Linux, XDG portal (D-Bus, pure Rust) — no GTK3, so the binary does not depend on GTK.
 rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal", "wayland"] }
 crossbeam-channel = "0.5.17"
 memory-stats = "1.2.0"

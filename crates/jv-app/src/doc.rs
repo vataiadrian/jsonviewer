@@ -1,4 +1,4 @@
-//! Egy megnyitott fájl teljes állapota: mmap, skeleton (deltákból), sor-modell, nézet.
+//! Full state of an open file: mmap, skeleton (built from deltas), row model, view.
 
 use jv_core::bytes::ByteSource;
 use jv_core::edit::{EditedSource, IndexView};
@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use crate::restore::Restore;
 use crate::watch::FileStamp;
 
-/// A szülő fajtája egy sor címkéjéhez.
+/// Parent kind, for a row's label.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParentKind {
     Root,
@@ -24,21 +24,21 @@ pub enum ParentKind {
     Array,
 }
 
-/// Egy látható sor adatai (csak a képernyőn lévő ~50 sorhoz számoljuk).
+/// Data of one visible row (computed only for the ~50 rows on screen).
 #[derive(Clone, Debug)]
 pub struct RowData {
     pub path: Vec<u64>,
     pub info: ChildInfo,
     pub parent: ParentKind,
     pub expanded: bool,
-    /// Indexelés alatt még növekvő nagy konténer.
+    /// A big container still growing during indexing.
     pub growing: bool,
 }
 
 #[derive(Default)]
 pub struct View {
     pub top_row: u64,
-    /// Al-sor pixel-eltolás (0..row_h).
+    /// Sub-row pixel offset (0..row_h).
     pub frac: f32,
     pub selected: Option<Vec<u64>>,
     pub visible_rows: u64,
@@ -46,7 +46,7 @@ pub struct View {
 
 pub struct OpenDoc {
     pub path: PathBuf,
-    /// A fizikai forrás és a szerkesztések (logikai bájtforrás; szerkesztés nélkül identitás).
+    /// The physical source plus the edits (logical byte source; identity when there are no edits).
     pub src: EditedSource,
     pub cfg: IndexConfig,
     pub skel: Skeleton,
@@ -60,41 +60,44 @@ pub struct OpenDoc {
     pub first_rows_after: Option<Duration>,
     pub indexed_after: Option<Duration>,
     auto_expanded: bool,
-    /// Növekszik minden olyan változásnál, ami a látható sorokat érintheti.
+    /// Incremented on every change that can affect the visible rows.
     pub version: u64,
     cache: Option<(u64, u64, u64, Vec<RowData>)>,
-    /// A fájl tartalma az első 8 KiB alapján (F2). Nem szövegnél az indexelő nem indul el magától.
+    /// File content kind, from the first 8 KiB (F2). For non-text the indexer does not start on its
+    /// own.
     pub content: Content,
     notify: Arc<dyn Fn() + Send + Sync>,
-    /// Méret + módosítási idő a megnyitás ELŐTT (F5) — a változásfigyelő ehhez hasonlít.
-    /// Előtte vesszük, így egy közben történt írás legfeljebb fölösleges jelzést okoz, kimaradót nem.
+    /// Size + mtime taken BEFORE opening (F5) — the change watcher compares against this.
+    /// Taken beforehand so a concurrent write can cause at most a spurious alert, never a missed
+    /// one.
     pub stamp: FileStamp,
-    /// Folyamatban lévő nézet-visszaállítás újratöltés után (F5).
+    /// View restore in progress after a reload (F5).
     pub(crate) restore: Option<Restore>,
-    /// Szerkesztési munkamenet (sidecar-napló + az alapfájl zárja), lásd `editing.rs`.
+    /// Editing session (sidecar journal + the lock on the base file), see `editing.rs`.
     pub(crate) edit: crate::editing::EditState,
 }
 
-/// Megnyitáskor legfeljebb ennyit várunk az első index-deltára.
+/// On open, wait at most this long for the first index delta.
 const FIRST_DELTA_WAIT_MS: u64 = 25;
 
-/// Másolásnál e fölött fájlba mentést ajánlunk vágólap helyett.
+/// When copying above this size, offer saving to a file instead of the clipboard.
 pub const CLIPBOARD_LIMIT: u64 = 64 * 1024 * 1024;
 
 impl OpenDoc {
-    /// `mode`: mmap (alap) vagy pread (F11). `notify`: a háttérindexelő minden delta után hívja
-    /// (UI-ébresztés, nincs polling).
+    /// `mode`: mmap (default) or pread (F11). `notify`: called by the background indexer after
+    /// every
+    /// delta (wakes the UI, no polling).
     pub fn open(
         path: &Path,
         mode: Mode,
         notify: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self, CoreError> {
         let opened_at = Instant::now();
-        // E2: egy félbeszakadt helyben írás visszagörgetése MÉG a leképezés előtt.
+        // E2: roll back an interrupted in-place write BEFORE mapping the file.
         let recovered = crate::editing::recover_before_open(path);
         let stamp = FileStamp::of(path)?;
         let src = Source::open(path, mode)?;
-        // F2: csak az első 8 KiB-ot nézzük (UTF-16 BOM, NUL-bájtok) — a nyitási idő nem nő.
+        // F2: look only at the first 8 KiB (UTF-16 BOM, NUL bytes) — open time does not grow.
         let head = src.window(0, 8192);
         let content = sniff_content(head.bytes().slice(0..8192));
         let prefix_win = src.window(0, 1 << 20);
@@ -130,7 +133,7 @@ impl OpenDoc {
             edit: crate::editing::EditState::default(),
         };
         doc.edit.recovered = recovered;
-        // Meglévő sidecar: újrajátszás az indexelés előtt (nem kell hozzá kész index).
+        // Existing sidecar: replay it before indexing (it needs no finished index).
         doc.load_sidecar();
         if content == Content::Text {
             doc.start_index()?;
@@ -138,7 +141,7 @@ impl OpenDoc {
         Ok(doc)
     }
 
-    /// Indexelés indítása (nem szöveges fájlnál a felhasználó kérésére: „Megnyitás mégis”).
+    /// Starts indexing (for a non-text file, on user request: „Megnyitás mégis” ("Open anyway")).
     pub fn start_index(&mut self) -> Result<(), CoreError> {
         if self.index.is_some() || self.indexed_after.is_some() {
             return Ok(());
@@ -150,9 +153,11 @@ impl OpenDoc {
             self.cfg.clone(),
             move || n(),
         )?);
-        // Az első (1 MiB-os) blokk deltája tipikusan ~5 ms alatt kész: legfeljebb ennyit várunk rá,
-        // hogy már az első kirajzolt képkocka tartalmat mutasson. Egyszeri, korlátos várakozás a
-        // megnyitáskor; utána a UI-t semmi nem blokkolja (a delták `notify`-jal ébresztenek).
+        // The delta of the first (1 MiB) block is typically ready in ~5 ms: wait at most this long
+        // so that
+        // the very first rendered frame already shows content. A one-off, bounded wait at open;
+        // after that
+        // nothing blocks the UI (deltas wake it via `notify`).
         self.pump_wait(Duration::from_millis(FIRST_DELTA_WAIT_MS));
         Ok(())
     }
@@ -161,7 +166,7 @@ impl OpenDoc {
         Doc::with_index(&self.src, self.ix(), &self.cfg)
     }
 
-    /// Logikai index-nézet (szerkesztés nélkül maga a Skeleton).
+    /// Logical index view (without edits, the Skeleton itself).
     pub fn ix(&self) -> IndexView<'_> {
         self.src.index(&self.skel)
     }
@@ -169,15 +174,15 @@ impl OpenDoc {
         self.index.is_some()
     }
 
-    /// Index-delták átvétele (nem blokkol), majd egy nézet-visszaállítási lépés, ha van folyamatban.
-    /// `true`, ha bármi változott az indexben.
+    /// Takes index deltas (non-blocking), then runs one view-restore step if one is in progress.
+    /// `true` if anything in the index changed.
     pub fn pump(&mut self) -> bool {
         let changed = self.pump_wait(Duration::ZERO);
         self.step_restore();
         changed
     }
 
-    /// Mint a [`Self::pump`], de az első eseményre legfeljebb `wait` ideig vár.
+    /// Like [`Self::pump`], but waits up to `wait` for the first event.
     fn pump_wait(&mut self, wait: Duration) -> bool {
         let Some(h) = &self.index else { return false };
         let mut changed = false;
@@ -214,7 +219,7 @@ impl OpenDoc {
     fn after_skeleton_change(&mut self) {
         let root_n = self.ix().root_children();
         self.rows.set_count(&[], root_n);
-        // Kis konténerként gyorsítótárazott, közben naggyá előléptetett csomópontok frissítése.
+        // Refresh nodes cached as small containers that have since been promoted to big.
         let upgrades: Vec<(Vec<u64>, u32)> = self
             .refs
             .iter()
@@ -245,7 +250,8 @@ impl OpenDoc {
         self.version += 1;
     }
 
-    /// JSON-ban egyetlen top-level konténer: rögtön kinyitjuk, hogy azonnal látszódjon a tartalom.
+    /// JSON with a single top-level container: expand it right away so content is visible
+    /// immediately.
     fn try_auto_expand(&mut self) {
         if self.skel.format != Format::Json || self.rows.row_count() == 0 {
             return;
@@ -306,7 +312,7 @@ impl OpenDoc {
         }
     }
 
-    /// Kinyit mindent a csomópont alatt: max. `max_new` új konténer, `max_depth` szint.
+    /// Expands everything under the node: at most `max_new` new containers, `max_depth` levels.
     pub fn expand_all(&mut self, path: &[u64], max_new: usize, max_depth: usize) -> usize {
         let Some(r) = self.node_ref(path) else {
             return 0;
@@ -321,7 +327,8 @@ impl OpenDoc {
             if depth >= max_depth || added >= max_new {
                 continue;
             }
-            // Óriási konténernél csak az első 2000 gyereket nézzük — ez a „okos korlát”.
+            // For a huge container look only at the first 2000 children — this is the "smart
+            // limit".
             let kids = self.doc().children(r, 0, 2000);
             for k in kids {
                 if added >= max_new {
@@ -350,7 +357,8 @@ impl OpenDoc {
         self.version += 1;
     }
 
-    /// Ugrás egy bájt-offsetre (keresési találat / hiba): CSAK ennek az egy célnak az ősei nyílnak ki.
+    /// Jumps to a byte offset (search hit / error): ONLY the ancestors of this one target get
+    /// expanded.
     pub fn jump_to_offset(&mut self, offset: u64) -> Result<(), String> {
         let located = self.doc().locate(offset);
         if located.is_empty() {
@@ -376,7 +384,7 @@ impl OpenDoc {
         Ok(())
     }
 
-    /// CSAK a cél őseit nyitja ki (a célt magát nem), és visszaadja a cél sorát.
+    /// Expands ONLY the target's ancestors (not the target itself) and returns the target's row.
     pub(crate) fn reveal_path(&mut self, path: &[u64]) -> Option<u64> {
         for i in 1..path.len() {
             self.node_ref(path.get(..i)?)?;
@@ -386,7 +394,7 @@ impl OpenDoc {
         let row = self
             .rows
             .reveal(path, |p| refs.get(p).map_or(0, |r| doc.child_count(*r)))?;
-        // Az újonnan kinyitott, még növekvő nagy ősök számlálóját követni kell.
+        // Newly expanded big ancestors that are still growing must have their counts tracked.
         for i in 1..path.len() {
             let p = path.get(..i).unwrap_or(&[]).to_vec();
             if let Some(NodeRef::Big(b)) = self.refs.get(&p).copied()
@@ -417,7 +425,8 @@ impl OpenDoc {
         }
     }
 
-    /// A `[top, top + n)` sorok adatai; egymás utáni testvéreket egyetlen `children` hívással kér le.
+    /// Data for rows `[top, top + n)`; consecutive siblings are fetched with a single `children`
+    /// call.
     pub fn visible(&mut self, top: u64, n: u64) -> Vec<RowData> {
         if let Some((t, c, v, rows)) = &self.cache
             && *t == top
@@ -441,7 +450,7 @@ impl OpenDoc {
             let Some(pref) = self.node_ref(&parent) else {
                 break;
             };
-            // Hány egymást követő sor tartozik ugyanehhez a szülőhöz (kinyitott testvérig)?
+            // How many consecutive rows belong to this same parent (up to an expanded sibling)?
             let mut run = 1u64;
             while r + run < end
                 && !self
@@ -477,7 +486,7 @@ impl OpenDoc {
                 });
                 r += 1;
                 if expanded {
-                    break; // a kinyitott testvér után új szülő-futam kezdődik
+                    break; // a new parent run starts after an expanded sibling
                 }
             }
         }
@@ -488,12 +497,12 @@ impl OpenDoc {
         out
     }
 
-    /// A részfa nyers JSON-szövegének bájttartománya.
+    /// Byte range of the subtree's raw JSON text.
     pub fn subtree_range(&self, info: &ChildInfo) -> (u64, u64) {
         (info.value, self.doc().value_end(info))
     }
 
-    /// Érték szövegként: stringnél dekódolva, egyébként nyers JSON. `None`, ha nagyobb a limitnél.
+    /// Value as text: decoded for strings, raw JSON otherwise. `None` if larger than the limit.
     pub fn value_text(&self, info: &ChildInfo, limit: u64) -> Option<String> {
         let lim = usize::try_from(limit).unwrap_or(usize::MAX);
         if info.kind == Kind::String {
@@ -510,7 +519,7 @@ impl OpenDoc {
         Some(String::from_utf8_lossy(&self.src.read_range(a, b)).into_owned())
     }
 
-    /// Szövegrészlet egy bájt-offset körül (keresési találat környezete, F10): (előtte, találat, utána).
+    /// Text snippet around a byte offset (search hit context, F10): (before, hit, after).
     pub fn context_at(&self, offset: u64, len: u64, around: u64) -> (String, String, String) {
         let a = offset.saturating_sub(around);
         let b = (offset + len + around).min(self.src.len());
@@ -525,7 +534,7 @@ impl OpenDoc {
         let m1 = usize::try_from(offset + len - a)
             .unwrap_or(0)
             .min(raw.len());
-        // UTF-8 karakterhatárra igazítás a széleken (a lossy dekódolás amúgy is pótolja).
+        // The edges may split a UTF-8 character; lossy decoding replaces the fragments.
         (
             cut(raw.get(..m0).unwrap_or(&[])),
             cut(raw.get(m0..m1).unwrap_or(&[])),
@@ -576,11 +585,11 @@ mod tests {
         }
         s.push_str("]}");
         let mut d = open_and_index(&s, "a.json");
-        // gyökér ($) automatikusan kinyitva: $, meta, users
+        // root ($) auto-expanded: $, meta, users
         let rows = d.visible(0, 10);
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[2].info.n, 2000);
-        // ugrás egy találatra: csak az ősök nyílnak ki, a kijelölés a cél
+        // jump to a hit: only the ancestors expand, the selection is the target
         let off = s.find("u1234@").unwrap() as u64;
         d.view.visible_rows = 20;
         d.jump_to_offset(off).unwrap();
@@ -590,7 +599,7 @@ mod tests {
         let row = d.rows.row_of(&sel).unwrap();
         let vis = d.visible(row, 1);
         assert_eq!(vis[0].path, sel);
-        // részfa-tartomány és érték-szöveg
+        // subtree range and value text
         let info = d.info_at(&sel[..sel.len() - 1]).unwrap();
         assert_eq!(
             d.value_text(&info, 1 << 20).unwrap(),
@@ -651,7 +660,7 @@ mod tests {
         assert!(d.indexing() || d.indexed_after.is_some());
     }
 
-    // ---- F5: újratöltés és nézet-visszaállítás ----
+    // ---- F5: reload and view restore ----
 
     use crate::restore::MAX_RESTORE_BRANCHES;
     use crate::watch::{FileState, compare};
@@ -689,8 +698,8 @@ mod tests {
         assert!(!d.indexing() && !d.restoring(), "nem állt be");
     }
 
-    /// Ugyanaz, amit az App F5-re csinál: mentés → a régi doc (Source, indexelő) eldobása →
-    /// újranyitás ugyanabban a módban → visszaállítás.
+    /// Same as what the App does on F5: snapshot → drop the old doc (Source, indexer) →
+    /// reopen in the same mode → restore.
     fn reload(mut d: OpenDoc) -> OpenDoc {
         let snap = d.snapshot();
         let (path, mode) = (d.path.clone(), d.src.mode());
@@ -702,7 +711,7 @@ mod tests {
     }
 
     fn path_of(d: &mut OpenDoc, json_path: &str) -> Vec<u64> {
-        // Kis segéd: a kijelölt-útvonal JSON Path-ja alapján ellenőrzünk, nem ordinalokon.
+        // Small helper: assert via the JSON Path of the selected path, not via ordinals.
         let sel = d.view.selected.clone().unwrap_or_default();
         assert_eq!(d.json_path(&sel).as_deref(), Some(json_path));
         sel
@@ -711,13 +720,13 @@ mod tests {
     #[test]
     fn reload_in_pread_mode_restores_branches_selection_and_top_after_rewrite() {
         let p = tmp_path("rewrite.json");
-        // ~1,6 MiB: a `users` nagy (Big) konténer, így indexelés közben is nő.
+        // ~1.6 MiB: `users` is a big (Big) container, so it keeps growing during indexing.
         std::fs::write(&p, users_json(30_000, false)).unwrap();
         let mut d = OpenDoc::open(&p, Mode::Pread, Arc::new(|| {})).unwrap();
         settle(&mut d);
         assert_eq!(d.src.mode(), Mode::Pread);
         d.view.visible_rows = 20;
-        // meta, users, users[5], users[5].tags kinyitva; kijelölés: users[5].email
+        // meta, users, users[5], users[5].tags expanded; selection: users[5].email
         d.expand(&[0, 0]);
         d.expand(&[0, 1]);
         d.expand(&[0, 1, 5]);
@@ -730,8 +739,9 @@ mod tests {
             .unwrap();
         let base = d.stamp;
 
-        // Külső átírás, miközben a fájl pread módban nyitva van: új kulcs a gyökér elején →
-        // minden ordinal eltolódik eggyel.
+        // External rewrite while the file is open in pread mode: a new key at the start of the root
+        // →
+        // every ordinal shifts by one.
         std::fs::write(&p, users_json(30_000, true)).unwrap();
         assert!(matches!(compare(&p, &base), FileState::Modified(_)));
 
@@ -753,7 +763,7 @@ mod tests {
             .json_path(&n.rows.resolve(n.view.top_row).unwrap())
             .unwrap();
         assert_eq!(top_after, top_before, "a képernyő teteje ugyanaz az elem");
-        // Az új tartalom látszik.
+        // The new content is visible.
         let rows = n.visible(0, 3);
         assert_eq!(n.json_path(&rows[1].path).as_deref(), Some("$.aaa"));
     }
@@ -777,7 +787,7 @@ mod tests {
         d.view.top_row = d.rows.row_of(&[700]).unwrap();
         let base = d.stamp;
 
-        // Külső hozzáfűzés (aktív log), a fájl közben nyitva.
+        // External append (active log) while the file is open.
         let mut more = String::new();
         for i in 1000..1500 {
             more.push_str(&line(i));
@@ -806,7 +816,7 @@ mod tests {
     #[test]
     fn restore_waits_for_unindexed_part_instead_of_falling_back_to_parent() {
         let p = tmp_path("progressive.json");
-        // ~25 MiB: debug buildben az indexelés jóval tovább tart, mint az első delta.
+        // ~25 MiB: in a debug build indexing takes much longer than the first delta.
         let s = users_json(400_000, true);
         std::fs::write(&p, &s).unwrap();
         let mut d = OpenDoc::open(&p, Mode::Pread, Arc::new(|| {})).unwrap();
@@ -819,8 +829,8 @@ mod tests {
 
         let mut n = OpenDoc::open(&p, Mode::Pread, Arc::new(|| {})).unwrap();
         n.set_restore(snap);
-        // Debug buildben a 25 MiB indexelése biztosan tovább tart; release-ben gyors gépen
-        // elkészülhet — ott csak a végeredményt ellenőrizzük.
+        // In a debug build indexing 25 MiB surely takes longer; in release on a fast machine it may
+        // finish — there we only check the end result.
         if cfg!(debug_assertions) {
             assert!(n.indexing(), "a teszt feltétele: az index még nem kész");
         }
@@ -854,8 +864,10 @@ mod tests {
             Some("$.users[1999].email")
         );
         let snap = d.snapshot();
-        drop(d); // mmap: a Source eldobása után már csonkítható a fájl (Windowson előtte nem)
-        // users[1999] eltűnik, és a meta is.
+        // mmap: the file can be truncated only after the Source is dropped (on Windows, not
+        // before).
+        drop(d);
+        // users[1999] disappears, and so does meta.
         std::fs::write(
             &p,
             users_json(100, false).replace("\"meta\":{\"v\":1,\"w\":[1,2,3]},", ""),
@@ -878,7 +890,7 @@ mod tests {
         std::fs::write(&p, users_json(100, false)).unwrap();
         let d = OpenDoc::open(&p, Mode::Mmap, Arc::new(|| {})).unwrap();
         assert_eq!(d.src.mode(), Mode::Mmap);
-        // Windows nem engedi csonkítani a mappelt fájlt (ERROR_USER_MAPPED_FILE).
+        // Windows does not allow truncating a mapped file (ERROR_USER_MAPPED_FILE).
         #[cfg(windows)]
         assert!(
             std::fs::write(&p, "{}").is_err(),
@@ -904,24 +916,25 @@ mod tests {
         let snap = d.snapshot();
         assert_eq!(snap.expanded.len(), MAX_RESTORE_BRANCHES);
 
-        // Visszaállítás egy félbehagyott állapotból: a felhasználó görget → leáll.
+        // Restore from a half-done state: the user scrolls → it stops.
         let mut n = OpenDoc::open(&p, Mode::Mmap, Arc::new(|| {})).unwrap();
         settle(&mut n);
-        // Nulla időkeret: lépésenként egy ág → biztosan félbe marad.
+        // Zero time budget: one branch per step → it surely stays half-done.
         n.set_restore_budget(snap.clone(), Duration::ZERO);
         assert!(n.restoring());
         let before = n.rows.expanded_count();
         n.pump();
         assert!(n.restoring());
         assert_eq!(n.rows.expanded_count(), before + 1, "lépésenként halad");
-        n.view.top_row += 7; // a felhasználó görget
+        n.view.top_row += 7; // the user scrolls
         n.pump();
         assert!(!n.restoring(), "a görgetés után nem rángatjuk a nézetet");
         let frozen = n.rows.expanded_count();
         n.pump();
         assert_eq!(n.rows.expanded_count(), frozen);
 
-        // Ugyanez beavatkozás nélkül: végigér, mind a 300 mentett ág kinyílik (a gyökér-objektum is köztük).
+        // Same without interference: it finishes, all 300 saved branches expand (the root object
+        // among them).
         let mut m = OpenDoc::open(&p, Mode::Mmap, Arc::new(|| {})).unwrap();
         settle(&mut m);
         m.set_restore_budget(snap, Duration::ZERO);

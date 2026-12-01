@@ -1,15 +1,16 @@
-//! Darablista (piece table): a logikai dokumentum az eredeti fájl és az append-only add buffer
-//! szeleteiből áll. A fizikai `Source` és a Skeleton eredeti koordinátában marad; a fordítás
-//! lekérdezésenként egy bináris keresés (EDITING-PLAN §3).
+//! Piece table: the logical document is made of slices of the original file and the
+//! append-only add buffer. The physical `Source` and the Skeleton stay in original coordinates;
+//! translation is one binary search per query (EDITING-PLAN §3).
 
-/// Tartós pozíció: soha nem mozdul, a logikai offset belőle számolódik ([`PieceTable::logical`]).
+/// Durable position: never moves; the logical offset is derived from it
+/// ([`PieceTable::logical`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Anchor {
-    /// Eredeti fájl-offset.
+    /// Offset in the original file.
     Orig(u64),
-    /// Add-buffer offset.
+    /// Offset in the add buffer.
     Add(u64),
-    /// A logikai dokumentum vége (mindig él).
+    /// End of the logical document (always live).
     End,
 }
 
@@ -43,7 +44,7 @@ impl Piece {
     }
 }
 
-/// Egymás utáni, összefűzhető darabok összevonása (az undo így pontosan az identitásba tér vissza).
+/// Merge adjacent, concatenable pieces (so undo returns exactly to the identity).
 fn merged(pieces: impl IntoIterator<Item = Piece>) -> Vec<Piece> {
     let mut out: Vec<Piece> = Vec::new();
     for p in pieces {
@@ -61,11 +62,11 @@ fn merged(pieces: impl IntoIterator<Item = Piece>) -> Vec<Piece> {
 #[derive(Clone, Debug)]
 pub struct PieceTable {
     pieces: Vec<Piece>,
-    /// `lstart[i]` = az i. darab logikai kezdete; `lstart[n]` = a teljes hossz.
+    /// `lstart[i]` = logical start of piece i; `lstart[n]` = total length.
     lstart: Vec<u64>,
-    /// Az Orig darabok indexei eredeti offset szerint (v1-ben a sorrendjük monoton).
+    /// Indices of the Orig pieces by original offset (in v1 their order is monotonic).
     orig_ix: Vec<u32>,
-    /// Az Add darabok indexei add-offset szerint rendezve.
+    /// Indices of the Add pieces, sorted by add offset.
     add_ix: Vec<u32>,
     base_len: u64,
 }
@@ -119,7 +120,7 @@ impl PieceTable {
         self.base_len
     }
 
-    /// Darablistából (sidecar-pillanatkép); a hívó ellenőrzi a határokat.
+    /// From a piece list (sidecar snapshot); the caller checks the bounds.
     pub fn from_pieces(base_len: u64, pieces: &[Piece]) -> Self {
         let mut t = Self {
             pieces: merged(pieces.iter().copied()),
@@ -132,12 +133,12 @@ impl PieceTable {
         t
     }
 
-    /// Az alapfájl új hossza (E2: helyben hozzáfűzés / csonkolás a fájl végén).
+    /// New length of the base file (E2: in-place append / truncation at the end of the file).
     pub fn set_base_len(&mut self, n: u64) {
         self.base_len = n;
     }
 
-    /// Nincs szerkesztés: a logikai dokumentum bájtra azonos az eredetivel.
+    /// No edits: the logical document is byte-identical to the original.
     pub fn is_identity(&self) -> bool {
         match self.pieces.as_slice() {
             [] => self.base_len == 0,
@@ -150,7 +151,7 @@ impl PieceTable {
         &self.pieces
     }
 
-    /// A logikai `l` pozíciót tartalmazó darab indexe és logikai kezdete (`l < len`).
+    /// Index and logical start of the piece containing logical position `l` (`l < len`).
     pub fn piece_at(&self, l: u64) -> Option<(usize, u64)> {
         if l >= self.len() {
             return None;
@@ -159,7 +160,7 @@ impl PieceTable {
         Some((i, *self.lstart.get(i)?))
     }
 
-    /// Logikai pozíció → anchor. A dokumentum végén (és azon túl) [`Anchor::End`].
+    /// Logical position → anchor. At (and past) the end of the document, [`Anchor::End`].
     pub fn anchor(&self, l: u64) -> Anchor {
         match self.piece_at(l) {
             Some((i, s)) => self
@@ -177,7 +178,7 @@ impl PieceTable {
         ix.get(j).map(|&i| i as usize)
     }
 
-    /// Anchor → logikai pozíció; `None`, ha a bájtot kivették.
+    /// Anchor → logical position; `None` if the byte was removed.
     pub fn logical(&self, a: Anchor) -> Option<u64> {
         let (ix, o) = match a {
             Anchor::End => return Some(self.len()),
@@ -189,8 +190,9 @@ impl PieceTable {
         (o < p.end()).then(|| self.lstart.get(i).map(|s| s + (o - p.start)))?
     }
 
-    /// Eredeti offset → logikai pozíció; kivett bájtnál a törlés helye (az előző élő eredeti
-    /// darab vége). Monoton, ezért rendezett eredeti listákon bináris keresési kulcs lehet.
+    /// Original offset → logical position; for a removed byte, the deletion point (end of the
+    /// previous live original piece). Monotonic, so usable as a binary-search key on sorted
+    /// original lists.
     pub fn logical_floor_orig(&self, o: u64) -> u64 {
         let Some(i) = self.find(&self.orig_ix, o) else {
             return 0;
@@ -201,7 +203,7 @@ impl PieceTable {
         s + (o.min(p.end()) - p.start)
     }
 
-    /// Eredeti konténer-vég (a záró zárójel UTÁNI offset) → logikai.
+    /// Original container end (offset AFTER the closing bracket) → logical.
     pub fn logical_end_orig(&self, end: u64) -> Option<u64> {
         if end == 0 {
             return Some(0);
@@ -209,7 +211,7 @@ impl PieceTable {
         self.logical(Anchor::Orig(end - 1)).map(|l| l + 1)
     }
 
-    /// `[at, at + remove)` helyére az `insert` darabok kerülnek; visszaadja a kivett darabokat.
+    /// Replace `[at, at + remove)` with the `insert` pieces; returns the removed pieces.
     pub fn splice(&mut self, at: u64, remove: u64, insert: &[Piece]) -> Vec<Piece> {
         let at = at.min(self.len());
         let end = at.saturating_add(remove).min(self.len());
@@ -246,7 +248,7 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    /// Naiv modell: minden logikai bájt anchorja.
+    /// Naive model: the anchor of every logical byte.
     fn model(base: u64) -> Vec<Anchor> {
         (0..base).map(Anchor::Orig).collect()
     }
@@ -298,7 +300,7 @@ mod tests {
                 add += ins;
                 undo.push((at, ins, removed));
                 check(&t, &m);
-                // A floor monoton, és élő bájtnál egyezik a logikaival.
+                // The floor is monotonic and equals the logical position for live bytes.
                 let mut prev = 0;
                 for o in 0..base {
                     let f = t.logical_floor_orig(o);

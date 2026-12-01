@@ -1,11 +1,11 @@
-//! E3 a UI-ban: a hosszabb lett (C osztályú) szakaszok véglegesítése a .json-ba.
+//! E3 in the UI: committing grown (class C) spans into the .json.
 //!
-//! - Gyorsút: ha a kötet tud blokk-klónt (futásidejű próba), reflink-splice — nincs kérdés,
-//!   nincs nagy írás.
-//! - Végső út (NTFS, minifikált fájl, nagy növekedés): farok-eltolás, de CSAK a megerősítő
-//!   ablak után, amely megmutatja a farok méretét, a többlethelyet, az írási forgalmat
-//!   (`≈ 2 × (N − p)`, ha naplózni kell), a becsült időt és a kockázatokat. Háttérszálon fut,
-//!   haladás-ablakkal, bezárás-védelemmel; megszakadás után a következő megnyitás folytatja.
+//! - Fast path: if the volume supports block cloning (runtime probe), reflink splice — no prompt,
+//!   no large write.
+//! - Last resort (NTFS, minified file, large growth): tail shift, but ONLY after the confirmation
+//!   dialog, which shows the tail size, the extra space, the write volume (`≈ 2 × (N − p)` when
+//!   journaling is needed), the estimated time and the risks. Runs on a background thread with a
+//!   progress dialog and close protection; if interrupted, the next open resumes it.
 
 use crate::restore::Snapshot;
 use crate::util::human_bytes;
@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-/// Az eltolás ajánlata (még semmi nem történt) — vagy egy megszakadt eltolás folytatása.
+/// The shift offer (nothing has happened yet) — or the resumption of an interrupted shift.
 pub struct ShiftOffer {
     pub path: PathBuf,
     pub side: PathBuf,
@@ -24,12 +24,12 @@ pub struct ShiftOffer {
     pub add: Vec<u8>,
     pub vol: Volume,
     pub drive: Drive,
-    /// Becsült idő-sáv (s).
+    /// Estimated time range (s).
     pub est: (f64, f64),
     pub free: Option<u64>,
-    /// `Some`: folytatás (az utolsó naplózott lépéssel).
+    /// `Some`: resumption (with the last journaled step).
     pub resume: Option<Option<Step>>,
-    /// Hány szakasz miatt kell (az új ajánlatnál).
+    /// How many spans require it (for a new offer).
     pub spans: usize,
 }
 
@@ -59,7 +59,7 @@ impl ShiftOffer {
         o
     }
 
-    /// Az eltolandó farok: `N − p`.
+    /// The tail to shift: `N − p`.
     pub fn tail(&self) -> u64 {
         self.plan.old_len - self.plan.p
     }
@@ -68,13 +68,13 @@ impl ShiftOffer {
         self.plan.new_len.saturating_sub(self.plan.old_len)
     }
 
-    /// Többlet lemezhely a művelet alatt: a növekedés + a napló (a végén törlődik).
+    /// Extra disk space during the operation: the growth + the journal (deleted at the end).
     pub fn extra_space(&self) -> u64 {
         self.growth() + shift::journal_bytes(&self.plan)
     }
 }
 
-/// A megerősítő ablak döntése.
+/// The confirmation dialog's decision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OfferChoice {
     None,
@@ -102,7 +102,8 @@ fn row(ui: &mut egui::Ui, k: &str, v: impl Into<RichText>) {
     ui.end_row();
 }
 
-/// A megerősítő ablak (modális, középen). Folytatásnál csak „Folytatás” / „Most nem” van.
+/// The confirmation dialog (modal, centered). When resuming, only „Folytatás” ("Continue") /
+/// „Most nem” ("Not now") are offered.
 pub fn show_offer(ctx: &egui::Context, o: &ShiftOffer) -> OfferChoice {
     let mut choice = OfferChoice::None;
     let resume = o.resume.is_some();
@@ -181,7 +182,7 @@ pub fn show_offer(ctx: &egui::Context, o: &ShiftOffer) -> OfferChoice {
                         ),
                     );
                     let w = o.vol.data + o.vol.journal;
-                    // Δ < blokk: (szinte) minden blokk naplózott → ≈ 2 × (N − p).
+                    // Δ < block: (almost) every block is journaled → ≈ 2 × (N − p).
                     let traffic = if o.vol.journal == 0 {
                         format!("≈ 1 × (N − p) = {}", human_bytes(w))
                     } else if o.vol.journal * 10 >= o.vol.data * 9 {
@@ -301,7 +302,7 @@ pub fn show_offer(ctx: &egui::Context, o: &ShiftOffer) -> OfferChoice {
     choice
 }
 
-/// A futó eltolás.
+/// The running shift.
 pub struct ShiftJob {
     pub path: PathBuf,
     pub total: u64,
@@ -311,11 +312,12 @@ pub struct ShiftJob {
     pub started: Instant,
     pub snap: Option<Snapshot>,
     pub est: (f64, f64),
-    /// A felhasználó megpróbálta bezárni az ablakot (megerősítés látszik).
+    /// The user tried to close the window (confirmation is showing).
     pub close_asked: bool,
 }
 
-/// Indítás háttérszálon (pánik-izolálva). Siker után a sidecar és a napló törlődik.
+/// Starts on a background thread (panic-isolated). On success the sidecar and the journal are
+/// deleted.
 pub fn spawn(
     o: ShiftOffer,
     snap: Option<Snapshot>,
@@ -335,8 +337,10 @@ pub fn spawn(
         .name("jv-shift".into())
         .spawn(move || {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                // Egy épp leálló saját szál miatti megosztási hibát a `shift::run` kizárólagos
-                // megnyitása maga vár ki (`retry_busy`) — előtte semmi nem íródik.
+                // A sharing violation caused by one of our own threads that is just shutting down
+                // is waited out by
+                // `shift::run`'s exclusive open itself (`retry_busy`) — nothing is written before
+                // that.
                 shift::run(&o.path, &o.side, &o.plan, &o.add, o.resume, &done2, None)
                     .and_then(|()| shift::finish(&o.path, &o.side))
             }));
@@ -362,7 +366,7 @@ pub fn spawn(
     })
 }
 
-/// A haladás-ablak. `true`: a felhasználó a megerősítés után mégis bezárja az ablakot.
+/// The progress dialog. `true`: the user closes the window anyway, after the confirmation.
 pub fn show_progress(ctx: &egui::Context, job: &mut ShiftJob) -> bool {
     let n = job.done.load(Ordering::Relaxed);
     let frac = n as f64 / job.total.max(1) as f64;

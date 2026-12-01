@@ -12,7 +12,7 @@ use std::time::Duration;
 
 const MIB: usize = 1024 * 1024;
 
-/// ~`target` bájtos JSON: `{"users":[{...}, ...]}` vegyes típusokkal és escape-ekkel.
+/// ~`target`-byte JSON: `{"users":[{...}, ...]}` with mixed types and escapes.
 fn gen_json(target: usize) -> Vec<u8> {
     let mut s = String::with_capacity(target + 1024);
     s.push_str("{\"meta\":{\"v\":1},\"users\":[");
@@ -102,7 +102,7 @@ fn stage_benches(c: &mut Criterion) {
                 black_box(builder.into_skeleton().containers.len())
             })
         });
-        // 4. fázis: chunk-lokális Stage 2 (párhuzamosítható rész) és a stitcher (szekvenciális rész).
+        // Phase 4: chunk-local Stage 2 (the parallelizable part) and the stitcher (sequential).
         g.bench_function("stage2_local_1thread", |b| {
             b.iter(|| {
                 let mut n = 0usize;
@@ -189,7 +189,8 @@ fn nav_benches(c: &mut Criterion) {
     let n = doc.child_count(users_ref);
     let mut g = c.benchmark_group("nav");
     g.sample_size(30);
-    // Egy képernyőnyi (50) sor a tömb véletlen pontjáról: checkpoint + < C bájt scan + 50 parse.
+    // One screenful (50 rows) from a random point of the array: checkpoint + < C bytes of scan
+    // + 50 parses.
     for at in [0u64, n / 2, n - 60] {
         g.bench_with_input(BenchmarkId::new("children_50_at", at), &at, |b, &at| {
             b.iter(|| black_box(doc.children(users_ref, at, 50).len()))

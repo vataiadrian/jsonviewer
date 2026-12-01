@@ -1,7 +1,7 @@
-# Egyfájlos, telepítés nélküli buildek Windowsra és Linuxra.
-# A macOS-build helyben készül: packaging/macos/build-universal.sh (a hosztolt macOS-runnerre
-# sokat kellett várni).
-# Indítás: `v*` tag pusholása (GitHub Release is készül), vagy kézzel (csak artifactok).
+# Single-file, install-free builds for Windows and Linux.
+# The macOS build is made locally: packaging/macos/build-universal.sh (hosted macOS runners
+# meant long queue waits).
+# Trigger: pushing a `v*` tag (also creates a GitHub Release), or manually (artifacts only).
 name: release
 
 on:
@@ -17,7 +17,7 @@ env:
 
 jobs:
   test:
-    name: teszt (${{ matrix.os }})
+    name: test (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -28,7 +28,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - name: Linux build-függőségek
+      - name: Linux build dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libxcb1-dev
       - run: cargo clippy --workspace --all-targets -- -D warnings
@@ -41,11 +41,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      # A .cargo/config.toml adja a `+crt-static`-ot: nincs VCRUNTIME140 / UCRT függőség.
+      # .cargo/config.toml supplies `+crt-static`: no VCRUNTIME140 / UCRT dependency.
       - run: cargo build --release -p jv-app
-      - name: Import-tábla ellenőrzése (nincs VC++ / UCRT DLL)
+      - name: Check import table (no VC++ / UCRT DLL)
         run: python tools/pe_imports.py target/release/jsonviewer.exe
-      - name: Csomag
+      - name: Package
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
@@ -58,22 +58,22 @@ jobs:
   linux:
     name: Linux x86_64 (glibc 2.35+, AppImage)
     needs: test
-    # Ubuntu 22.04: a bináris a glibc 2.35-ös és újabb rendszereken fut. A GitHub legfeljebb két
-    # GA Ubuntu-képet tart fenn (most 26.04 / 24.04 / 22.04 elérhető) — a 22.04 kivezetésekor
-    # ubuntu-24.04 (glibc 2.39) vagy egy régebbi glibc-s konténer (pl. manylinux) a csere.
+    # Ubuntu 22.04: the binary runs on systems with glibc 2.35 and newer. GitHub maintains at most
+    # two GA Ubuntu images (26.04 / 24.04 / 22.04 currently available) — when 22.04 is retired,
+    # replace it with ubuntu-24.04 (glibc 2.39) or an older-glibc container (e.g. manylinux).
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build-függőségek
+      - name: Build dependencies
         run: sudo apt-get update && sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libxcb1-dev file
       - run: cargo build --release -p jv-app
-      - name: Dinamikus függőségek (csak glibc / libgcc legyen)
+      - name: Dynamic dependencies (must be glibc / libgcc only)
         run: |
           ldd target/release/jsonviewer
-          echo "Legmagasabb igényelt glibc-szimbólum:"
+          echo "Highest required glibc symbol:"
           objdump -T target/release/jsonviewer | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1
-      - name: Önálló bináris
+      - name: Standalone binary
         run: |
           mkdir -p dist
           cp target/release/jsonviewer dist/jsonviewer-linux-x86_64
@@ -87,7 +87,7 @@ jobs:
           ln -s usr/bin/jsonviewer AppDir/AppRun
           curl -fsSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x appimagetool
-          # A runneren nincs FUSE: kicsomagolva futtatjuk.
+          # No FUSE on the runner: run it extracted.
           APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 ./appimagetool AppDir dist/jsonviewer-linux-x86_64.AppImage
       - uses: actions/upload-artifact@v7
         with:

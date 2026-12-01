@@ -1,6 +1,6 @@
-//! Szekvenciális olvasó a logikai dokumentumra (keresés, export, pipe) és a materializáló
-//! export (`.tmp` → fsync → rename). Saját fájl-handle-t nyit, a darablistáról és az add
-//! bufferről pillanatképet tart — a UI közben tovább szerkeszthet.
+//! Sequential reader over the logical document (search, export, pipe) and the materializing
+//! export (`.tmp` → fsync → rename). Opens its own file handle and snapshots the piece list and
+//! the add buffer, so the UI can keep editing meanwhile.
 
 use super::pieces::{Buf, Piece};
 use super::view::EditedSource;
@@ -20,7 +20,7 @@ pub struct PieceReader {
 }
 
 impl EditedSource {
-    /// Olvasó a logikai tartalomra (a `path` az alapfájl).
+    /// Reader over the logical content (`path` is the base file).
     pub fn reader(&self, path: &Path) -> io::Result<PieceReader> {
         Ok(PieceReader {
             file: File::open(path)?,
@@ -90,8 +90,8 @@ impl Read for PieceReader {
     }
 }
 
-/// Materializálás: `reader` → `out.tmp` → fsync → atomi csere `out`-ra. `progress(kiírt)`.
-/// A `.tmp` megszakításkor / hibánál törlődik; az `out` csak teljes siker után cserélődik.
+/// Materialize: `reader` → `out.tmp` → fsync → atomic replace of `out`. `progress(written)`.
+/// The `.tmp` is deleted on cancel / error; `out` is replaced only after full success.
 pub fn export(
     mut reader: impl Read,
     out: &Path,
@@ -131,7 +131,7 @@ pub fn export(
     res
 }
 
-/// Kiírás egy tetszőleges íróra (stdout-pipe).
+/// Write to an arbitrary writer (stdout pipe).
 pub fn pipe(mut reader: impl Read, w: &mut impl Write) -> io::Result<u64> {
     let n = io::copy(&mut reader, w)?;
     w.flush()?;

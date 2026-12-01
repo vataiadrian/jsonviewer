@@ -1,29 +1,32 @@
-//! Párhuzamos Stage 2: chunk-lokális építés + sorrendi összefűzés (stitch), pontosan a
-//! szekvenciális [`Builder`] eredményével egyezően.
+//! Parallel Stage 2: chunk-local build + in-order concatenation (stitch), matching the
+//! sequential [`Builder`] result exactly.
 //!
-//! ## Miért pontos?
-//! Egy chunkon belül megnyitott konténer állapota a nyitásától kezdve lokálisan ismert
-//! (`KeyOrClose` / `ValueOrClose`-zal indul), így a teljes belseje — gyerekszám, checkpointok,
-//! előléptetés (`T`), nyelvtani hibák és helyreállítás — lokálisan, a szekvenciálissal azonos
-//! módon számolható. Ezeket **szegmensnek** hívjuk (nyitó tokentől a záróig vagy a chunk végéig).
+//! ## Why is it exact?
+//! The state of a container opened within a chunk is known locally from its opening on
+//! (it starts in `KeyOrClose` / `ValueOrClose`), so its entire interior — child count,
+//! checkpoints, promotion (`T`), grammar errors and recovery — can be computed locally,
+//! identically to the sequential builder. We call these **segments** (from the opening token
+//! to the closing one or to the chunk end).
 //!
-//! Ami a chunk elején nyitott, ismeretlen külső keretre hat — a 0. relatív mélységű tokenek
-//! (vessző, kulcs, skalár, külső konténert záró zárójel, NDJSON-sorvég) —, azt a stitcher a
-//! valódi builderen **visszajátssza**. Ez tipikusan a tokenek kis töredéke: rekordtömbben
-//! elemenként egy vessző, NDJSON-ban soronként egy sorvég.
+//! Whatever affects the unknown outer frame open at the chunk start — tokens at relative
+//! depth 0 (comma, key, scalar, a bracket closing an outer container, NDJSON line end) — is
+//! **replayed** by the stitcher on the real builder. This is typically a small fraction of
+//! the tokens: one comma per element in a record array, one line end per line in NDJSON.
 //!
-//! Két helyzetben a lokális döntéshez külső tudás kellene; ekkor a szegmens elejétől a chunk
-//! végéig **nyers visszajátszás** jön (helyes, csak lassabb; hibás bemenetnél fordul elő):
-//! - nem egyező záró zárójel, amelynek nincs lokális párja (a szekvenciális a külső
-//!   keretek között keresne illeszkedőt);
-//! - NDJSON-sorvég nyitott lokális keretben (a szekvenciális a külső kereteket is lezárja).
+//! In two situations the local decision would need outside knowledge; then the segment is
+//! **raw-replayed** from its start to the chunk end (correct, just slower; happens only on
+//! malformed input):
+//! - a mismatched closing bracket with no local partner (the sequential builder would search
+//!   the outer frames for a match);
+//! - an NDJSON line end inside an open local frame (the sequential builder also closes the
+//!   outer frames).
 //!
-//! ## Konténer-indexek
-//! A szekvenciális builder a konténereket kezdőoffset szerinti (pre-order) sorrendben lépteti
-//! elő: a szülő span-je mindig ≥ a gyereké, és egy testvér még a következő megnyílása előtt
-//! eldől. A stitcher ezért egy szegmens alkalmazásakor ELŐBB a külső kereteket lépteti elő a
-//! szegmens utolsó tokenjéig, és csak utána fűzi be a szegmens (szintén start-sorrendű)
-//! konténereit — így az indexek, szülő-mutatók és mélységek bitre azonosak.
+//! ## Container indices
+//! The sequential builder promotes containers in start-offset (pre-order) order: a parent's
+//! span is always ≥ its child's, and a sibling is decided before the next one opens. So when
+//! applying a segment the stitcher FIRST promotes the outer frames up to the segment's last
+//! token, and only then splices in the segment's (also start-ordered) containers — so
+//! indices, parent pointers and depths are bit-identical.
 
 use super::builder::{Builder, Frame};
 use super::skeleton::{BigContainer, ContainerKind};
@@ -41,46 +44,46 @@ fn u32c(v: usize) -> u32 {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Item {
-    /// Ezeket a tokeneket (indexek a `ChunkTokens::positions`-ben) a stitcher visszajátssza.
+    /// These tokens (indices into `ChunkTokens::positions`) are replayed by the stitcher.
     Replay(Range<u32>),
-    /// Lokálisan feldolgozott szegmens (index a `segments`-ben).
+    /// Locally processed segment (index into `segments`).
     Segment(u32),
-    /// Innentől a chunk végéig minden token nyers visszajátszás.
+    /// From here to the end of the chunk, every token is raw-replayed.
     RawFrom(u32),
 }
 
-/// Tömör szegmensrekord (36 B): pozíciók token-indexként, tartományok `u32`-ként.
-/// Egy 1 MiB-os rekordtömb-chunkban ~5000 van belőle, ezért számít a mérete.
+/// Compact segment record (36 B): positions as token indices, ranges as `u32`.
+/// A 1 MiB record-array chunk has ~5000 of them, so the size matters.
 #[derive(Clone, Copy, Debug)]
 struct Segment {
     open_tok: u32,
-    /// Utolsó token (záró zárójel, vagy farok-szegmensnél a chunk utolsó tokenje).
+    /// Last token (closing bracket, or for a tail segment the chunk's last token).
     last_tok: u32,
-    /// A szegmens utolsó string-tokenje, vagy `NONE`.
+    /// The segment's last string token, or `NONE`.
     last_str_tok: u32,
-    /// Tartományok a `Stage2Chunk::containers` / `errors` vektorokban (scratch-indextér).
+    /// Ranges in the `Stage2Chunk::containers` / `errors` vectors (scratch index space).
     c_start: u32,
     c_end: u32,
     e_start: u32,
     e_end: u32,
     error_count: u32,
-    /// Farok: a chunk végén nyitva maradt keretek (`Stage2Chunk::tail`) a globális stackre kerülnek.
+    /// Tail: frames left open at the chunk end (`Stage2Chunk::tail`) go onto the global stack.
     tail: bool,
 }
 
-/// Egy chunk lokális Stage 2 eredménye.
+/// Local Stage 2 result of one chunk.
 #[derive(Debug, Default)]
 pub struct Stage2Chunk {
     items: Vec<Item>,
     segments: Vec<Segment>,
-    /// A scratch builder konténerei (0. = a külső keretet jelképező szentinel).
+    /// Containers of the scratch builder (index 0 = sentinel standing for the outer frame).
     containers: Vec<BigContainer>,
     errors: Vec<ParseError>,
     tail: Vec<Frame>,
 }
 
 impl Stage2Chunk {
-    /// Diagnosztika: hány tokent kell a stitchernek szekvenciálisan visszajátszania.
+    /// Diagnostics: how many tokens the stitcher must replay sequentially.
     pub fn replayed_tokens(&self, total_tokens: usize) -> usize {
         self.items
             .iter()
@@ -92,7 +95,7 @@ impl Stage2Chunk {
             .sum()
     }
 
-    /// Diagnosztika: a rekord hozzávetőleges heap-mérete bájtban.
+    /// Diagnostics: approximate heap size of the record in bytes.
     pub fn heap_bytes(&self) -> usize {
         self.items.capacity() * std::mem::size_of::<Item>()
             + self.segments.capacity() * std::mem::size_of::<Segment>()
@@ -132,7 +135,7 @@ fn close_segment(b: &Builder, o: &Open, last_tok: u32, tail: bool) -> Segment {
     }
 }
 
-/// Chunk-lokális Stage 2 (párhuzamosan futtatható, a chunk Pass B-je után).
+/// Chunk-local Stage 2 (can run in parallel, after the chunk's Pass B).
 pub fn local_stage2(bytes: &[u8], base: u64, toks: &ChunkTokens, cfg: &IndexConfig) -> Stage2Chunk {
     let mut b = Builder::new(cfg, 0);
     let mut out = Stage2Chunk::default();
@@ -147,7 +150,7 @@ pub fn local_stage2(bytes: &[u8], base: u64, toks: &ChunkTokens, cfg: &IndexConf
         let pos = base + u64::from(p);
         let kind = tok_kind(byte);
         let Some(o) = open.as_mut() else {
-            // 0. relatív mélység: a token a külső (ismeretlen) keretre hat.
+            // Relative depth 0: the token affects the outer (unknown) frame.
             if matches!(kind, Tok::ObjOpen | Tok::ArrOpen) {
                 if let Some(r) = replay_from.take() {
                     out.items.push(Item::Replay(r..ti));
@@ -160,7 +163,7 @@ pub fn local_stage2(bytes: &[u8], base: u64, toks: &ChunkTokens, cfg: &IndexConf
                     error_count: b.skel.error_count,
                     last_str_tok: NONE,
                 });
-                // A külső keretre gyakorolt hatást (value_start) a stitcher alkalmazza.
+                // The effect on the outer frame (value_start) is applied by the stitcher.
                 b.promote(pos);
                 b.stack.push(Frame::new(pos, open_kind(kind)));
             } else {
@@ -168,7 +171,7 @@ pub fn local_stage2(bytes: &[u8], base: u64, toks: &ChunkTokens, cfg: &IndexConf
             }
             continue;
         };
-        // Lokális keret(ek) nyitva: kell-e hozzá a külső stack ismerete?
+        // Local frame(s) open: does this need knowledge of the outer stack?
         let needs_outer = match kind {
             Tok::Newline => b.is_ndjson(),
             Tok::ObjClose | Tok::ArrClose => {
@@ -178,7 +181,7 @@ pub fn local_stage2(bytes: &[u8], base: u64, toks: &ChunkTokens, cfg: &IndexConf
             _ => false,
         };
         if needs_outer {
-            // Nyers visszajátszás a szegmens elejétől; a szegmens lokális eredménye eldobva.
+            // Raw replay from the segment start; the segment's local result is discarded.
             out.items.push(Item::RawFrom(o.open_tok));
             b.skel.containers.truncate(o.containers);
             b.skel.errors.truncate(o.errors);
@@ -212,7 +215,7 @@ pub fn local_stage2(bytes: &[u8], base: u64, toks: &ChunkTokens, cfg: &IndexConf
 }
 
 impl Builder {
-    /// Egy chunk lokális Stage 2 eredményének összefűzése (chunk-sorrendben kell hívni).
+    /// Stitches in one chunk's local Stage 2 result (must be called in chunk order).
     pub fn apply_stage2(
         &mut self,
         bytes: &[u8],
@@ -280,11 +283,13 @@ impl Builder {
         last_pos: u64,
         last_str: Option<u64>,
     ) {
-        // 1) Külső keretek előléptetése a szegmens utolsó tokenjéig (ők végig a stacken vannak).
+        // 1) Promote outer frames up to the segment's last token (they stay on the stack
+        //    throughout).
         self.promote(last_pos);
-        // 2) A nyitó token hatása a külső keretre (gyerek, checkpoint, nyelvtani állapot/hiba).
+        // 2) Effect of the opening token on the outer frame (child, checkpoint, grammar
+        //    state/error).
         self.value_start(open_pos);
-        // 3) A szegmens konténereinek befűzése: index-, szülő- és mélységeltolás.
+        // 3) Splice in the segment's containers: shift index, parent and depth.
         let outer = self.stack.last().and_then(|f| f.skel).unwrap_or(NONE);
         let depth_base = u32c(self.stack.len()) - 1;
         let global_base = u32c(self.skel.containers.len());
@@ -304,7 +309,8 @@ impl Builder {
                 self.skel.containers.push(c);
             }
         }
-        // 4) Hibák sorrendben (a globális korláttal), a lokálisan el nem tárolt többlet csak számláló.
+        // 4) Errors in order (with the global limit); any excess not stored locally is only
+        //    counted.
         let stored = st
             .errors
             .get(seg.e_start as usize..seg.e_end as usize)
@@ -316,7 +322,7 @@ impl Builder {
         if last_str.is_some() {
             self.last_string_start = last_str;
         }
-        // 5) Farok: a nyitva maradt lokális keretek a globális stackre kerülnek.
+        // 5) Tail: local frames left open go onto the global stack.
         if seg.tail {
             for f in &st.tail {
                 let mut f = f.clone();

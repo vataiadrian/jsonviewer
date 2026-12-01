@@ -1,5 +1,5 @@
-//! Vázlat-szerkesztő ablak (E1): egy érték / tag / NDJSON-sor szerkesztése élő validálással.
-//! A darablistához csak a „Mentés” után, validált produkcióként nyúlunk.
+//! Draft editor window (E1): edits a value / member / NDJSON line with live validation.
+//! The piece list is touched only on „Mentés” ("Save"), as a validated production.
 
 use crate::doc::OpenDoc;
 use eframe::egui::{self, Key, Modifiers, RichText};
@@ -8,10 +8,10 @@ use jv_core::edit::ops::{MAX_DRAFT, Op};
 use jv_core::edit::validate::{flatten_newlines, validate_value};
 use jv_core::window::Kind;
 
-/// Ekkora értéket töltünk be szerkesztésre (fölötte csak csere / törlés).
-/// (A szövegmező minden leütésnél újratördel — ennél nagyobb értéknél ez érezhetően lassú.)
+/// Largest value loaded for editing (above this only replace / delete).
+/// (The text field re-lays out on every keystroke — noticeably slow for larger values.)
 const PREFILL_LIMIT: u64 = 256 * 1024;
-/// Élő validálás eddig a méretig (fölötte mentéskor).
+/// Live validation up to this size (above it, on save).
 const LIVE_LIMIT: usize = 1024 * 1024;
 
 #[derive(Clone, Debug)]
@@ -43,11 +43,11 @@ pub struct EditDialog {
 pub enum DialogResult {
     Open,
     Cancelled,
-    /// Sikeres mentés: a végrehajtott műveletek címkéi és figyelmeztetései.
+    /// Successful save: labels and warnings of the executed operations.
     Committed(Vec<String>),
 }
 
-/// Bájt-offset → (sor, oszlop), 1-alapú.
+/// Byte offset → (line, column), 1-based.
 fn line_col(s: &str, at: usize) -> (usize, usize) {
     let head = s.get(..at.min(s.len())).unwrap_or(s);
     let line = head.matches('\n').count() + 1;
@@ -56,7 +56,7 @@ fn line_col(s: &str, at: usize) -> (usize, usize) {
 }
 
 impl EditDialog {
-    /// Meglévő érték (és objektumtagnál a kulcs) szerkesztése.
+    /// Edit an existing value (and, for an object member, its key).
     pub fn edit(d: &OpenDoc, path: &[u64]) -> Option<Self> {
         let info = d.info_at(path)?;
         let member = info.key.is_some();
@@ -89,7 +89,7 @@ impl EditDialog {
         })
     }
 
-    /// Új gyerek a `parent` konténer `at`-adik helyére.
+    /// New child at position `at` of container `parent`.
     pub fn insert(d: &OpenDoc, parent: &[u64], at: u64) -> Option<Self> {
         let object = match parent.is_empty() {
             true => false,
@@ -285,7 +285,7 @@ impl EditDialog {
                         Some(w) => format!("{} ({w})", out.label),
                         None => out.label,
                     });
-                    // A kulcs átnevezése után az érték ugyanazon az útvonalon van.
+                    // After a key rename the value is still at the same path.
                 }
                 Err(e) => {
                     self.error = Some(e);

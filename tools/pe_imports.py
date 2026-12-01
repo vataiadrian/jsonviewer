@@ -1,4 +1,4 @@
-"""PE import-tábla: a közvetlen és a késleltetett (delay-load) DLL-függőségek listája."""
+"""PE import table: lists the direct and the delay-loaded DLL dependencies."""
 import struct
 import sys
 
@@ -43,8 +43,8 @@ def imports(path):
     return out
 
 
-# Csak ezek a rendszer-DLL-ek megengedettek az egyfájlos Windows-buildben (minden Windows 10+
-# gépen ott vannak). A VCRUNTIME*/MSVCP*/api-ms-win-crt-* (Visual C++ / UCRT) tiltott.
+# The single-file Windows build may import only system DLLs (present on every Windows 10+
+# machine). VCRUNTIME*/MSVCP*/api-ms-win-crt-* (Visual C++ / UCRT) are forbidden.
 FORBIDDEN = ('vcruntime', 'msvcp', 'api-ms-win-crt-', 'ucrtbase')
 
 
@@ -59,6 +59,6 @@ if __name__ == '__main__':
             if n.lower().startswith(FORBIDDEN):
                 bad.append(n)
     if bad:
-        print('HIBA: nem statikus C runtime:', ', '.join(bad))
+        print('ERROR: C runtime is not static:', ', '.join(bad))
         sys.exit(1)
-    print('OK: nincs VC++ / UCRT függőség')
+    print('OK: no VC++ / UCRT dependency')

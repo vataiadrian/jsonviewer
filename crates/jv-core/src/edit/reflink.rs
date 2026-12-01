@@ -1,15 +1,15 @@
-//! E3, C osztály gyorsút: **reflink-splice** ott, ahol a fájlrendszer tud blokk-klónt
-//! (Windows: ReFS / Dev Drive, `FSCTL_DUPLICATE_EXTENTS_TO_FILE`). A képességet futásidőben,
-//! egy egyklaszteres próbával döntjük el — a fájlrendszer neve alapján nem.
+//! E3, class C fast path: **reflink splice** where the filesystem supports block cloning
+//! (Windows: ReFS / Dev Drive, `FSCTL_DUPLICATE_EXTENTS_TO_FILE`). The capability is decided
+//! at runtime by a single-cluster probe, not by the filesystem name.
 //!
-//! Recept (EDITING-RESEARCH 1. irány): új fájl ugyanabban a könyvtárban; a változatlan,
-//! klaszterhatárra eső szakaszok klónok (metaadat), a változott szakaszok köré igazított „híd”
-//! fizikailag íródik, és a híd végére annyi whitespace kerül, hogy a következő klón célja is
-//! klaszterhatárra essen; flush → atomi átnevezés a régire. Az átnevezés előtti összeomlás az
-//! eredetit érintetlenül hagyja.
+//! Recipe (EDITING-RESEARCH direction 1): a new file in the same directory; unchanged,
+//! cluster-aligned ranges are clones (metadata only), a cluster-aligned "bridge" around the
+//! changed ranges is written physically, and each bridge ends with enough whitespace that the
+//! next clone's target is cluster-aligned too; flush → atomic rename over the original. A crash
+//! before the rename leaves the original untouched.
 //!
-//! Linux (XFS / Btrfs `FICLONERANGE`) és macOS nincs megvalósítva: ott a próba `None`, és a
-//! farok-eltolás fut.
+//! Linux (XFS / Btrfs `FICLONERANGE`) and macOS are not implemented: there the probe returns
+//! `None` and the tail shift runs.
 
 use super::pieces::Anchor;
 use super::view::EditedSource;
@@ -17,7 +17,7 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// Blokk-klónozó: `src[src_off..+len)` → `dst[dst_off..)`.
+/// Block cloner: `src[src_off..+len)` → `dst[dst_off..)`.
 pub trait Cloner {
     fn clone_range(
         &self,
@@ -29,7 +29,7 @@ pub trait Cloner {
     ) -> io::Result<()>;
 }
 
-/// Szimulált klónozó (tesztekhez): fizikai másolás, de ellenőrzi a klaszter-igazítást.
+/// Simulated cloner (for tests): copies physically but checks cluster alignment.
 pub struct CopyCloner {
     pub cluster: u64,
 }
@@ -105,7 +105,7 @@ impl Cloner for CopyCloner {
     }
 }
 
-/// Valódi blokk-klón (ReFS / Dev Drive). Hívásonként < 4 GiB (a dokumentált korlát).
+/// Real block clone (ReFS / Dev Drive). Each call < 4 GiB (the documented limit).
 #[cfg(windows)]
 pub struct BlockClone;
 
@@ -124,7 +124,7 @@ impl Cloner for BlockClone {
         use windows_sys::Win32::System::Ioctl::{
             DUPLICATE_EXTENTS_DATA, FSCTL_DUPLICATE_EXTENTS_TO_FILE,
         };
-        const MAX: u64 = 1 << 31; // 2 GiB hívásonként (< 4 GiB, klaszter-többszörös)
+        const MAX: u64 = 1 << 31; // 2 GiB per call (< 4 GiB, a multiple of the cluster size)
         let mut done = 0;
         while done < len {
             let n = MAX.min(len - done);
@@ -135,7 +135,7 @@ impl Cloner for BlockClone {
                 ByteCount: i64::try_from(n).unwrap_or(i64::MAX),
             };
             let mut ret = 0u32;
-            // SAFETY: érvényes, nyitott handle-ök; a bemeneti struktúra mérete helyes, kimenet nincs.
+            // SAFETY: valid, open handles; the input struct size is correct, no output.
             let ok = unsafe {
                 DeviceIoControl(
                     dst.as_raw_handle(),
@@ -157,7 +157,7 @@ impl Cloner for BlockClone {
     }
 }
 
-/// A kötet klasztermérete.
+/// Cluster size of the volume.
 #[cfg(windows)]
 fn cluster_of(dir: &Path) -> Option<u64> {
     use std::os::windows::ffi::OsStrExt;
@@ -165,18 +165,18 @@ fn cluster_of(dir: &Path) -> Option<u64> {
     let abs = std::fs::canonicalize(dir).ok()?;
     let wide: Vec<u16> = abs.as_os_str().encode_wide().chain([0]).collect();
     let mut root = [0u16; 512];
-    // SAFETY: nullával lezárt bemenet, a kimeneti puffer hossza helyesen megadva.
+    // SAFETY: NUL-terminated input; the output buffer length is passed correctly.
     if unsafe { GetVolumePathNameW(wide.as_ptr(), root.as_mut_ptr(), root.len() as u32) } == 0 {
         return None;
     }
     let (mut spc, mut bps, mut free, mut total) = (0u32, 0u32, 0u32, 0u32);
-    // SAFETY: nullával lezárt gyökér-útvonal, négy írható u32 kimenet.
+    // SAFETY: NUL-terminated root path, four writable u32 outputs.
     let ok = unsafe { GetDiskFreeSpaceW(root.as_ptr(), &mut spc, &mut bps, &mut free, &mut total) };
     (ok != 0).then_some(u64::from(spc) * u64::from(bps))
 }
 
-/// Képesség-próba: egy klaszter klónozása két ideiglenes fájl között a megadott könyvtárban.
-/// `Some(klaszterméret)`, ha a blokk-klón működik (és bájtra helyes).
+/// Capability probe: clones one cluster between two temp files in the given directory.
+/// `Some(cluster_size)` if block cloning works (and is byte-exact).
 #[cfg(windows)]
 pub fn probe(dir: &Path) -> Option<u64> {
     let b = cluster_of(dir)?;
@@ -219,15 +219,15 @@ pub fn probe(_: &Path) -> Option<u64> {
     None
 }
 
-/// Az új fájl helye (ugyanabban a könyvtárban — a klón csak azonos köteten működik).
+/// Path of the new file (same directory — cloning only works within one volume).
 pub fn new_path(base: &Path) -> PathBuf {
     let mut s = base.as_os_str().to_owned();
     s.push(".jvnew");
     PathBuf::from(s)
 }
 
-/// Egy összevont híd: régi `[a0, s1)` ↔ logikai `[l0, l1)`, kitöltés `pad` bájt a `pad_at`
-/// logikai pozíciónál.
+/// One merged bridge: old `[a0, s1)` ↔ logical `[l0, l1)`, with `pad` padding bytes at
+/// logical position `pad_at`.
 struct Bridge {
     a0: u64,
     s1: u64,
@@ -237,20 +237,20 @@ struct Bridge {
     pad: u64,
 }
 
-/// Statisztika.
+/// Splice statistics.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SpliceStats {
     pub new_len: u64,
-    /// Fizikailag írt bájtok (hidak + a farok utolsó, nem teljes klasztere).
+    /// Bytes written physically (bridges + the last, partial cluster of the tail).
     pub written: u64,
-    /// Klónozott (metaadat) bájtok.
+    /// Cloned (metadata-only) bytes.
     pub cloned: u64,
-    /// A klaszter-igazításhoz beszúrt whitespace.
+    /// Whitespace inserted for cluster alignment.
     pub padding: u64,
 }
 
-/// Az új fájl felépítése: klónok + hidak. Az `out`-ot létrehozza / felülírja; az eredetihez
-/// nem nyúl. A logikai tartalom értéke egyezik a dokumentuméval (csak whitespace kerül bele).
+/// Builds the new file from clones + bridges. Creates / overwrites `out`; never touches the
+/// original. The logical content is value-equal to the document's (only whitespace is added).
 pub fn splice(
     src: &EditedSource,
     base: &Path,
@@ -261,9 +261,9 @@ pub fn splice(
     let b = cluster.max(1);
     let old_len = src.map.pieces.base_len();
     let pieces = &src.map.pieces;
-    // Hidak a szakaszok köré, klaszterhatárra igazítva, átfedésnél összevonva — előbb régi
-    // koordinátákban (tranzitív összevonás), a logikai határok csak utána (az összevont híd
-    // széle biztosan élő eredeti bájt).
+    // Bridges around the ranges, cluster-aligned and merged on overlap — first in old
+    // coordinates (transitive merging), logical bounds only afterwards (the edge of a merged
+    // bridge is guaranteed to be a live original byte).
     struct Raw {
         a0: u64,
         a: u64,
@@ -360,7 +360,7 @@ pub fn splice(
             cloner.clone_range(&f, &dst, cur_old, cur_new, aligned)?;
             st.cloned += aligned;
         }
-        // Az utolsó, nem teljes klaszter fizikailag (a klón csak teljes klasztert visz).
+        // The last, partial cluster is written physically (a clone only moves whole clusters).
         if tail > aligned {
             copy_range(
                 &f,
@@ -377,11 +377,11 @@ pub fn splice(
     Ok(st)
 }
 
-/// A kész `.jvnew` beiktatása. A hívó ELŐTTE elenged minden handle-t / leképezést a .json-ra.
-/// Sorrend: `Replace` rekord a sidecarba (flush — ez a commit-pont) → atomi átnevezés a régire →
-/// a sidecar törlése. A commit-pont előtti összeomlás után az eredeti érintetlen (a `.jvnew`
-/// eldobható), utána a [`recover`] előregörget. `fail_after_log`: teszt-összeomlás a commit-pont
-/// után, az átnevezés előtt.
+/// Commits the finished `.jvnew`. The caller must FIRST release every handle / mapping on the
+/// .json. Order: `Replace` record into the sidecar (flush — this is the commit point) → atomic
+/// rename over the original → delete the sidecar. A crash before the commit point leaves the
+/// original intact (the `.jvnew` is disposable); after it, [`recover`] rolls forward.
+/// `fail_after_log`: simulated crash after the commit point, before the rename (tests).
 pub fn install(base: &Path, side: &Path, new_len: u64, fail_after_log: bool) -> io::Result<()> {
     let out = new_path(base);
     if std::fs::metadata(&out)?.len() != new_len {
@@ -420,8 +420,8 @@ fn roll_forward(base: &Path, side: &Path, new_len: u64) -> io::Result<()> {
     }
 }
 
-/// Megnyitás előtti helyreállítás: ha a sidecar utolsó rekordja `Replace`, a csere előregördül
-/// (`Ok(true)`); egyébként egy ottmaradt `.jvnew` törlődik (`Ok(false)`).
+/// Pre-open recovery: if the sidecar's last record is `Replace`, the swap is rolled forward
+/// (`Ok(true)`); otherwise a leftover `.jvnew` is deleted (`Ok(false)`).
 pub fn recover(base: &Path, side: &Path) -> io::Result<bool> {
     let replace = match super::sidecar::read(side) {
         Ok(Some(l)) => l.records.iter().rev().find_map(|r| match r {

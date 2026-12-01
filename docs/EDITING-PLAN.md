@@ -1,73 +1,73 @@
-# Szerkesztés és írás — E0 terv (E1–E3)
+# Editing and writing — E0 plan (E1–E3)
 
-Alap: `docs/EDITING-RESEARCH.md` (4 rétegű hibrid), kód: `e816abf`. Jelölés: **[KÓD]** = a repóból
-olvasva / teszttel ellenőrizve; **[TERV]** = javaslat; **[BECSLÉS]** = nem mért.
+Basis: `docs/EDITING-RESEARCH.md` (4-layer hybrid), code: `e816abf`. Notation: **[CODE]** = read from the
+repo / verified by a test; **[PLAN]** = proposal; **[ESTIMATE]** = not measured.
 
-## 0. Röviden
+## 0. In brief
 
-- A Skeleton és a fizikai `Source` érintetlen marad. Fölöttük egy `EditMap` ül: darablista és
-  szerkezeti folt. A `nav::Doc` egy `IndexView`-n keresztül látja az indexet, és egy `EditView`-n
-  (`ByteSource`) keresztül a bájtokat. Szerkesztés nélkül mindkettő identitás.
-- Minden commit azonnal a `.jvedit` sidecarba kerül (append). A `.json` az E1-ben érintetlen.
-- Az E2 helyben ír (A és D osztály) undo-naplóval. Az E3 hozza a B osztályt, a reflinket és a
-  figyelmeztetéssel indított farok-eltolást.
-- **Pontosítás a specifikációhoz (E3):** a farok-eltolás valóban nem igényel második fájlt, és az
-  extra lemezhely tényleg csak a növekedés. A crash-biztos változat viszont az átfedő chunkokat
-  naplózza, így ha Δ < chunk, az írási forgalom **≈ 2 × (N − p)**. Ezt a megerősítő ablaknak ki
-  kell írnia (lásd 8.3).
+- The Skeleton and the physical `Source` stay untouched. An `EditMap` sits on top of them: a piece list and
+  a structural patch. `nav::Doc` sees the index through an `IndexView`, and the bytes through an `EditView`
+  (`ByteSource`). Without edits, both are the identity.
+- Every commit goes to the `.jvedit` sidecar immediately (append). The `.json` is untouched in E1.
+- E2 writes in place (classes A and D) with an undo log. E3 brings class B, reflink, and the
+  tail shift started behind a warning.
+- **Clarification of the spec (E3):** the tail shift really does not need a second file, and the
+  extra disk space really is only the growth. The crash-safe variant, however, journals the overlapping chunks,
+  so if Δ < chunk, the write traffic is **≈ 2 × (N − p)**. The confirmation dialog must
+  state this (see 8.3).
 
-## 1. Az E0 kérdéseire adott válaszok
+## 1. Answers to the E0 questions
 
-| Kérdés | Válasz | Hely |
+| Question | Answer | Location |
 |---|---|---|
-| Indítható-e a `parse_siblings` közvetlenül a `{` / `[` után (ha a 0. gyerek checkpointja törölt)? | **Igen.** A `FirstOrClose` állapot átugorja a whitespace-t. Üres konténer: `Complete`, hiba nélkül. Szóközzel kitöltött („helyben törölt”) tagok és NDJSON-sorok fölött is hibátlan. **Vesszőről indítva viszont `ExpectedValue` hibát ad**, ezért a fordítás sosem indíthat elválasztóról. Overlay-checkpoint **nem kell**: halott checkpoint esetén az előző élő checkpoint, végső esetben a `start + 1` a 0. ordinálissal. | `window/mod.rs:653-870`; teszt: `window/tests.rs` `siblings_can_start_right_after_open_bracket_and_over_blanked_members` **[KÓD, zöld]** |
-| A C-szabály (ablakon belül át nem pásztázható gyerek után checkpoint) túléli-e a törlést? | Igen. Helyben törlésnél a távolságok nem változnak; sidecaros törlésnél csak rövidülnek. A `nav` a `Budget`-megállásnál `checkpoint_exactly(ord)`-ra ugrik, ez logikai ordinálissal fordítva működik. | `nav.rs:59-66, 211-220` [KÓD] |
-| `index/parallel.rs` | A szerkesztés nem érinti, mert a builder csak eredeti térben fut. Egyetlen érintkezés: `apply_stage2 → add_lines` (a `line_table` formátumváltása). | `parallel.rs:216-273`, `builder.rs:167` [KÓD] |
-| `tree.rs` / `doc.rs` | A `refs: HashMap<útvonal, NodeRef>` a `NodeRef::Small(offset)` miatt offset-függő, ezért szerkesztéskor eldobandó (lustán újraépül). A sor-cache `version`-kulcsos, a `version++` elég. A `parent_kind` logikai offsettel olvas, az `EditView`-n át helyes. | `doc.rs:54, 63, 248-259, 388-403` [KÓD] |
-| `line_table` fogyasztói | Egyetlen fogyasztó: a hibalista sorszáma (`app.rs:714`). A stride-kulcsos tábla helyben írást (Δ = 0) túlél; a farok-eltolást nem. | `skeleton.rs:112-131` [KÓD] |
+| Can `parse_siblings` start directly after `{` / `[` (if the checkpoint of child 0 is deleted)? | **Yes.** The `FirstOrClose` state skips whitespace. Empty container: `Complete`, no error. It is also flawless over members and NDJSON lines filled with spaces ("deleted in place"). **Started from a comma, however, it returns an `ExpectedValue` error**, so translation must never start from a separator. An overlay checkpoint is **not needed**: on a dead checkpoint, use the previous live checkpoint, and as a last resort `start + 1` with ordinal 0. | `window/mod.rs:653-870`; test: `window/tests.rs` `siblings_can_start_right_after_open_bracket_and_over_blanked_members` **[CODE, green]** |
+| Does the C rule (checkpoint after a child that cannot be scanned past within the window) survive deletion? | Yes. With in-place deletion the distances do not change; with sidecar deletion they only shrink. On a `Budget` stop, `nav` jumps to `checkpoint_exactly(ord)`, which works when translated with a logical ordinal. | `nav.rs:59-66, 211-220` [CODE] |
+| `index/parallel.rs` | Editing does not affect it, because the builder only runs in original space. The single point of contact: `apply_stage2 → add_lines` (the format change of `line_table`). | `parallel.rs:216-273`, `builder.rs:167` [CODE] |
+| `tree.rs` / `doc.rs` | `refs: HashMap<path, NodeRef>` is offset-dependent because of `NodeRef::Small(offset)`, so it must be dropped on edit (rebuilt lazily). The row cache is keyed by `version`; `version++` is enough. `parent_kind` reads with a logical offset and is correct through the `EditView`. | `doc.rs:54, 63, 248-259, 388-403` [CODE] |
+| `line_table` consumers | A single consumer: the line number in the error list (`app.rs:714`). The stride-keyed table survives in-place writes (Δ = 0); it does not survive the tail shift. | `skeleton.rs:112-131` [CODE] |
 
-További tények, amelyek alakítják a tervet:
+Further facts that shape the plan:
 
-- **mmap és darabhatár.** mmap módban a `Source::window` a teljes fájlt adja (`source.rs:258-268`), a
-  `Bytes::window(data, base, file_len)` pedig tetszőleges bázist kezel (`bytes.rs:26-32`). Így az
-  `EditView` egy darabon belül másolás nélkül, átbázisolt szelettel szolgál ki. Darabhatáron
-  átnyúló ablaknál ≤ 704 KiB-ot másol (`nav.rs:78-80`).
-- **A `Source` nem `Send`** (`Rc`/`RefCell` a pread-cache-ben, `source.rs:32-43`). Az E2 worker-szálas
-  unmapjéhez a `Mmap`-et ki kell emelni belőle (`Source::detach_map() -> Option<Mmap>`).
-- **Keresés.** A `search_reader_with<R: Read>` (`search.rs:118`) olvasóval dolgozik. A logikai
-  keresés így csak egy `PieceReader: Read`, a kereső magja nem változik.
-- **Stdout-pipe.** Release-ben `windows_subsystem = "windows"` (`main.rs:2`). Átirányított stdout
-  esetén az örökölt handle várhatóan működik [KÖV., E1-ben ellenőrzendő]. Ha nem, egy külön,
-  konzolos `jv-export` bin kell.
-- **Függőségek.** A `windows-sys 0.61.2` és a `crc32fast` már ott van a `Cargo.lock`-ban
-  (tranzitívan). Közvetlen függőségként új letöltést nem hoznak. A `reflink-copy` csak az E3-ban
-  kerül be.
-- **Doksi-adósság.** A kutatás által jelzett ellentmondásokat (`line_stride` 1 MiB, T = 256 KiB,
-  `Root` kind) az E1 ARCHITECTURE-frissítése javítja.
+- **mmap and piece boundaries.** In mmap mode, `Source::window` returns the whole file (`source.rs:258-268`), and
+  `Bytes::window(data, base, file_len)` handles an arbitrary base (`bytes.rs:26-32`). So the
+  `EditView` serves within a piece without copying, with a rebased slice. For a window spanning a piece
+  boundary it copies ≤ 704 KiB (`nav.rs:78-80`).
+- **`Source` is not `Send`** (`Rc`/`RefCell` in the pread cache, `source.rs:32-43`). For the E2 worker-thread
+  unmap, the `Mmap` must be extracted from it (`Source::detach_map() -> Option<Mmap>`).
+- **Search.** `search_reader_with<R: Read>` (`search.rs:118`) works with a reader. Logical
+  search is therefore just a `PieceReader: Read`; the search core does not change.
+- **Stdout pipe.** In release, `windows_subsystem = "windows"` (`main.rs:2`). With redirected stdout
+  the inherited handle is expected to work [INFERENCE, to verify in E1]. If not, a separate
+  console `jv-export` bin is needed.
+- **Dependencies.** `windows-sys 0.61.2` and `crc32fast` are already in `Cargo.lock`
+  (transitively). As direct dependencies they bring no new downloads. `reflink-copy` is only added
+  in E3.
+- **Doc debt.** The contradictions flagged by the research (`line_stride` 1 MiB, T = 256 KiB,
+  `Root` kind) are fixed by the E1 ARCHITECTURE update.
 
-## 2. Modulok
+## 2. Modules
 
-| Modul | Crate | Felelősség | Fázis |
+| Module | Crate | Responsibility | Phase |
 |---|---|---|---|
-| `edit/anchor.rs` | jv-core | `Anchor` (eredeti vagy add-buffer koordináta) | E1 |
-| `edit/pieces.rs` | jv-core | `PieceTable`: darablista, prefix-összegek, logikai ↔ anchor fordítás, splice | E1 |
-| `edit/patch.rs` | jv-core | `StructPatch`: elavult tartományok, overlay-konténerek, gyerek-delták, relokációk | E1 (relokáció: E3) |
+| `edit/anchor.rs` | jv-core | `Anchor` (original or add-buffer coordinate) | E1 |
+| `edit/pieces.rs` | jv-core | `PieceTable`: piece list, prefix sums, logical ↔ anchor translation, splice | E1 |
+| `edit/patch.rs` | jv-core | `StructPatch`: stale ranges, overlay containers, child deltas, relocations | E1 (relocation: E3) |
 | `edit/view.rs` | jv-core | `EditView: ByteSource`, `IndexView` (+ `BigLookup`), `PieceReader: Read` | E1 |
-| `edit/validate.rs` | jv-core | Szigorú RFC 8259 validátor a vázlatokhoz (a toleráns ablak-parsert nem érinti) | E1 |
-| `edit/ops.rs` | jv-core | Produkciók: érték csere, kulcs átnevezés, beszúrás, törlés, NDJSON-sor; `Txn`, undo/redo | E1 |
-| `edit/sidecar.rs` | jv-core | `.jvedit` formátum, ujjlenyomat, írás/újrajátszás, csonkolás | E1 (+E2/E3 rekordok) |
-| `edit/guard.rs` | jv-core | `BaseGuard`: az alapfájl `FILE_SHARE_WRITE` nélküli handle-je, egyben író handle | E1 |
-| `edit/inplace.rs` | jv-core | A/D osztály: piszkos szakaszok, padding, undo-napló, helyreállítás | E2 |
-| `edit/slack.rs` | jv-core | B osztály: lopási sorrend, régió-újraírás | E3 |
-| `edit/reflink.rs`, `edit/shift.rs` | jv-core | C osztály: képesség-próba + splice; farok-eltolás haladási naplóval | E3 |
+| `edit/validate.rs` | jv-core | Strict RFC 8259 validator for drafts (does not affect the tolerant window parser) | E1 |
+| `edit/ops.rs` | jv-core | Productions: value replace, key rename, insert, delete, NDJSON line; `Txn`, undo/redo | E1 |
+| `edit/sidecar.rs` | jv-core | `.jvedit` format, fingerprint, write/replay, truncation | E1 (+E2/E3 records) |
+| `edit/guard.rs` | jv-core | `BaseGuard`: a handle to the base file without `FILE_SHARE_WRITE`, also the write handle | E1 |
+| `edit/inplace.rs` | jv-core | Class A/D: dirty spans, padding, undo log, recovery | E2 |
+| `edit/slack.rs` | jv-core | Class B: stealing order, region rewrite | E3 |
+| `edit/reflink.rs`, `edit/shift.rs` | jv-core | Class C: capability probe + splice; tail shift with a progress journal | E3 |
 | `index/skeleton.rs` | jv-core | `line_table` → `Vec<LineMark>`; `Skeleton::rebase` (E3) | E1 / E3 |
 | `rows.rs` | jv-core | `RowModel::splice_children` | E1 |
-| `edit_ui.rs` | jv-app | Vázlat-szerkesztő, narancs sáv, export-párbeszéd, E3-ban megerősítő ablak és progress | E1–E3 |
+| `edit_ui.rs` | jv-app | Draft editor, orange bar, export dialog, in E3 confirmation dialog and progress | E1–E3 |
 
-## 3. Adatstruktúrák (E1)
+## 3. Data structures (E1)
 
 ```rust
-// edit/anchor.rs — tartós pozíció: soha nem mozdul, a logikai offset belőle számolódik.
+// edit/anchor.rs — durable position: never moves, the logical offset is computed from it.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum Anchor { Orig(u64), Add(u64) }
 
@@ -76,306 +76,306 @@ pub enum Anchor { Orig(u64), Add(u64) }
 pub struct Piece { pub buf: Buf, pub start: u64, pub len: u64, pub nl: u64 } // Buf = Orig | Add
 pub struct PieceTable {
     pieces: Vec<Piece>,
-    lstart: Vec<u64>,     // logikai kezdet (prefix-összeg); partition_point → O(log P)
-    nl_before: Vec<u64>,  // '\n' prefix-összeg (logikai sorszám)
-    orig_ix: Vec<u32>,    // az Orig darabok indexei — eredeti offset szerint MONOTON (v1: nincs mozgatás)
-    add_ix: Vec<u32>,     // az Add darabok indexei add-offset szerint rendezve
+    lstart: Vec<u64>,     // logical start (prefix sum); partition_point → O(log P)
+    nl_before: Vec<u64>,  // '\n' prefix sum (logical line number)
+    orig_ix: Vec<u32>,    // indices of the Orig pieces — MONOTONIC by original offset (v1: no moves)
+    add_ix: Vec<u32>,     // indices of the Add pieces, sorted by add offset
     len: u64,
 }
 impl PieceTable {
-    pub fn identity(file_len: u64) -> Self;               // 1 Orig darab; gyors út: is_identity()
-    pub fn anchor(&self, l: u64) -> Anchor;               // logikai → anchor
-    pub fn logical(&self, a: Anchor) -> Option<u64>;      // None: a bájt törölve
-    pub fn logical_floor(&self, a: Anchor) -> u64;        // törölt → a törlés helye (monoton kulcs)
-    pub fn splice(&mut self, at: u64, remove: u64, insert: &[Piece]) -> Vec<Piece>; // → kivett darabok
+    pub fn identity(file_len: u64) -> Self;               // 1 Orig piece; fast path: is_identity()
+    pub fn anchor(&self, l: u64) -> Anchor;               // logical → anchor
+    pub fn logical(&self, a: Anchor) -> Option<u64>;      // None: the byte is deleted
+    pub fn logical_floor(&self, a: Anchor) -> u64;        // deleted → the deletion point (monotonic key)
+    pub fn splice(&mut self, at: u64, remove: u64, insert: &[Piece]) -> Vec<Piece>; // → removed pieces
 }
 
-// edit/patch.rs — minden, amiben a logikai szerkezet eltér a Skeletontól.
+// edit/patch.rs — everything in which the logical structure differs from the Skeleton.
 pub struct StructPatch {
-    /// Eredeti tartományok, amelyekről a Skeleton már nem mond igazat (rendezett, összefésült).
-    /// E1-ben = a kivett Orig tartományok; E2-ben a helyben felülírtak is ide kerülnek.
+    /// Original ranges about which the Skeleton no longer tells the truth (sorted, merged).
+    /// In E1 = the removed Orig ranges; in E2 the ranges overwritten in place also go here.
     stale: Vec<Range<u64>>,
     overlay: Vec<OverlayContainer>,
-    child_delta: Vec<ChildDelta>,            // konténerenként, logikai pozíció szerint rendezve
-    relocations: Vec<(u64, u64)>,            // E3/B: régión belül elcsúszott anchorok (régi → új)
+    child_delta: Vec<ChildDelta>,            // per container, sorted by logical position
+    relocations: Vec<(u64, u64)>,            // E3/B: anchors shifted within a region (old → new)
 }
-pub struct OverlayContainer {               // előléptetett kis konténer vagy nagy beillesztés mini-indexe
-    pub start: Anchor, pub last: Anchor,     // last = a záró zárójel (end = logical(last) + 1)
+pub struct OverlayContainer {               // promoted small container or mini-index of a large paste
+    pub start: Anchor, pub last: Anchor,     // last = the closing bracket (end = logical(last) + 1)
     pub kind: ContainerKind, pub child_count: u64, pub parent: ContainerId,
     pub checkpoints: Vec<(Anchor, u64)>,
 }
 pub struct ChildDelta { pub container: ContainerId, pub at: Anchor, pub delta: i64 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum ContainerId { Base(u32), Overlay(u32) }
-// A NodeRef::Big(u32)-ben: overlay = 0x8000_0000 | k. Az alap-Vec az indexelés alatt nő, ezért
-// az „index ≥ alaphossz” séma ütközne.
+// In NodeRef::Big(u32): overlay = 0x8000_0000 | k. The base Vec grows during indexing, so
+// the "index ≥ base length" scheme would collide.
 
 pub struct EditMap {
     pub pieces: PieceTable,
-    pub add: Vec<u8>,                        // append-only add buffer (v1: memóriában, ≤ 256 MiB)
+    pub add: Vec<u8>,                        // append-only add buffer (v1: in memory, ≤ 256 MiB)
     pub patch: StructPatch,
     undo: Vec<Txn>, redo: Vec<Txn>,
     pub version: u64,
 }
 pub struct Txn {
     pub seq: u64, pub at: u64, pub removed: Vec<Piece>, pub inserted: Vec<Piece>,
-    pub patch: PatchDelta,                   // gyerek-delták, új overlay, új stale tartományok
+    pub patch: PatchDelta,                   // child deltas, new overlay, new stale ranges
     pub rows: RowSplice,                     // { parent_path, at_ordinal, removed, inserted }
-    pub label: String,                       // „$.users[5].email átírva”
+    pub label: String,                       // „$.users[5].email átírva” ("$.users[5].email rewritten")
 }
 
 // edit/view.rs
 pub struct EditView<'a> { src: &'a Source, map: &'a EditMap }      // impl ByteSource
 pub struct IndexView<'a> { skel: &'a Skeleton, map: Option<&'a EditMap> } // impl BigLookup
-// container(id) → CView { start, end, child_count, kind } logikai értékekkel;
-// checkpoint_for_ordinal / _for_offset / _exactly: bináris keresés az EREDETI checkpoint-Vec-en,
-// monoton fordított kulccsal (ordinal + Σdelta, illetve logical_floor), majd visszalépés a halott
-// bejegyzéseken. Egy érték-szintű commit szülőnként legfeljebb 1 checkpointot öl meg, így a
-// visszalépés O(szerkesztések).
+// container(id) → CView { start, end, child_count, kind } with logical values;
+// checkpoint_for_ordinal / _for_offset / _exactly: binary search on the ORIGINAL checkpoint Vec,
+// with a monotonic translated key (ordinal + Σdelta, or logical_floor), then stepping back over dead
+// entries. A value-level commit kills at most 1 checkpoint per parent, so the
+// step-back is O(edits).
 
-// index/skeleton.rs — explicit párok a stride-kulcs helyett (50 GB-nál +0,4 MB) [BECSLÉS].
+// index/skeleton.rs — explicit pairs instead of the stride key (+0.4 MB at 50 GB) [ESTIMATE].
 pub struct LineMark { pub offset: u64, pub newlines_before: u64 }
 ```
 
-**`nav::Doc` átállása.** `Doc<'a, S> { src: &S, ix: IndexView<'a>, budget }`. A `skel.container(..)`,
-`big_at`, `checkpoint_*` és `BigLookup for Skeleton` hívások mind az `IndexView`-n mennek át.
-`map = None` esetén minden ág identitás. A regressziót a `measure.ps1` és a meglévő benchmark méri.
+**Switching `nav::Doc` over.** `Doc<'a, S> { src: &S, ix: IndexView<'a>, budget }`. The `skel.container(..)`,
+`big_at`, `checkpoint_*` and `BigLookup for Skeleton` calls all go through the `IndexView`.
+With `map = None` every branch is the identity. Regression is measured by `measure.ps1` and the existing benchmark.
 
-**`ByteSource for EditView`.** Ha `[start, start + len)` egy darabon belül van, zero-copy:
-`Bytes::window(darab_szelete, logikai_kezdet, logikai_hossz)`. Ha az ablak darabhatáron nyúlik
-át, egy `Win::Owned` másolatot ad (≤ 704 KiB, mmap-en is). Identitásnál közvetlen delegálás.
+**`ByteSource for EditView`.** If `[start, start + len)` is within one piece, zero-copy:
+`Bytes::window(piece_slice, logical_start, logical_len)`. If the window spans a piece
+boundary, it returns a `Win::Owned` copy (≤ 704 KiB, on mmap too). For the identity, direct delegation.
 
-**Fordítási hívások képkockánként.** Egy látható ablak kb. 1–4 `children` hívás, és mindegyik
-legfeljebb néhány fordítás (checkpoint + `big_child` gyerekenként). Az 50 látható sorra így
-≤ ~200 × O(log P) jut.
+**Translation calls per frame.** A visible window is about 1–4 `children` calls, and each is
+at most a few translations (checkpoint + `big_child` per child). For the 50 visible rows that comes to
+≤ ~200 × O(log P).
 
-## 4. Szerkesztési produkciók (E1)
+## 4. Edit productions (E1)
 
-Minden művelet egy **teljes értéket vagy tagot** cserél egy teljesre, elválasztóival együtt. Így a
-lexer-állapot és a mélység a szerkesztés végén ugyanaz, mint előtte. A vázlat a `validate.rs`
-szigorú validátorán megy át; a számokat és a stringeket bájtra pontosan megtartjuk (N1 tilos).
+Every operation replaces a **complete value or member** with a complete one, together with its separators. So the
+lexer state and the depth at the end of the edit are the same as before. The draft goes through the
+strict validator in `validate.rs`; numbers and strings are kept byte-exact (N1 forbidden).
 
-| Művelet | Kivett logikai tartomány | Beszúrt bájtok | Szerkezeti folt |
+| Operation | Removed logical range | Inserted bytes | Structural patch |
 |---|---|---|---|
-| Érték cseréje | `[value, value_end)` | a vázlat | régi nagy konténer és utódai `stale`; új nagy érték: overlay mini-index |
-| Kulcs átnevezése | `[key, key_end)` | JSON-string | — (duplikált kulcs: kis konténerben tiltás, > 4096 tagnál figyelmeztetés) |
-| Beszúrás a k. testvér után | üres, `at = end(k)` | `,` + a k. testvér előtti whitespace + vázlat | szülő: `ChildDelta +1`; sorok: `splice_children(+1)` |
-| Beszúrás üres konténerbe | üres, `at = start + 1` | vázlat | ua. |
-| Törlés (nem utolsó) | `[start(k), start(k+1))` | — | `ChildDelta −1`; a k. checkpoint halott |
-| Törlés (utolsó, k > 0) | `[end(k−1), end(k))` (az előző vesszővel) | — | ua. |
-| NDJSON-sor szerkesztése / törlése / hozzáfűzése | a sor értéke / a sor + `\n` / üres a logikai EOF-on | vázlat / — / (`\n` ha kell) + rekord + `\n` | gyökér `ChildDelta` |
+| Replace value | `[value, value_end)` | the draft | old large container and its descendants `stale`; new large value: overlay mini-index |
+| Rename key | `[key, key_end)` | JSON string | — (duplicate key: forbidden in a small container, warning above 4096 members) |
+| Insert after sibling k | empty, `at = end(k)` | `,` + the whitespace before sibling k + draft | parent: `ChildDelta +1`; rows: `splice_children(+1)` |
+| Insert into empty container | empty, `at = start + 1` | draft | same |
+| Delete (not last) | `[start(k), start(k+1))` | — | `ChildDelta −1`; checkpoint k is dead |
+| Delete (last, k > 0) | `[end(k−1), end(k))` (with the preceding comma) | — | same |
+| Edit / delete / append NDJSON line | the line's value / the line + `\n` / empty at the logical EOF | draft / — / (`\n` if needed) + record + `\n` | root `ChildDelta` |
 
-- **Mikor szerkeszthető?** Ha a célérték teljesen indexelt (`value_end ≤ indexed_until`). A nyitott
-  (`OPEN_END`) szülőbe beszúrni szabad: a delta relatív, az indexelő abszolút `child_count`-ja
-  mellé adódik.
-- **Előléptetés.** Ha egy kis ős logikai span-je ≥ T, az `index_slice` lefut a logikai bájtjain
-  (≤ T + vázlat), és az eredmény overlay-konténer lesz anchorokkal. Ugyanez a mini-index a nagy
-  beillesztéshez.
-- **`RowModel::splice_children(path, at, removed, inserted)`.** Az `at + removed` feletti ordinálisú
-  kinyitott gyerekek eltolódnak, a köztük lévők kiesnek, a `child_count` igazodik. O(kinyitott
-  gyerek).
-- **Undo/redo.** Az inverz splice a kivett darabokat teszi vissza (hivatkozást, nem bájtot), a folt
-  és a sor-splice inverzével együtt. A `refs` cache-t minden commit eldobja.
+- **When is it editable?** If the target value is fully indexed (`value_end ≤ indexed_until`). Inserting into an open
+  (`OPEN_END`) parent is allowed: the delta is relative and is added on top of the indexer's absolute
+  `child_count`.
+- **Promotion.** If the logical span of a small ancestor is ≥ T, `index_slice` runs on its logical bytes
+  (≤ T + draft), and the result becomes an overlay container with anchors. The same mini-index serves a large
+  paste.
+- **`RowModel::splice_children(path, at, removed, inserted)`.** Expanded children with an ordinal above `at + removed`
+  shift, those in between drop out, and `child_count` adjusts. O(expanded
+  children).
+- **Undo/redo.** The inverse splice puts back the removed pieces (references, not bytes), together with the inverse
+  of the patch and the row splice. Every commit drops the `refs` cache.
 
-## 5. Sidecar: `.jvedit` (E1 mag; E2/E3 rekordokkal bővül)
+## 5. Sidecar: `.jvedit` (E1 core; extended with E2/E3 records)
 
-**Hely.** A fájl mellett, `<név>.jvedit` néven. Ha a könyvtár nem írható:
+**Location.** Next to the file, named `<name>.jvedit`. If the directory is not writable:
 `%LOCALAPPDATA%\jsonviewer\sidecar\<fileid-hex>.jvedit`.
 
-**Fejléc.** Két 4 KiB-os slot (A/B). Mindkettőben `seq` és CRC32 van; a nagyobb `seq`-ű érvényes
-slot számít, így a fejléc frissítése sosem marad félkész.
+**Header.** Two 4 KiB slots (A/B). Both contain `seq` and a CRC32; the valid slot with the higher `seq`
+wins, so a header update is never left half-done.
 
-| Offset | Méret | Mező |
+| Offset | Size | Field |
 |---|---|---|
 | 0 | 8 | magic `JVEDIT\0\x1A` |
-| 8 | 2 + 2 | formátumverzió (1), flags (pl. NDJSON „törlés + új verzió EOF-ra”) |
+| 8 | 2 + 2 | format version (1), flags (e.g. NDJSON "delete + new version at EOF") |
 | 16 | 8 | `seq` |
-| 24 | 8 + 8 | alapfájl mérete, mtime (ns) |
-| 40 | 8 + 16 | kötet-sorozatszám + 128 bites FileId (`FILE_ID_INFO`); Unixon dev + ino |
-| 72 | 4 × 64 | 64 minta CRC32-je (4 KiB-os minták: első, utolsó, egyenletesen; mintánként, hogy egy saját helyben írás után a nem érintett minták külön ellenőrizhetők legyenek) |
-| 4092 | 4 | a slot CRC32-je |
+| 24 | 8 + 8 | base file size, mtime (ns) |
+| 40 | 8 + 16 | volume serial number + 128-bit FileId (`FILE_ID_INFO`); on Unix dev + ino |
+| 72 | 4 × 64 | CRC32 of 64 samples (4 KiB samples: first, last, evenly spaced; per sample, so that after our own in-place write the unaffected samples can be checked separately) |
+| 4092 | 4 | CRC32 of the slot |
 
-**Rekordok** (8192-től): `[u32 len][u8 kind][payload][u32 crc32(kind ‖ payload)]`.
+**Records** (from 8192): `[u32 len][u8 kind][payload][u32 crc32(kind ‖ payload)]`.
 
-| Kind | Payload | Fázis |
+| Kind | Payload | Phase |
 |---|---|---|
-| 1 `AddBytes` | add-offset, bájtok | E1 |
-| 2 `Txn` | seq, at, remove_len, beszúrt darab-hivatkozások (`Orig{start,len}` / `Add{start,len}`), `PatchDelta`, `RowSplice`, címke | E1 |
+| 1 `AddBytes` | add offset, bytes | E1 |
+| 2 `Txn` | seq, at, remove_len, inserted piece references (`Orig{start,len}` / `Add{start,len}`), `PatchDelta`, `RowSplice`, label | E1 |
 | 3 `Undo` / 4 `Redo` | seq | E1 |
-| 10 `InPlaceIntent` / 11 `InPlaceDone` | id, 4 KiB-ra igazított régió, pre-/post-CRC, pre-image / id | E2 |
-| 12 `Materialized` | mely tranzakciók kerültek a .json-ba, add → orig leképezés | E2 |
-| 20–23 `Shift*` | szándék (p, Δ, N, chunk), journal-slot, haladás, kész | E3 |
+| 10 `InPlaceIntent` / 11 `InPlaceDone` | id, region aligned to 4 KiB, pre-/post-CRC, pre-image / id | E2 |
+| 12 `Materialized` | which transactions went into the .json, add → orig mapping | E2 |
+| 20–23 `Shift*` | intent (p, Δ, N, chunk), journal slot, progress, done | E3 |
 
-**Írás és tartósság.**
-- Minden commit azonnal `write` a sidecarba, így egy folyamat-összeomlást túlél.
-- A `Ctrl+S` `FlushFileBuffers`-t hív (áramkimaradás ellen); ugyanez történik bezáráskor is.
-  Interaktív ütemben ez néhány KB, ms alatt.
-- A sidecar az első commitnál jön létre; utána flush (Unixon a könyvtáré is).
+**Writing and durability.**
+- Every commit is immediately a `write` to the sidecar, so it survives a process crash.
+- `Ctrl+S` calls `FlushFileBuffers` (against power loss); the same happens on close.
+  At interactive pace this is a few KB, under a ms.
+- The sidecar is created at the first commit; then flush (on Unix, the directory's too).
 
-**Megnyitás.**
-1. Ha van sidecar: fejléc → ujjlenyomat (méret + mtime + FileId + 64 minta).
-2. Eltérésnél: **soha nem alkalmazzuk**. Sáv: „A .json megváltozott a sidecar óta. [Sidecar
-   félretétele] [Megnyitás nélküle]”.
-3. Egyezésnél: újrajátszás az első hibás vagy csonka rekordig, ott csonkolás.
+**Opening.**
+1. If there is a sidecar: header → fingerprint (size + mtime + FileId + 64 samples).
+2. On mismatch: **never applied**. Bar: „A .json megváltozott a sidecar óta. [Sidecar
+   félretétele] [Megnyitás nélküle]” ("The .json has changed since the sidecar. [Set sidecar aside] [Open without it]").
+3. On match: replay up to the first bad or truncated record, truncating there.
 
-A szerkezeti folt (gyerek-delták, overlay) a rekordban tárolt tény, nem újraszámolt. Így az
-újrajátszáshoz nem kell kész index.
+The structural patch (child deltas, overlay) is a fact stored in the record, not recomputed. So
+replay does not need a finished index.
 
-**Zár (`BaseGuard`).** Az első committól addig él, amíg a sidecar ki nem ürül (vagy az app be nem
-záródik). A handle olvas-ír (ha lehet) és `FILE_SHARE_READ | FILE_SHARE_DELETE` megosztású:
-- Külső író nem nyithatja meg a fájlt (32-es hiba). A saját indexelő- és olvasó-handle-ök
-  kompatibilisek. Az E2 írásai ugyanezen a handle-en mennek, így nincs saját megosztási ütközés.
-- Ha a guard nem nyitható, mert más már írásra tartja: sárga sáv, „Más program írásra nyitva tartja
-  a fájlt — a módosítások a sidecarban maradnak, a helyben írás tiltva.”
-- Unixon nincs kötelező zár. Ott a jv-watch ujjlenyomat-eltérése piros sávot ad, és a helyben írás
-  letiltódik.
+**Lock (`BaseGuard`).** Lives from the first commit until the sidecar is emptied (or the app
+closes). The handle is read-write (if possible) and shared as `FILE_SHARE_READ | FILE_SHARE_DELETE`:
+- An external writer cannot open the file (error 32). Our own indexer and reader handles are
+  compatible. E2's writes go through this same handle, so there is no self-inflicted sharing conflict.
+- If the guard cannot be opened because someone else already holds the file for writing: yellow bar, „Más program írásra nyitva tartja
+  a fájlt — a módosítások a sidecarban maradnak, a helyben írás tiltva.” ("Another program holds the file open for writing — changes stay in the sidecar, in-place writing is disabled.")
+- On Unix there is no mandatory lock. There, a jv-watch fingerprint mismatch shows a red bar, and in-place writing
+  is disabled.
 
-## 6. E1 — kivitelezés, tesztek, mérés
+## 6. E1 — implementation, tests, measurement
 
-**Sorrend (egy commit a végén):**
-1. `LineMark` + `RowModel::splice_children`. A meglévő tesztek változatlanul zöldek.
-2. `PieceTable` + proptest (véletlen splice-sorozat ⇔ naiv `Vec<u8>`: bájtok, `anchor`/`logical`
-   oda-vissza, sorszám).
-3. `StructPatch` + `IndexView` + `EditView`, majd a `nav::Doc` átállítása.
-   **Fő orákulum (proptest):** véletlen érték-szintű szerkesztések után a `children` / `locate` /
-   `child_count` az `EditView + IndexView` fölött ≡ ugyanez a materializált bájtokon frissen
-   indexelve. Kis T/C-vel, hogy nagy konténer, checkpoint és előléptetés is előforduljon.
-4. `validate.rs` (proptest a `serde_json` ellen) + `ops.rs` + undo/redo.
+**Order (one commit at the end):**
+1. `LineMark` + `RowModel::splice_children`. Existing tests stay green unchanged.
+2. `PieceTable` + proptest (random splice sequence ⇔ naive `Vec<u8>`: bytes, `anchor`/`logical`
+   round trip, line number).
+3. `StructPatch` + `IndexView` + `EditView`, then switching `nav::Doc` over.
+   **Main oracle (proptest):** after random value-level edits, `children` / `locate` /
+   `child_count` over `EditView + IndexView` ≡ the same on the materialized bytes, freshly
+   indexed. With small T/C, so that large containers, checkpoints and promotion also occur.
+4. `validate.rs` (proptest against `serde_json`) + `ops.rs` + undo/redo.
 5. `sidecar.rs`:
-   - Teszt: újrajátszás ≡ memóriabeli állapot.
-   - Teszt: a farok minden bájtpozícióban csonkolva vagy elrontva → az utolsó ép rekordig áll
-     helyre.
-   - Teszt: ujjlenyomat-eltérésnél nem alkalmaz.
-   - Plusz `BaseGuard` (Windows-teszt: idegen író handle → 32-es hiba).
-6. `PieceReader` + export / Mentés másként (worker, `catch_unwind`, `.tmp` → fsync → rename; az
-   alapfájlra nem engedi) + CLI: `jsonviewer FÁJL --export KI|-`.
+   - Test: replay ≡ in-memory state.
+   - Test: tail truncated or corrupted at every byte position → recovers up to the last intact
+     record.
+   - Test: does not apply on fingerprint mismatch.
+   - Plus `BaseGuard` (Windows test: foreign write handle → error 32).
+6. `PieceReader` + export / „Mentés másként” ("Save As") (worker, `catch_unwind`, `.tmp` → fsync → rename; not allowed
+   onto the base file) + CLI: `jsonviewer FILE --export OUT|-`.
 7. UI:
-   - Szerkesztés: `Enter`/`F2` szerkeszt, `Insert` beszúr a kijelölt után, `Delete` töröl;
+   - Editing: `Enter`/`F2` edits, `Insert` inserts after the selection, `Delete` deletes;
      `Ctrl+Z` / `Ctrl+Y`.
-   - Vázlat-szerkesztő élő validálással (a hiba helye aláhúzva).
-   - Narancs sáv: „● N nem véglegesített módosítás (Sidecar) — A lemezen lévő .json még
-     változatlan. [Véglegesítés a .json-ba] [Exportálás]”. Az E1-ben a Véglegesítés **letiltott**,
-     „E2-ben érkezik” tooltippel, mert teljes másolat nélkül még nincs mit tennie.
-8. `benches/editmap.rs` + `measure.ps1` + ARCHITECTURE.md 15. fejezet.
+   - Draft editor with live validation (error location underlined).
+   - Orange bar: „● N nem véglegesített módosítás (Sidecar) — A lemezen lévő .json még
+     változatlan. [Véglegesítés a .json-ba] [Exportálás]” ("● N uncommitted changes (Sidecar) — The .json on disk is still unchanged. [Commit to the .json] [Export]"). In E1, „Véglegesítés” ("Commit") is **disabled**,
+     with an „E2-ben érkezik” ("Coming in E2") tooltip, because without a full copy it has nothing to do yet.
+8. `benches/editmap.rs` + `measure.ps1` + ARCHITECTURE.md chapter 15.
 
-**Kötelező mérés (criterion):**
-- `anchor()` és `logical()` 1 000 és 10 000 darabbal.
-- `children(…, 50)` szerkesztett nagy tömbön, mmap és pread módban.
-- 704 KiB-os ablak materializálása darabhatáron át.
-- **Kritérium:** a görgetési képkocka többlet-CPU-ja < 1 ms 10 000 darabnál. Szerkesztés nélkül a
-  `measure.ps1` számai a §13-hoz képest a zajon belül maradnak.
+**Mandatory measurement (criterion):**
+- `anchor()` and `logical()` with 1,000 and 10,000 pieces.
+- `children(…, 50)` on an edited large array, in mmap and pread modes.
+- Materializing a 704 KiB window across a piece boundary.
+- **Criterion:** the extra CPU per scroll frame is < 1 ms at 10,000 pieces. Without edits, the
+  `measure.ps1` numbers stay within noise relative to §13.
 
-**Kész, ha:** minden teszt és proptest zöld; a clippy tiszta (nincs `unwrap`/`expect`); tétlenül
-0% CPU; a fenti mérések az ARCHITECTURE-ben szerepelnek; egy külön commit készült.
+**Done when:** all tests and proptests are green; clippy is clean (no `unwrap`/`expect`); 0% CPU
+when idle; the measurements above are in ARCHITECTURE; a separate commit has been made.
 
-## 7. E2 — helyben írás (A és D osztály)
+## 7. E2 — in-place writing (classes A and D)
 
-- **Egység: a „piszkos szakasz”, nem a tranzakció.** Két szomszédos Orig darab közti maximális
-  nem-identitás futam: eredeti rés `[a, b)` és logikai tartalom `L`.
-  - **A osztály:** ha `|L| ≤ b − a`, az `L` kerül a helyére, a maradék `0x20`. A padding a
-    sorban a követő `,` / `}` után kerül az LF elé (a köztes elválasztók balra csúsznak). Ha a
-    sorban nincs LF, közvetlenül az érték után.
-  - **D osztály:** a sorcsere ugyanígy működik. Törlésnél a rekord és az `\n` szóköz lesz, de csak
-    ha a túlélő szomszédos sor ≤ 16 MiB (beállítható). EOF-append: `SetEndOfFile` + írás. Az
-    opcionális „törlés + új verzió EOF-ra” a fejléc flagjében él.
-- **Ctrl+S menete (egy köteg).**
-  1. Feltétel: az indexelés kész, a keresés megszakítva (a találatok elavultként jelölve).
-  2. Szakaszonként 4 KiB-ra igazított pre-image (pread a guard handle-en) → `InPlaceIntent`
+- **Unit: the "dirty span", not the transaction.** The maximal non-identity run between two adjacent Orig pieces:
+  original gap `[a, b)` and logical content `L`.
+  - **Class A:** if `|L| ≤ b − a`, `L` goes in its place and the remainder is `0x20`. The padding
+    goes on the line after the following `,` / `}`, before the LF (the separators in between slide left). If the
+    line has no LF, directly after the value.
+  - **Class D:** line replacement works the same way. On deletion the record and the `\n` become spaces, but only
+    if the surviving adjacent line is ≤ 16 MiB (configurable). EOF append: `SetEndOfFile` + write. The
+    optional "delete + new version at EOF" lives in a header flag.
+- **The Ctrl+S sequence (one batch).**
+  1. Precondition: indexing is complete, search is cancelled (results marked stale).
+  2. Per span, a pre-image aligned to 4 KiB (pread on the guard handle) → `InPlaceIntent`
      (pre-, post-CRC) → **sidecar flush**.
-  3. `Source::detach_map()` → az `Mmap` drop-ja worker-szálon (unmap 10–291 ms, [kutatás EXP]).
-     Az írás alatt nem él `Mmap`-ből származó szelet.
+  3. `Source::detach_map()` → drop of the `Mmap` on a worker thread (unmap 10–291 ms, [research EXP]).
+     No slice derived from the `Mmap` is alive during the write.
   4. `watch.unwatch()`.
-  5. `WriteFile` szakaszonként a guard handle-en → **base flush** → `InPlaceDone` + `Materialized`
-     → új fejléc-slot (új ujjlenyomat) → sidecar flush.
-  6. Remap a UI-szálon (≈ 0,1 ms), majd `watch.watch(új stamp)`. Az új generáció miatt a saját
-     írás nem vált ki „külső változás” jelzést.
-  7. A darablista identitásba olvad vissza. A `StructPatch.stale` megtartja a felülírt
-     tartományokat, amíg újraindexelés nem jön.
-  8. Állapotsor: „Mentve helyben (X ms, 0 GB másolás)”.
-- **Helyreállítás megnyitáskor.** Ha van `Intent` `Done` nélkül, a régió CRC-je dönt:
-  - post → kész;
-  - pre → nem íródott;
-  - egyéb → a pre-image visszaírása + flush, idempotensen.
+  5. `WriteFile` per span on the guard handle → **base flush** → `InPlaceDone` + `Materialized`
+     → new header slot (new fingerprint) → sidecar flush.
+  6. Remap on the UI thread (≈ 0.1 ms), then `watch.watch(new stamp)`. Because of the new generation, our own
+     write does not trigger an "external change" notice.
+  7. The piece list merges back into the identity. `StructPatch.stale` keeps the overwritten
+     ranges until reindexing happens.
+  8. Status bar: „Mentve helyben (X ms, 0 GB másolás)” ("Saved in place (X ms, 0 GB copied)").
+- **Recovery on open.** If there is an `Intent` without `Done`, the region's CRC decides:
+  - post → done;
+  - pre → not written;
+  - other → write back the pre-image + flush, idempotently.
 
-  A tranzakció mindhárom esetben a sidecarban marad, adat nem vész el. Ha a fejléc-frissítés előtt
-  szakadt meg: a FileId és a méret egyezik, a nem érintett minták egyeznek, az érintett régió CRC-je
-  pre vagy post → elfogadható.
-- **Nem helyben írható** (hosszabb `L`, minifikált, Δ > 0 a fájl közepén): marad a sidecarban, a
-  sáv számlálója szerint.
-- **Tesztek:**
-  - Crash-szimuláció minden lépés után (hibainjektáló író) → a helyreállítás után a .json vagy a
-    régi, vagy az új. A sidecar logikai nézete mindkét esetben azonos.
-  - mmap → pread → mmap ciklus; jv-watch ön-értesítés nincs.
+  In all three cases the transaction stays in the sidecar; no data is lost. If it was interrupted before the header update:
+  the FileId and the size match, the unaffected samples match, the affected region's CRC is
+  pre or post → acceptable.
+- **Not writable in place** (longer `L`, minified, Δ > 0 in the middle of the file): stays in the sidecar, per the
+  bar's counter.
+- **Tests:**
+  - Crash simulation after every step (fault-injecting writer) → after recovery the .json is either the
+    old or the new one. The sidecar's logical view is identical in both cases.
+  - mmap → pread → mmap cycle; no jv-watch self-notification.
 
-## 8. E3 — B és C osztály
+## 8. E3 — classes B and C
 
-### 8.1 B osztály (slack-kölcsönzés)
+### 8.1 Class B (slack borrowing)
 
-Lopási sorrend a kutatás szerint:
-1. korábbi padding;
-2. sorvégi szóköz;
+Stealing order per the research:
+1. earlier padding;
+2. trailing spaces;
 3. CRLF `\r`;
-4. `:` utáni szóköz;
-5. behúzás szintenként.
+4. space after `:`;
+5. indentation, level by level.
 
-Az LF és a tokenen belüli bájt soha. A régió ≤ 4 MiB, legfeljebb 64 KiB lopással; a fájlhossz
-változatlan, ugyanazzal az undo-naplóval. A régión belüli anchorok elcsúsznak: a
-`StructPatch.relocations` régi → új párt kap (≤ ~64 checkpoint + néhány konténer), a darabok pedig
-visszaolvadnak. Előtte mintavétel valódi fájlokon (kutatás, 1. nyitott kérdés).
+Never the LF or a byte inside a token. The region is ≤ 4 MiB, with at most 64 KiB stolen; the file length is
+unchanged, with the same undo log. Anchors within the region shift: the
+`StructPatch.relocations` gets old → new pairs (≤ ~64 checkpoints + a few containers), and the pieces
+merge back. Before that, sampling on real files (research, open question 1).
 
-### 8.2 C osztály, gyorsút
+### 8.2 Class C, fast path
 
-Képesség-próba ugyanazon a köteten: ideiglenes fájl, 2 klaszter, egyklaszteres klón a
-`reflink-copy` `ReflinkBlockBuilder`-rel. A fájlrendszer nevére nem támaszkodunk. A splice:
-- `[0, a)` klón;
-- híd: `[a, p)` + új tartalom + régi bájtok s-ig + whitespace B-többszörösre;
-- farok klón (ReFS-en < 4 GB/hívás).
+Capability probe on the same volume: temporary file, 2 clusters, single-cluster clone with
+`reflink-copy`'s `ReflinkBlockBuilder`. We do not rely on the file system's name. The splice:
+- clone `[0, a)`;
+- bridge: `[a, p)` + new content + old bytes up to s + whitespace to a multiple of B;
+- tail clone (on ReFS < 4 GB/call).
 
-Utána flush → rename (`std::fs::rename`, POSIX-szemantika) → `Source` újranyitás →
-`Skeleton::rebase` workeren (o → o + cumΔ, a folt beolvasztása, `LineMark`-ok eltolása).
+Then flush → rename (`std::fs::rename`, POSIX semantics) → reopen `Source` →
+`Skeleton::rebase` on a worker (o → o + cumΔ, merging in the patch, shifting the `LineMark`s).
 
-### 8.3 C osztály, farok-eltolás
+### 8.3 Class C, tail shift
 
-**Megerősítő ablak** a „Véglegesítés a .json-ba” gombra. Csak akkor jelenik meg, ha sem A/D, sem
-B, sem reflink nem alkalmazható. Tartalma:
-- az eltolandó farok mérete (N − p_min, pl. „38,4 GB”);
-- extra lemezhely: Δ + 128 MiB naplóhely a sidecarban; második fájl nincs;
-- **írási forgalom:** (N − p) vagy ≈ 2 × (N − p), ha Δ < chunk (lásd lent);
-- becsült idő a meghajtótípusból (`IOCTL_STORAGE_QUERY_PROPERTY` seek-penalty → NVMe / SATA SSD /
-  HDD), sávként (pl. „~1–4 perc”), a futás első GiB-ja után pontosítva;
-- figyelmeztetés: a .json az eltolás alatt érvénytelen JSON; áramkimaradás vagy bezárás után a
-  következő megnyitás a naplóból folytatja; más program közben ne olvassa;
-- gombok: **[Indítás] [Maradjon a Sidecarban] [Mentés új fájlba…]**.
+**Confirmation dialog** for the „Véglegesítés a .json-ba” ("Commit to the .json") button. It only appears if neither A/D, nor
+B, nor reflink applies. Contents:
+- the size of the tail to shift (N − p_min, e.g. „38,4 GB”);
+- extra disk space: Δ + 128 MiB journal space in the sidecar; no second file;
+- **write traffic:** (N − p), or ≈ 2 × (N − p) if Δ < chunk (see below);
+- estimated time from the drive type (`IOCTL_STORAGE_QUERY_PROPERTY` seek penalty → NVMe / SATA SSD /
+  HDD), as a range (e.g. „~1–4 perc” ("~1–4 min")), refined after the first GiB of the run;
+- warning: the .json is invalid JSON during the shift; after a power loss or close, the
+  next open resumes from the journal; no other program should read it meanwhile;
+- buttons: **[Indítás] [Maradjon a Sidecarban] [Mentés új fájlba…]** ("[Start] [Keep in Sidecar] [Save to new file…]").
 
-**Végrehajtás.**
-- mmap nélkül, hátulról előre, 64 MiB-os chunkokban.
-- Ha Δ ≥ chunk, a cél nem fedi a még nem másolt forrást: nincs napló, csak `ShiftProgress` rekord
-  és flush chunkonként.
-- Ha Δ < chunk, a chunk átfedő része (c − Δ bájt) előbb a sidecar kétslotos journal-gyűrűjébe
-  kerül. Sorrend: flush → írás → base flush → haladás. Ez fizikai kényszer: flush-sorrend nélkül a
-  félig írt chunk forrása másképp nem állítható vissza.
-- Progress bar: %, MB/s, hátralévő idő.
-- Ablakbezáráskor `CancelClose` + figyelmeztetés. A „Szüneteltetés” chunkhatáron áll meg, és a
-  fájl a folytatásig érvénytelen; ezt a gomb mellett ki is írjuk.
-- A végén `Skeleton::rebase`.
+**Execution.**
+- Without mmap, back to front, in 64 MiB chunks.
+- If Δ ≥ chunk, the destination does not overlap the not-yet-copied source: no journal, only a `ShiftProgress` record
+  and a flush per chunk.
+- If Δ < chunk, the overlapping part of the chunk (c − Δ bytes) first goes into the sidecar's two-slot journal
+  ring. Order: flush → write → base flush → progress. This is a physical constraint: without flush ordering, the
+  source of a half-written chunk cannot be restored any other way.
+- Progress bar: %, MB/s, time remaining.
+- On window close, `CancelClose` + warning. „Szüneteltetés” ("Pause") stops at a chunk boundary, and the
+  file is invalid until resumed; we state this next to the button.
+- At the end, `Skeleton::rebase`.
 
-## 9. Döntések, amelyekhez a jóváhagyásod kell (alapértelmezett javaslattal)
+## 9. Decisions that need your approval (with a default proposal)
 
-| # | Kérdés | Javaslat |
+| # | Question | Proposal |
 |---|---|---|
-| 1 | Mit csinál a `Ctrl+S`? | Minden commit azonnal a sidecarba íródik (write). A `Ctrl+S` az E1-ben flush, az E2-től flush + A/D helyben írás. A „Véglegesítés a .json-ba” mindent megpróbál (E3: B/C is). |
-| 2 | Hol legyen a sidecar? | A fájl mellett, `<név>.jvedit`; `%LOCALAPPDATA%` fallback. |
-| 3 | Lehet-e szerkeszteni indexelés közben? | Csak teljesen indexelt értéket. A helyben írás csak kész indexnél. |
-| 4 | Zárolás | Az első committól a sidecar kiürüléséig a .json `FILE_SHARE_WRITE` nélkül nyitva: külső szerkesztő addig nem menthet. |
-| 5 | NDJSON-vázlat sortörései | A tokenek közti sortörés automatikusan szóköz lesz (csak whitespace változik); a számokhoz és a stringekhez nem nyúlunk. |
-| 6 | Vázlatméret | ≤ 16 MiB; 1 MiB fölött a validálás workeren fut. |
+| 1 | What does `Ctrl+S` do? | Every commit is written to the sidecar immediately (write). In E1 `Ctrl+S` is a flush; from E2 on, flush + A/D in-place write. „Véglegesítés a .json-ba” ("Commit to the .json") tries everything (E3: B/C too). |
+| 2 | Where should the sidecar live? | Next to the file, `<name>.jvedit`; `%LOCALAPPDATA%` fallback. |
+| 3 | Can you edit while indexing? | Only fully indexed values. In-place writing only with a complete index. |
+| 4 | Locking | From the first commit until the sidecar is emptied, the .json is held open without `FILE_SHARE_WRITE`: an external editor cannot save until then. |
+| 5 | Line breaks in NDJSON drafts | Line breaks between tokens automatically become spaces (only whitespace changes); numbers and strings are not touched. |
+| 6 | Draft size | ≤ 16 MiB; above 1 MiB validation runs on a worker. |
 
-## 10. Kockázatok
+## 10. Risks
 
-| Kockázat | Kezelés |
+| Risk | Mitigation |
 |---|---|
-| Az `IndexView` minden nav-hívásba bekerül → regresszió szerkesztés nélkül | Az identitás gyors ága; a `measure.ps1` és a meglévő criterion-benchmark minden fázisban |
-| Az overlay-előléptetés és a C-szabály finom hibái (csendben hiányzó gyerekek) | A 6.3 orákulum-proptest kis T/C-vel; torture-fájlok szerkesztés után |
-| A sidecar ujjlenyomata saját helyben írás után | Mintánkénti CRC + kétslotos fejléc; crash-injektálásos teszt (E2) |
-| A stdout-pipe GUI-subsystemmel | E1-ben ellenőrizzük; ha nem megy, külön konzolos bin |
-| A B osztály haszna valódi fájlokon ismeretlen | E3 előtt mintavétel; ha a célfájlok minifikáltak vagy NDJSON-ok, a B elhagyható |
+| `IndexView` enters every nav call → regression without edits | The identity fast path; `measure.ps1` and the existing criterion benchmark in every phase |
+| Subtle bugs in overlay promotion and the C rule (silently missing children) | The 6.3 oracle proptest with small T/C; torture files after editing |
+| The sidecar fingerprint after our own in-place write | Per-sample CRC + two-slot header; crash-injection test (E2) |
+| The stdout pipe with the GUI subsystem | Verified in E1; if it does not work, a separate console bin |
+| The benefit of class B on real files is unknown | Sampling before E3; if the target files are minified or NDJSON, B can be dropped |

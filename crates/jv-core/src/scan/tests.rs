@@ -2,7 +2,7 @@ use super::reference::tokenize_reference;
 use super::*;
 use proptest::prelude::*;
 
-/// Blokkos tokenizálás tetszőleges chunk-határokkal; a belépő állapotot Pass A láncolja.
+/// Block tokenization with arbitrary chunk boundaries; Pass A chains the entry state.
 fn tokenize_chunked(input: &[u8], cuts: &[usize], ndjson: bool) -> (Vec<u64>, Vec<u64>, ScanState) {
     let mut bounds: Vec<usize> = cuts.iter().map(|&c| c.min(input.len())).collect();
     bounds.push(0);
@@ -19,7 +19,7 @@ fn tokenize_chunked(input: &[u8], cuts: &[usize], ndjson: bool) -> (Vec<u64>, Ve
         let parity = pass_a(chunk, ndjson);
         out.clear();
         let exit = tokenize(chunk, state, ndjson, &mut out);
-        // Pass A (belépő állapot nélkül számolt) átmenete == Pass B tényleges kilépése.
+        // Pass A transition (computed without the entry state) == Pass B's actual exit.
         assert_eq!(
             parity.apply(state),
             exit,
@@ -55,10 +55,10 @@ fn escaped_quotes_every_split() {
 
 #[test]
 fn odd_backslash_run_cut_at_chunk_boundary() {
-    // A chunkhatár pontosan egy páratlan backslash-futam közepére esik (1. pontosítás).
+    // The chunk boundary falls exactly in the middle of an odd backslash run (clarification 1).
     let s = br#"{"k":"aaa\\\"bbb","z":true}"#;
     check_all_splits(s, false);
-    // Csupa backslash chunk: a kilépő escape-állapot fordul.
+    // All-backslash chunk: the exit escape state flips.
     let mut long = b"[\"".to_vec();
     long.extend(std::iter::repeat_n(b'\\', 131));
     long.extend(b"\"x\"]");
@@ -152,7 +152,7 @@ proptest! {
         let exit = tokenize(&input, entry, ndjson, &mut out);
         prop_assert_eq!(exit, reference.exit);
         let applied = pass_a(&input, ndjson).apply(entry);
-        // prev_scalar üres chunknál a belépőt örökli; egyébként pontos egyezés kell.
+        // prev_scalar inherits the entry state for an empty chunk; otherwise an exact match.
         prop_assert_eq!(applied, reference.exit);
     }
 }

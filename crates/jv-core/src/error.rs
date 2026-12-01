@@ -1,6 +1,7 @@
 use std::fmt;
 
-/// Motor-szintű hibák. Parse-hibák NEM ide tartoznak: azok adatok ([`ParseError`]), nem kivételek.
+/// Engine-level errors. Parse errors do NOT belong here: they are data ([`ParseError`]),
+/// not exceptions.
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {
     #[error("I/O hiba: {0}")]
@@ -15,7 +16,8 @@ pub enum CoreError {
     OutOfRange(u64),
 }
 
-/// Egy szintaktikai hiba helye és fajtája. A sor/oszlop lustán számolható a skeleton sorszám-táblájából.
+/// Location and kind of a syntax error. Line/column is computed lazily from the skeleton's
+/// line table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ParseError {
     pub offset: u64,

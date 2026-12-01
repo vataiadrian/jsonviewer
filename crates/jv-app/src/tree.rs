@@ -1,7 +1,10 @@
-//! Saját virtualizált lista: `u64` sorindex + al-sor pixel-eltolás.
+//! Custom virtualized list: `u64` row index + sub-row pixel offset.
 //!
-//! Szándékosan NEM `ScrollArea::show_rows`: az f32 tartalommagassággal 100 M sor × 20 px = 2·10⁹ px,
-//! ahol az f32 felbontása ~128 px — a görgetés ugrálna. Itt a pozíció `u64` sor + `f32` tört rész.
+//! Deliberately NOT `ScrollArea::show_rows`: with an f32 content height, 100 M rows × 20 px = 2·10⁹
+//! px,
+//! where f32 resolution is ~128 px — scrolling would jump. Here the position is a `u64` row + an
+//! `f32`
+//! fraction.
 
 use crate::doc::{OpenDoc, ParentKind, RowData};
 use crate::util::group;
@@ -61,11 +64,11 @@ pub enum TreeAction {
     CopySubtree(Vec<u64>),
     ExpandAll(Vec<u64>),
     CollapseSubtree(Vec<u64>),
-    /// Szerkesztő mód (E1): érték / kulcs szerkesztése.
+    /// Editor mode (E1): edit value / key.
     Edit(Vec<u64>),
-    /// Új testvér a kijelölt után.
+    /// New sibling after the selected one.
     InsertAfter(Vec<u64>),
-    /// Új gyerek a kijelölt konténer elejére.
+    /// New child at the start of the selected container.
     InsertInto(Vec<u64>),
     Delete(Vec<u64>),
 }
@@ -73,13 +76,13 @@ pub enum TreeAction {
 const ROW_H: f32 = 20.0;
 const INDENT: f32 = 16.0;
 const SCROLLBAR_W: f32 = 12.0;
-/// F9: egy nagyon hosszú kulcs ne töltse ki a sort — az érték is látsszon.
+/// F9: a very long key must not fill the row — the value must stay visible too.
 const MAX_KEY_CHARS: usize = 60;
-/// F6: e mélység felett nem húzunk be tovább; a sor elején mélységjelző áll.
+/// F6: no further indentation beyond this depth; a depth marker is shown at the start of the row.
 const MAX_INDENT_DEPTH: usize = 24;
 const MAX_VALUE_CHARS: usize = 400;
 
-/// A sor tartalmának bal széle (F6: a behúzás MAX_INDENT_DEPTH szintnél megáll).
+/// Left edge of the row content (F6: indentation stops at MAX_INDENT_DEPTH levels).
 fn indent_x(left: f32, path_len: usize) -> f32 {
     left + 6.0 + path_len.saturating_sub(1).min(MAX_INDENT_DEPTH) as f32 * INDENT
 }
@@ -120,7 +123,7 @@ fn row_job(od: &OpenDoc, row: &RowData, pal: &Palette, font: &FontId) -> LayoutJ
         );
     };
     let info = &row.info;
-    // F6: a behúzás-plafon felett a mélység számmal látszik.
+    // F6: beyond the indentation cap the depth is shown as a number.
     let depth = row.path.len().saturating_sub(1);
     if depth > MAX_INDENT_DEPTH {
         push(&mut job, &format!("»{depth} "), pal.dim);
@@ -200,7 +203,8 @@ fn row_job(od: &OpenDoc, row: &RowData, pal: &Palette, font: &FontId) -> LayoutJ
         Kind::Invalid => push(&mut job, "(!) hibás érték", pal.error),
     }
     if info.partial {
-        // Egy túl hosszú string nem hiba, csak nem fér az ablakba (F4); a csonka konténer igen.
+        // A too-long string is not an error, it just doesn't fit in the window (F4); a truncated
+        // container is.
         if info.kind == Kind::String {
             push(&mut job, "  (hosszú string)", pal.dim);
         } else {
@@ -283,8 +287,9 @@ impl OpenDoc {
             .selected
             .as_ref()
             .and_then(|p| self.rows.row_of(p));
-        // Szerkesztő módban az Enter / F2 szerkeszt, az Insert / Delete módosít; olvasó módban
-        // ezek nem csinálnak semmit (az Enter nyit/zár), így semmi nem módosul véletlenül.
+        // In editor mode Enter / F2 edits and Insert / Delete modify; in viewer mode they do
+        // nothing
+        // (Enter toggles), so nothing gets modified by accident.
         let (edit, ins_after, ins_into, del) = if editing {
             ui.input_mut(|i| {
                 (
@@ -381,8 +386,8 @@ impl OpenDoc {
         }
     }
 
-    /// A fa kirajzolása. `keyboard`: kezelje-e a billentyűket (nem, ha a keresőmező fókuszban van);
-    /// `editing`: szerkesztő mód (E1).
+    /// Draws the tree. `keyboard`: whether to handle keys (not when the search field has focus);
+    /// `editing`: editor mode (E1).
     pub fn show_tree(
         &mut self,
         ui: &mut Ui,
@@ -462,8 +467,8 @@ impl OpenDoc {
                 );
             }
             let galley = painter.layout_job(row_job(self, row, pal, &font));
-            // F8: soronkénti vágás — a sok egymásra halmozott kombináló jel (Zalgo) ne folyjon át
-            // a szomszéd sorokra.
+            // F8: clip per row — a pile of stacked combining marks (Zalgo) must not bleed into
+            // neighboring rows.
             painter.with_clip_rect(r.intersect(list_rect)).galley(
                 Pos2::new(x + 16.0, y + (ROW_H - galley.size().y) / 2.0),
                 galley,
@@ -485,7 +490,7 @@ impl OpenDoc {
             );
         }
 
-        // Kattintások: háromszög → nyit/zár, sor → kijelölés, dupla katt → nyit/zár.
+        // Clicks: triangle → expand/collapse, row → select, double click → expand/collapse.
         let clicked_row = if resp.clicked() || resp.double_clicked() || resp.secondary_clicked() {
             resp.interact_pointer_pos().and_then(|p| {
                 row_at(p)
@@ -552,7 +557,7 @@ impl OpenDoc {
             }
         });
 
-        // Görgetősáv.
+        // Scrollbar.
         let sb_painter = ui.painter_at(sb_rect);
         sb_painter.rect_filled(sb_rect, CornerRadius::ZERO, ui.visuals().extreme_bg_color);
         if total > full_rows {

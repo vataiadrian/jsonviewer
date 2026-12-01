@@ -1,18 +1,19 @@
-//! E3, C osztály: a hosszabb lett szakaszok beírása a .json-ba **farok-eltolással**, helyben
-//! (NTFS-en nincs insert-range / blokk-klón — EDITING-RESEARCH „kemény fal”).
+//! E3, class C: writes the grown ranges into the .json **by shifting the tail**, in place
+//! (NTFS has no insert-range / block clone — the EDITING-RESEARCH "hard wall").
 //!
-//! A fájl a `p`-től (az első függő szakasz) a logikai dokumentum lesz; mivel a véglegesítés
-//! előbb minden rövidülő / azonos hosszú szakaszt helyben beír (E2), a megmaradt szakaszok csak
-//! nőnek, így minden cél-bájt forrása (régi offset) ≤ a cél. Ezért **hátulról előre**, chunkonként
-//! haladunk: egy chunk írása csak a saját forrását írhatja felül, egyetlen későbbi (alacsonyabb)
-//! cél forrását sem.
+//! From `p` (the first pending range) onward the file becomes the logical document; since
+//! commit first writes every shrinking / same-length range in place (E2), the remaining ranges
+//! only grow, so every target byte's source (old offset) is ≤ the target. Hence we proceed
+//! **back to front**, chunk by chunk: writing a chunk can only overwrite its own source, never
+//! the source of any later (lower) target.
 //!
-//! **Crash-biztonság:** ha egy chunk forrása átfed a céljával (a halmozott eltolás < chunk),
-//! a chunk új tartalma előbb a `.jvshift` kétslotos naplógyűrűbe kerül (flush), és csak utána a
-//! helyére — ezért ilyenkor az írási forgalom ≈ 2 × (N − p). Minden lépés előtt egy `ShiftStep`
-//! rekord kerül a sidecarba (flush), utána a .json is flush-öl. Megszakadáskor a .json
-//! átmenetileg érvénytelen JSON; a következő indítás a naplóból **folytatja** (a hátralévő
-//! források érintetlenek, a félbeszakadt chunk a naplóból vagy a forrásából újraírható).
+//! **Crash safety:** if a chunk's source overlaps its target (cumulative shift < chunk), the
+//! chunk's new content first goes into the two-slot `.jvshift` journal ring (flush), and only
+//! then into place — so in that case write traffic is ≈ 2 × (N − p). Before every step a
+//! `ShiftStep` record is written to the sidecar (flush), then the .json is flushed too. If
+//! interrupted, the .json is temporarily invalid JSON; the next start **resumes** from the
+//! journal (the remaining sources are untouched, the interrupted chunk can be rewritten from the
+//! journal or from its source).
 
 use super::pieces::{Buf, Piece, PieceTable};
 use super::sidecar::{self, Fingerprint, Record, SidecarWriter};
@@ -22,24 +23,24 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Alapértelmezett chunk-méret.
+/// Default chunk size.
 pub const CHUNK: u64 = 64 * 1024 * 1024;
 const SLOT_HEADER: u64 = 32;
 const JOURNAL_MAGIC: u32 = 0x4853_564A; // "JVSH"
 
-/// A farok-eltolás terve (a sidecarba is ez kerül, hogy megszakadás után folytatható legyen).
+/// Tail-shift plan (also stored in the sidecar so an interrupted shift can be resumed).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShiftPlan {
-    /// Az első változó (régi = új) offset.
+    /// First offset that changes (identical in old and new coordinates).
     pub p: u64,
     pub old_len: u64,
     pub new_len: u64,
     pub chunk: u64,
-    /// A logikai dokumentum darabjai (Orig: régi offsetek, Add: az add buffer).
+    /// Pieces of the logical document (Orig: old offsets, Add: the add buffer).
     pub pieces: Vec<Piece>,
 }
 
-/// Egy lépés a sidecarban: a `[t0, t1)` cél-chunk; `slot`: a naplógyűrű slotja (ha naplózott).
+/// One step in the sidecar: the `[t0, t1)` target chunk; `slot`: journal ring slot (if journaled).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Step {
     pub t0: u64,
@@ -47,19 +48,19 @@ pub struct Step {
     pub slot: Option<u8>,
 }
 
-/// Írási forgalom-becslés a megerősítő ablakhoz.
+/// Write-traffic estimate for the confirmation dialog.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Volume {
-    /// A .json-ba írt bájtok (N − p).
+    /// Bytes written to the .json (N − p).
     pub data: u64,
-    /// A naplógyűrűbe írt bájtok (a forrással átfedő chunkok).
+    /// Bytes written to the journal ring (chunks whose source overlaps their target).
     pub journal: u64,
-    /// Olvasás a .json-ból (a régi források).
+    /// Bytes read from the .json (the old sources).
     pub read: u64,
 }
 
 impl ShiftPlan {
-    /// Terv a jelenlegi (a rövidülő szakaszok beírása UTÁNI) állapotból.
+    /// Plan from the current state (AFTER the shrinking ranges have been written in place).
     pub fn new(src: &EditedSource, chunk: u64) -> Result<Self, String> {
         let spans = super::inplace::spans(src);
         let Some(&(_, _, p, _)) = spans.first() else {
@@ -90,7 +91,7 @@ impl ShiftPlan {
         PieceTable::from_pieces(self.old_len, &self.pieces)
     }
 
-    /// A lépések hátulról előre.
+    /// The steps, back to front.
     pub fn steps(&self) -> Vec<(u64, u64)> {
         let mut out = Vec::new();
         let mut t1 = self.new_len;
@@ -102,7 +103,7 @@ impl ShiftPlan {
         out
     }
 
-    /// Átfed-e a chunk forrása a céljával (akkor naplózni kell).
+    /// Whether the chunk's source overlaps its target (then it must be journaled).
     pub fn needs_journal(&self, t0: u64, t1: u64) -> bool {
         let t = self.table();
         let mut pos = t0;
@@ -141,7 +142,7 @@ impl ShiftPlan {
         v
     }
 
-    /// A logikai `[t0, t1)` bájtjai (a régi forrásokból és az add bufferből).
+    /// Bytes of logical `[t0, t1)` (from the old sources and the add buffer).
     fn read(&self, t: &PieceTable, f: &File, add: &[u8], t0: u64, t1: u64) -> io::Result<Vec<u8>> {
         let mut out = Vec::with_capacity(usize::try_from(t1 - t0).unwrap_or(0));
         let mut pos = t0;
@@ -207,14 +208,14 @@ fn write_all_at(f: &File, mut buf: &[u8], mut off: u64) -> io::Result<()> {
     Ok(())
 }
 
-/// A naplógyűrű helye.
+/// Path of the journal ring.
 pub fn journal_path(base: &Path) -> PathBuf {
     let mut s = base.as_os_str().to_owned();
     s.push(".jvshift");
     PathBuf::from(s)
 }
 
-/// A naplógyűrű: két slot (fejléc: magic, t0, hossz, CRC; utána az adat).
+/// The journal ring: two slots (header: magic, t0, length, CRC; then the data).
 struct Ring {
     f: File,
     chunk: u64,
@@ -271,8 +272,8 @@ impl Ring {
     }
 }
 
-/// Írásra, KIZÁRÓLAGOS megosztással (az eltolás alatt más program olvasni sem tud — a fájl
-/// közben érvénytelen JSON).
+/// Opens for writing with EXCLUSIVE sharing (no other program can even read during the shift —
+/// the file is invalid JSON meanwhile).
 fn open_exclusive(path: &Path) -> io::Result<File> {
     let mut o = OpenOptions::new();
     o.read(true).write(true);
@@ -284,11 +285,11 @@ fn open_exclusive(path: &Path) -> io::Result<File> {
     retry_busy(|| o.open(path))
 }
 
-/// Egy épp leálló saját szál (az E2-véglegesítés háttérbeli `jv-unmap`-ja, egy leálló keresés)
-/// még pár ms-ig tarthatja a fájlt: megosztási / zárolási hibánál rövid várakozás, újra (max. 5 s).
-/// Csak olyan műveletre, amely hiba esetén semmit nem változtatott.
+/// One of our own threads that is just shutting down (the background `jv-unmap` of an E2
+/// commit, a search being stopped) may hold the file for a few more ms: on a sharing / lock
+/// error, wait briefly and retry (max. 5 s). Only for operations that changed nothing on error.
 pub fn retry_busy<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    const BUSY: [i32; 3] = [5, 32, 33]; // ACCESS_DENIED (átnevezés), SHARING_VIOLATION, LOCK_VIOLATION
+    const BUSY: [i32; 3] = [5, 32, 33]; // ACCESS_DENIED (rename), SHARING_VIOLATION, LOCK_VIOLATION
     let mut tries = 0;
     loop {
         match f() {
@@ -301,24 +302,24 @@ pub fn retry_busy<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     }
 }
 
-/// Megszakadt farok-eltolás a sidecarban (folytatandó, MIELŐTT a fájlt bárki olvasná).
+/// An interrupted tail shift in the sidecar (must be resumed BEFORE anyone reads the file).
 #[derive(Clone, Debug)]
 pub struct Resume {
     pub plan: ShiftPlan,
     pub add: Vec<u8>,
-    /// Az utolsó naplózott lépés (lehet, hogy félbeszakadt).
+    /// The last journaled step (may have been interrupted).
     pub last: Option<Step>,
     pub sidecar: PathBuf,
 }
 
-/// Van-e a fájlhoz megszakadt farok-eltolás.
+/// Whether the file has an interrupted tail shift.
 pub fn pending(base: &Path) -> Option<Resume> {
     let quick = File::open(base).and_then(|f| Fingerprint::quick(&f)).ok()?;
     let side = sidecar::find(base, &quick)?;
     pending_at(&side)
 }
 
-/// Mint a [`pending`], egy adott sidecarra.
+/// Like [`pending`], for a given sidecar.
 pub fn pending_at(side: &Path) -> Option<Resume> {
     let side = side.to_path_buf();
     let l = sidecar::read(&side).ok()??;
@@ -353,9 +354,9 @@ pub fn pending_at(side: &Path) -> Option<Resume> {
     })
 }
 
-/// A farok-eltolás végrehajtása (vagy folytatása). `progress`: a kész cél-bájtok száma.
-/// `fail_after`: tesztekhez — ennyi lépés után „összeomlik” (a következő lépés felét írja).
-/// Siker után a .json a logikai dokumentum; a hívó törli a sidecart és a naplót.
+/// Runs (or resumes) the tail shift. `progress`: number of finished target bytes.
+/// `fail_after`: for tests — "crashes" after this many steps (writes half of the next step).
+/// On success the .json is the logical document; the caller deletes the sidecar and journal.
 pub fn run(
     base: &Path,
     side: &Path,
@@ -383,8 +384,8 @@ pub fn run(
                 f.set_len(plan.new_len)?;
             }
             if let Some(s) = last {
-                // A félbeszakadt lépés újraírása: a naplóból, vagy (ha nem volt átfedés) a
-                // forrásából, amely érintetlen.
+                // Rewrite the interrupted step: from the journal, or (if there was no overlap)
+                // from its source, which is untouched.
                 let data = match s.slot {
                     Some(slot) => ring.get(slot, s.t0, s.t1 - s.t0)?,
                     None => plan.read(&t, &f, add, s.t0, s.t1)?,
@@ -423,14 +424,14 @@ pub fn run(
     f.sync_all()
 }
 
-/// A befejezett eltolás utáni takarítás: a sidecar (benne a terv és a lépések) és a napló törlése.
+/// Cleanup after a finished shift: deletes the sidecar (with the plan and steps) and the journal.
 pub fn finish(base: &Path, side: &Path) -> io::Result<()> {
     std::fs::remove_file(side)?;
     let _ = std::fs::remove_file(journal_path(base));
     Ok(())
 }
 
-/// Meghajtó-fajta a becsült időhöz.
+/// Drive kind, for the time estimate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Drive {
     Nvme,
@@ -440,7 +441,7 @@ pub enum Drive {
 }
 
 impl Drive {
-    /// Óvatos szekvenciális áteresztés (MB/s) — a becslés sávja ennek ~40–100 %-a.
+    /// Conservative sequential throughput (MB/s) — the estimate band is ~40–100 % of this.
     pub fn mb_per_s(self) -> f64 {
         match self {
             Self::Nvme => 1500.0,
@@ -460,7 +461,7 @@ impl Drive {
     }
 }
 
-/// A fájlt tartó meghajtó fajtája (Windows: `IOCTL_STORAGE_QUERY_PROPERTY`).
+/// Kind of drive holding the file (Windows: `IOCTL_STORAGE_QUERY_PROPERTY`).
 #[cfg(windows)]
 pub fn drive_of(path: &Path) -> Drive {
     use std::os::windows::ffi::OsStrExt;
@@ -478,11 +479,11 @@ pub fn drive_of(path: &Path) -> Drive {
     };
     let wide: Vec<u16> = abs.as_os_str().encode_wide().chain([0]).collect();
     let mut root = [0u16; 512];
-    // SAFETY: nullával lezárt UTF-16 bemenet, a kimeneti puffer hossza helyesen megadva.
+    // SAFETY: NUL-terminated UTF-16 input; the output buffer length is passed correctly.
     if unsafe { GetVolumePathNameW(wide.as_ptr(), root.as_mut_ptr(), root.len() as u32) } == 0 {
         return Drive::Unknown;
     }
-    // `\\?\C:\` → `\\.\C:` (kötet-handle).
+    // `\\?\C:\` → `\\.\C:` (volume handle).
     let root: String = String::from_utf16_lossy(&root)
         .trim_end_matches('\0')
         .trim_start_matches(r"\\?\")
@@ -491,7 +492,7 @@ pub fn drive_of(path: &Path) -> Drive {
     if root.len() != 2 {
         return Drive::Unknown;
     }
-    // 0 hozzáférési joggal nyitott kötet-handle csak lekérdezéshez (admin nem kell).
+    // Volume handle opened with 0 access rights, for queries only (no admin needed).
     let Ok(vol) = OpenOptions::new()
         .access_mode(0)
         .share_mode(0x1 | 0x2)
@@ -508,7 +509,7 @@ pub fn drive_of(path: &Path) -> Drive {
     let mut ret = 0u32;
     let mut dd = [0u8; 1024];
     let q = query(StorageDeviceProperty);
-    // SAFETY: érvényes handle, a be- és kimeneti pufferek mérete helyesen megadva.
+    // SAFETY: valid handle; input and output buffer sizes are passed correctly.
     let ok_dev = unsafe {
         DeviceIoControl(
             h,
@@ -527,7 +528,7 @@ pub fn drive_of(path: &Path) -> Drive {
         IncursSeekPenalty: false,
     };
     let q = query(StorageDeviceSeekPenaltyProperty);
-    // SAFETY: ugyanaz, a kimenet egy DEVICE_SEEK_PENALTY_DESCRIPTOR.
+    // SAFETY: same as above; the output is a DEVICE_SEEK_PENALTY_DESCRIPTOR.
     let ok_sp = unsafe {
         DeviceIoControl(
             h,
@@ -542,7 +543,7 @@ pub fn drive_of(path: &Path) -> Drive {
     } != 0;
     drop(vol);
     let bus = ok_dev.then(|| {
-        // SAFETY: a puffer legalább STORAGE_DEVICE_DESCRIPTOR méretű; olvasás igazítás nélkül.
+        // SAFETY: the buffer is at least STORAGE_DEVICE_DESCRIPTOR-sized; unaligned read.
         unsafe { std::ptr::read_unaligned(dd.as_ptr().cast::<STORAGE_DEVICE_DESCRIPTOR>()) }.BusType
     });
     match (bus, ok_sp.then_some(sp.IncursSeekPenalty)) {
@@ -558,7 +559,7 @@ pub fn drive_of(_: &Path) -> Drive {
     Drive::Unknown
 }
 
-/// Szabad hely a fájl kötetén (bájt).
+/// Free space on the file's volume (bytes).
 #[cfg(windows)]
 pub fn free_space(path: &Path) -> Option<u64> {
     use std::os::windows::ffi::OsStrExt;
@@ -566,7 +567,7 @@ pub fn free_space(path: &Path) -> Option<u64> {
     let dir = std::fs::canonicalize(path).ok()?.parent()?.to_path_buf();
     let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
     let mut free = 0u64;
-    // SAFETY: nullával lezárt útvonal; a nem kért kimenetek null-pointerek.
+    // SAFETY: NUL-terminated path; outputs not requested are null pointers.
     let ok = unsafe {
         GetDiskFreeSpaceExW(
             wide.as_ptr(),
@@ -583,7 +584,7 @@ pub fn free_space(_: &Path) -> Option<u64> {
     None
 }
 
-/// A napló (`.jvshift`) legnagyobb mérete: két blokk-hely.
+/// Maximum size of the journal (`.jvshift`): two block slots.
 pub fn journal_bytes(plan: &ShiftPlan) -> u64 {
     if plan.volume().journal > 0 {
         2 * plan.chunk
@@ -592,15 +593,15 @@ pub fn journal_bytes(plan: &ShiftPlan) -> u64 {
     }
 }
 
-/// Becsült idő-sáv (másodperc) az írási / olvasási forgalomból.
+/// Estimated time band (seconds) from the write / read traffic.
 pub fn estimate_secs(v: &Volume, d: Drive) -> (f64, f64) {
     let bytes = (v.data + v.journal + v.read) as f64;
     let fast = bytes / (d.mb_per_s() * 1e6);
     (fast, fast / 0.4)
 }
 
-/// A terv szerinti végső tartalom (tesztekhez / ellenőrzéshez): `[0, p)` a fájlból, utána a
-/// logikai darabok.
+/// Final content according to the plan (for tests / verification): `[0, p)` from the file,
+/// then the logical pieces.
 pub fn logical_bytes(plan: &ShiftPlan, base: &Path, add: &[u8]) -> io::Result<Vec<u8>> {
     let f = File::open(base)?;
     let t = plan.table();

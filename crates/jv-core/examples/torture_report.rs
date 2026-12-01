@@ -1,4 +1,4 @@
-//! Diagnosztika a torture-fájlokon: a motor teljes útja (index, navigáció, keresés, locate).
+//! Diagnostics on the torture files: the engine's full path (index, navigation, search, locate).
 //!
 //! ```text
 //! cargo run --release -p jv-core --example torture_report -- testdata/torture
@@ -85,7 +85,7 @@ fn main() {
         );
 
         let doc = Doc::new(bytes, &par, &cfg);
-        // Gyökér: skeleton-darabszám vs ténylegesen bejárható.
+        // Root: skeleton child count vs. what can actually be traversed.
         let root_n = doc.child_count(doc.root());
         let t = Instant::now();
         let root_kids = doc.children(doc.root(), 0, root_n.min(200_000) as usize);
@@ -95,7 +95,7 @@ fn main() {
             ms(t)
         );
 
-        // BFS bejárás max. 3000 konténerig: darabszám-egyezés, csonka/hibás csomópontok, leglassabb hívás.
+        // BFS over at most 3000 containers: count match, truncated/broken nodes, slowest call.
         let mut queue: VecDeque<(NodeRef, usize)> = root_kids
             .iter()
             .filter_map(|c| c.node_ref())
@@ -141,7 +141,7 @@ fn main() {
             slowest.0, slowest.1
         );
 
-        // Az első néhány gyökérszintű / top-objektum gyerek szövege (speciális kulcsokhoz).
+        // Text of the first few root-level / top-object children (for the special keys).
         if (name.starts_with("special") || name.starts_with("utf") || name.starts_with("longkey"))
             && let Some(top) = root_kids.first().and_then(|c| c.node_ref())
         {
@@ -165,7 +165,7 @@ fn main() {
             }
         }
 
-        // Keresés + locate.
+        // Search + locate.
         if let Some(needle) = needles.get(&name).filter(|n| !n.is_empty()) {
             let q = SearchQuery {
                 text: needle.clone(),
