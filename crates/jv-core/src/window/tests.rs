@@ -34,7 +34,7 @@ pub(crate) fn to_value(src: &[u8], tape: &Tape, i: usize) -> Value {
         Kind::True => Value::Bool(true),
         Kind::False => Value::Bool(false),
         Kind::Null => Value::Null,
-        Kind::Invalid => panic!("Invalid csomópont érvényes inputban"),
+        Kind::Invalid => panic!("Invalid node in valid input"),
     }
 }
 

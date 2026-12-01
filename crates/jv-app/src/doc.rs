@@ -141,7 +141,7 @@ impl OpenDoc {
         Ok(doc)
     }
 
-    /// Starts indexing (for a non-text file, on user request: „Megnyitás mégis” ("Open anyway")).
+    /// Starts indexing (for a non-text file, on user request: "Open anyway").
     pub fn start_index(&mut self) -> Result<(), CoreError> {
         if self.index.is_some() || self.indexed_after.is_some() {
             return Ok(());
@@ -363,9 +363,9 @@ impl OpenDoc {
         let located = self.doc().locate(offset);
         if located.is_empty() {
             return Err(if offset >= self.skel.indexed_until {
-                "a találat még nem indexelt részen van".into()
+                "the hit is in a part not indexed yet".into()
             } else {
-                "a pozíció nem tartozik értékhez".into()
+                "the position does not belong to a value".into()
             });
         }
         let path: Vec<u64> = located.iter().map(|c| c.ordinal).collect();
@@ -377,7 +377,7 @@ impl OpenDoc {
         }
         let row = self
             .reveal_path(&path)
-            .ok_or_else(|| "a cél nem jeleníthető meg".to_string())?;
+            .ok_or_else(|| "the target cannot be shown".to_string())?;
         self.view.selected = Some(path);
         self.view.top_row = row.saturating_sub(self.view.visible_rows / 2);
         self.view.frac = 0.0;
@@ -570,7 +570,7 @@ mod tests {
             d.pump();
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(!d.indexing(), "az indexelés nem fejeződött be");
+        assert!(!d.indexing(), "indexing did not finish");
         d
     }
 
@@ -695,7 +695,7 @@ mod tests {
             d.pump();
             std::thread::sleep(Duration::from_millis(2));
         }
-        assert!(!d.indexing() && !d.restoring(), "nem állt be");
+        assert!(!d.indexing() && !d.restoring(), "did not settle");
     }
 
     /// Same as what the App does on F5: snapshot → drop the old doc (Source, indexer) →
@@ -746,7 +746,7 @@ mod tests {
         assert!(matches!(compare(&p, &base), FileState::Modified(_)));
 
         let mut n = reload(d);
-        assert_eq!(n.src.mode(), Mode::Pread, "a mód megmarad");
+        assert_eq!(n.src.mode(), Mode::Pread, "the mode is kept");
         let sel = path_of(&mut n, "$.users[5].email");
         assert_eq!(sel, vec![0, 2, 5, 1]);
         for (jp, path) in [
@@ -755,14 +755,21 @@ mod tests {
             ("$.users[5]", vec![0, 2, 5]),
             ("$.users[5].tags", vec![0, 2, 5, 2]),
         ] {
-            assert!(n.rows.is_expanded(&path), "{jp} nincs kinyitva");
+            assert!(n.rows.is_expanded(&path), "{jp} is not expanded");
             assert_eq!(n.json_path(&path).as_deref(), Some(jp));
         }
-        assert_eq!(n.rows.expanded_count(), 5, "gyökér + 4 ág, más semmi");
+        assert_eq!(
+            n.rows.expanded_count(),
+            5,
+            "root + 4 branches, nothing else"
+        );
         let top_after = n
             .json_path(&n.rows.resolve(n.view.top_row).unwrap())
             .unwrap();
-        assert_eq!(top_after, top_before, "a képernyő teteje ugyanaz az elem");
+        assert_eq!(
+            top_after, top_before,
+            "the top of the screen is the same item"
+        );
         // The new content is visible.
         let rows = n.visible(0, 3);
         assert_eq!(n.json_path(&rows[1].path).as_deref(), Some("$.aaa"));
@@ -806,7 +813,7 @@ mod tests {
         assert_eq!(
             n.rows.row_count(),
             1500 + 2 + 1,
-            "500 új sor + a kinyitott ágak sorai"
+            "500 new rows + the rows of the expanded branches"
         );
         assert_eq!(n.view.selected, Some(vec![700, 1, 0]));
         assert_eq!(n.view.top_row, n.rows.row_of(&[700]).unwrap());
@@ -832,10 +839,13 @@ mod tests {
         // In a debug build indexing 25 MiB surely takes longer; in release on a fast machine it may
         // finish — there we only check the end result.
         if cfg!(debug_assertions) {
-            assert!(n.indexing(), "a teszt feltétele: az index még nem kész");
+            assert!(
+                n.indexing(),
+                "test precondition: the index is not ready yet"
+            );
         }
         if n.indexing() {
-            assert!(n.restoring(), "a nem indexelt cél függőben marad");
+            assert!(n.restoring(), "the unindexed target stays pending");
             assert_ne!(
                 n.view
                     .selected
@@ -843,7 +853,7 @@ mod tests {
                     .and_then(|p| n.json_path(p))
                     .as_deref(),
                 Some("$.users"),
-                "nem esik vissza idő előtt a szülőre"
+                "does not fall back to the parent prematurely"
             );
         }
         settle(&mut n);
@@ -880,7 +890,7 @@ mod tests {
         let row = n.rows.row_of(n.view.selected.as_ref().unwrap()).unwrap();
         assert!(
             row >= n.view.top_row && row < n.view.top_row + 20,
-            "a szülő látszik"
+            "the parent is visible"
         );
     }
 
@@ -894,7 +904,7 @@ mod tests {
         #[cfg(windows)]
         assert!(
             std::fs::write(&p, "{}").is_err(),
-            "mappelve nem csonkítható"
+            "cannot be truncated while mapped"
         );
         drop(d);
         std::fs::write(&p, "{}").unwrap();
@@ -925,10 +935,13 @@ mod tests {
         let before = n.rows.expanded_count();
         n.pump();
         assert!(n.restoring());
-        assert_eq!(n.rows.expanded_count(), before + 1, "lépésenként halad");
+        assert_eq!(n.rows.expanded_count(), before + 1, "advances step by step");
         n.view.top_row += 7; // the user scrolls
         n.pump();
-        assert!(!n.restoring(), "a görgetés után nem rángatjuk a nézetet");
+        assert!(
+            !n.restoring(),
+            "after scrolling the view is not yanked around"
+        );
         let frozen = n.rows.expanded_count();
         n.pump();
         assert_eq!(n.rows.expanded_count(), frozen);

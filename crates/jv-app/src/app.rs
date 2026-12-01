@@ -4,7 +4,7 @@ use crate::finalize::{OfferChoice, ShiftJob, ShiftOffer};
 use crate::measure::Measure;
 use crate::restore::Snapshot;
 use crate::tree::{TreeAction, palette};
-use crate::util::{group, human_bytes, memory};
+use crate::util::{count, group, human_bytes, memory};
 use crate::watch::{FileState, FileWatch, WATCH_INTERVAL};
 use eframe::egui::{self, Key, Modifiers, RichText, ThemePreference};
 use jv_core::CoreError;
@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 /// Orange: marks uncommitted modifications (those living only in the sidecar).
 const PENDING: egui::Color32 = egui::Color32::from_rgb(0xF0, 0x8C, 0x1A);
 
-/// State of a background export („Mentés másként” ("Save as")).
+/// State of a background export ("Save as").
 struct ExportJob {
     target: PathBuf,
     total: u64,
@@ -83,14 +83,13 @@ pub fn describe_open_error(e: &CoreError) -> String {
     const LOCKED: &[i32] = &[];
     if let CoreError::Io(io) = e {
         if io.kind() == std::io::ErrorKind::NotFound {
-            return "a fájl nem található (törölték vagy átnevezték?)".into();
+            return "file not found (deleted or renamed?)".into();
         }
         if io.raw_os_error().is_some_and(|c| LOCKED.contains(&c)) {
-            return "a fájlt egy másik program zárolja (mentés folyamatban?)".into();
+            return "the file is locked by another program (save in progress?)".into();
         }
         if io.kind() == std::io::ErrorKind::PermissionDenied {
-            return "hozzáférés megtagadva (zárolja egy másik program, vagy törlés alatt áll)"
-                .into();
+            return "access denied (locked by another program, or being deleted)".into();
         }
     }
     e.to_string()
@@ -119,7 +118,7 @@ pub struct App {
     pending_snapshot: Option<Snapshot>,
     watch: FileWatch,
     pub notice: Option<(NoticeKind, String)>,
-    /// „Elrejtés” ("Hide"): a notice of that kind does not come back until the next open (with an
+    /// "Hide": a notice of that kind does not come back until the next open (with an
     /// active log it would otherwise return every 1.5 s).
     muted: Vec<NoticeKind>,
     /// Editor mode (Ctrl+E). Viewer mode by default: Enter navigates, nothing is modified, the file
@@ -127,7 +126,7 @@ pub struct App {
     pub editing: bool,
     dialog: Option<EditDialog>,
     confirm_discard: bool,
-    /// The inapplicable-sidecar bar is hidden („Megnyitás nélküle” ("Open without it")).
+    /// The inapplicable-sidecar bar is hidden ("Open without it").
     conflict_hidden: bool,
     export: Option<ExportJob>,
     /// Note from the last commit (or recovery) shown in the orange bar: what stayed in the sidecar
@@ -215,7 +214,7 @@ impl App {
     /// pread comes from the user setting, so it survives a reload too.
     fn open_with(&mut self, path: PathBuf, snap: Option<Snapshot>) -> bool {
         if self.shift_job.is_some() {
-            self.flash("Farok-eltolás folyamatban — várd meg a végét");
+            self.flash("Tail shift in progress — wait for it to finish");
             return false;
         }
         self.shift_offer = None;
@@ -232,10 +231,10 @@ impl App {
         self.watch.unwatch();
         // E3: interrupted tail shift — the file's interior is inconsistent and can be opened only
         // after
-        // resuming (the „Folytatás” ("Continue") button of the confirmation dialog).
+        // resuming (the "Continue" button of the confirmation dialog).
         if let Some(r) = jv_core::edit::shift::pending(&path) {
             self.error = Some(format!(
-                "{}: egy farok-eltolás korábban megszakadt — a fájl a folytatásig nem nyitható meg",
+                "{}: a tail shift was interrupted earlier — the file cannot be opened until it is resumed",
                 path.display()
             ));
             self.shift_offer = Some(ShiftOffer::resuming(path, r));
@@ -266,9 +265,10 @@ impl App {
                     // Existing sidecar: switch to editor mode automatically.
                     self.editing = true;
                     self.flash(format!(
-                        "Sidecar betöltve: {n} nem véglegesített módosítás — szerkesztő mód{}",
+                        "Sidecar loaded: {} — editor mode{}",
+                        count(n as u64, "uncommitted modification"),
                         if torn {
-                            " (a napló sérült farka levágva)"
+                            " (corrupted journal tail truncated)"
                         } else {
                             ""
                         }
@@ -278,7 +278,7 @@ impl App {
             }
             Err(e) => {
                 self.error = Some(format!(
-                    "Nem sikerült megnyitni: {} — {}",
+                    "Could not open: {} — {}",
                     path.display(),
                     describe_open_error(&e)
                 ));
@@ -305,7 +305,7 @@ impl App {
         };
         self.mark_search_stale();
         if self.open_with(path, snap) {
-            self.flash(format!("Újratöltve ({} ms)", t.elapsed().as_millis()));
+            self.flash(format!("Reloaded ({} ms)", t.elapsed().as_millis()));
         }
     }
 
@@ -340,21 +340,21 @@ impl App {
                         format!("+{}", human_bytes(s.len - d.stamp.len))
                     }
                     std::cmp::Ordering::Less => format!("−{}", human_bytes(d.stamp.len - s.len)),
-                    std::cmp::Ordering::Equal => "azonos méret, új időbélyeg".to_owned(),
+                    std::cmp::Ordering::Equal => "same size, new timestamp".to_owned(),
                 };
                 Some((
                     NoticeKind::Changed,
-                    format!("A fájl megváltozott a lemezen ({how})."),
+                    format!("The file changed on disk ({how})."),
                 ))
             }
             FileState::Missing => Some((
                 NoticeKind::Missing,
-                "A fájl törlődött vagy átnevezték a lemezen. A nézet a megnyitáskori tartalmat mutatja."
+                "The file was deleted or renamed on disk. The view shows the content as of opening."
                     .to_owned(),
             )),
             FileState::Unreadable(e) => Some((
                 NoticeKind::Unreadable,
-                format!("A fájl jelenleg nem érhető el ({e})."),
+                format!("The file is currently unavailable ({e})."),
             )),
         };
         self.notice = notice.filter(|(k, _)| !self.muted.contains(k));
@@ -506,16 +506,18 @@ impl App {
                 TreeAction::InsertInto(p) if editing => {
                     self.dialog = EditDialog::insert(d, &p, 0);
                     if self.dialog.is_none() {
-                        self.flash("Csak konténerbe (objektum / tömb) lehet gyereket beszúrni");
+                        self.flash(
+                            "Children can only be inserted into a container (object / array)",
+                        );
                     }
                 }
                 TreeAction::Delete(p) if editing => {
                     let msg = match d.commit(&Op::Delete { path: p }) {
                         Ok(o) => {
                             self.mark_search_stale();
-                            format!("{} — Ctrl+Z: visszavonás", o.label)
+                            format!("{} — Ctrl+Z: undo", o.label)
                         }
-                        Err(e) => format!("Nem törölhető: {e}"),
+                        Err(e) => format!("Cannot delete: {e}"),
                     };
                     self.flash(msg);
                 }
@@ -526,7 +528,7 @@ impl App {
                 TreeAction::CopyPath(p) => {
                     if let Some(s) = d.json_path(&p) {
                         ctx.copy_text(s.clone());
-                        self.flash(format!("Másolva: {s}"));
+                        self.flash(format!("Copied: {s}"));
                     }
                 }
                 TreeAction::CopyValue(p) | TreeAction::CopySubtree(p) => {
@@ -535,7 +537,7 @@ impl App {
                         Some(t) => {
                             let n = t.len() as u64;
                             ctx.copy_text(t);
-                            self.flash(format!("Vágólapra másolva ({})", human_bytes(n)));
+                            self.flash(format!("Copied to clipboard ({})", human_bytes(n)));
                         }
                         None => self.save_subtree(&p),
                     }
@@ -543,8 +545,8 @@ impl App {
                 TreeAction::ExpandAll(p) => {
                     let n = d.expand_all(&p, 10_000, 5);
                     self.flash(format!(
-                        "{} konténer kinyitva (korlát: 10 000 / 5 szint)",
-                        group(n as u64)
+                        "{} expanded (limit: 10,000 / 5 levels)",
+                        count(n as u64, "container")
                     ));
                 }
                 TreeAction::CollapseSubtree(p) => d.collapse(&p),
@@ -558,7 +560,7 @@ impl App {
         let Some(info) = d.info_at(path) else { return };
         let (a, b) = d.subtree_range(&info);
         let Some(target) = rfd::FileDialog::new()
-            .set_file_name("reszfa.json")
+            .set_file_name("subtree.json")
             .save_file()
         else {
             return;
@@ -571,11 +573,11 @@ impl App {
         });
         let msg = match res {
             Ok(()) => format!(
-                "Részfa mentve: {} ({})",
+                "Subtree saved: {} ({})",
                 target.display(),
                 human_bytes(b - a)
             ),
-            Err(e) => format!("Mentési hiba: {e}"),
+            Err(e) => format!("Save error: {e}"),
         };
         self.flash(msg);
     }
@@ -587,15 +589,18 @@ impl App {
         if !self.editing
             && let Some(why) = d.edit_blocker()
         {
-            self.flash(format!("A szerkesztő mód nem kapcsolható be: {why}"));
+            self.flash(format!("Cannot enable editor mode: {why}"));
             return;
         }
         self.editing = !self.editing;
         let pending = d.src.map.pending();
         self.flash(match (self.editing, pending) {
-            (true, _) => "Szerkesztő mód (Enter: szerkesztés)".to_owned(),
-            (false, 0) => "Olvasó mód".to_owned(),
-            (false, n) => format!("Olvasó mód ({n} módosítás a sidecarban)"),
+            (true, _) => "Editor mode (Enter: edit)".to_owned(),
+            (false, 0) => "Viewer mode".to_owned(),
+            (false, n) => format!(
+                "Viewer mode ({} in the sidecar)",
+                count(n as u64, "modification")
+            ),
         });
     }
 
@@ -605,19 +610,18 @@ impl App {
             Some(l) => {
                 let left = d.src.map.pending();
                 let tail = if left == 0 {
-                    " — nincs több módosítás, a sidecar törölve, a fájl zárolása feloldva"
-                        .to_owned()
+                    " — no modifications left, sidecar deleted, file unlocked".to_owned()
                 } else {
                     String::new()
                 };
-                format!("Visszavonva: {l}{tail}")
+                format!("Undone: {l}{tail}")
             }
             None if d.src.map.pending() > 0 => {
-                "A legutóbbi véglegesítés előtti módosítások egyenként már nem vonhatók vissza \
-                 (a „Sidecar elvetése” mind eldobja)"
+                "Modifications from before the last commit can no longer be undone one by one \
+                 (\"Discard sidecar…\" drops them all)"
                     .to_owned()
             }
-            None => "Nincs mit visszavonni".to_owned(),
+            None => "Nothing to undo".to_owned(),
         };
         self.mark_search_stale();
         self.flash(msg);
@@ -626,8 +630,8 @@ impl App {
     fn redo(&mut self) {
         let Some(d) = &mut self.doc else { return };
         let msg = match d.redo_edit() {
-            Some(l) => format!("Újra: {l}"),
-            None => "Nincs mit újra végrehajtani".to_owned(),
+            Some(l) => format!("Redone: {l}"),
+            None => "Nothing to redo".to_owned(),
         };
         self.mark_search_stale();
         self.flash(msg);
@@ -645,24 +649,24 @@ impl App {
         }
         let msg = match flushed {
             Ok(true) => format!(
-                "Sidecar lemezre írva ({:.1} ms) — a .json változatlan{}",
+                "Sidecar written to disk ({:.1} ms) — the .json is unchanged{}",
                 t.elapsed().as_secs_f64() * 1000.0,
                 d.commit_blocker()
                     .map_or(String::new(), |b| format!(" ({b})"))
             ),
-            Ok(false) => "Nincs nem véglegesített módosítás".to_owned(),
-            Err(e) => format!("A sidecar nem írható: {e}"),
+            Ok(false) => "No uncommitted modifications".to_owned(),
+            Err(e) => format!("Cannot write the sidecar: {e}"),
         };
         self.flash(msg);
     }
 
-    /// „Véglegesítés a .json-ba” ("Commit to .json", E2): classes A / D in place, with an undo
+    /// "Commit to .json" (E2): classes A / D in place, with an undo
     /// journal.
     /// The change watcher does not report our own write as an external change (detached before,
     /// re-armed with the new fingerprint afterwards).
     fn commit_in_place(&mut self) -> bool {
         if self.export.is_some() {
-            self.flash("Export közben nem írunk a .json-ba — várd meg a végét");
+            self.flash("Not writing to the .json during an export — wait for it to finish");
             return false;
         }
         // A running search would read the old bytes: stop it, the hits are stale.
@@ -676,12 +680,12 @@ impl App {
         match r {
             Ok(s) => {
                 let head = if s.written == 0 {
-                    "Helyben nem írható módosítás nincs".to_owned()
+                    "No modifications writable in place".to_owned()
                 } else {
                     format!(
-                        "Mentve helyben ({:.1} ms, 0 GB másolás): {} szakasz, {}",
+                        "Saved in place ({:.1} ms, 0 GB copied): {}, {}",
                         s.ms,
-                        s.written,
+                        count(s.written as u64, "section"),
                         human_bytes(s.bytes)
                     )
                 };
@@ -693,30 +697,33 @@ impl App {
                         .map(|(p, why)| format!("{p}: {why}"))
                         .collect();
                     if s.remaining.len() > 5 {
-                        lines.push(format!("… és még {}", s.remaining.len() - 5));
+                        lines.push(format!("… and {} more", s.remaining.len() - 5));
                     }
                     format!(
-                        "A sidecarban maradt {} szakasz (a .json-ba még nem került): {}",
-                        s.remaining.len(),
+                        "{} still in the sidecar (not yet in the .json): {}",
+                        count(s.remaining.len() as u64, "section"),
                         lines.join(" · ")
                     )
                 });
                 let tail = if pending == 0 {
-                    " — minden a .json-ban, a sidecar törölve, a zár feloldva".to_owned()
+                    " — everything is in the .json, sidecar deleted, lock released".to_owned()
                 } else {
-                    format!(" — {pending} szakasz a sidecarban maradt")
+                    format!(
+                        " — {} still in the sidecar",
+                        count(pending as u64, "section")
+                    )
                 };
                 self.flash(format!("{head}{tail}"));
                 true
             }
             Err(e) => {
-                self.flash(format!("A véglegesítés nem sikerült: {e}"));
+                self.flash(format!("Commit failed: {e}"));
                 false
             }
         }
     }
 
-    /// „Véglegesítés a .json-ba” ("Commit to .json") button (E2 + E3): first everything writable in
+    /// "Commit to .json" button (E2 + E3): first everything writable in
     /// place (classes A / D / B); for the remaining grown spans the reflink fast path (if the
     /// volume
     /// supports block cloning), otherwise the tail-shift confirmation dialog. Ctrl+S does only the
@@ -754,7 +761,7 @@ impl App {
                 ));
             }
             Err(e) => self.flash(format!(
-                "A maradék nem írható a .json-ba: {e} — exportálással menthető"
+                "The rest cannot be written to the .json: {e} — save it via export"
             )),
         }
     }
@@ -773,13 +780,13 @@ impl App {
         #[cfg(not(windows))]
         let st: std::io::Result<reflink::SpliceStats> = {
             let _ = cluster;
-            Err(std::io::Error::other("nincs blokk-klón"))
+            Err(std::io::Error::other("no block cloning"))
         };
         let st = match st {
             Ok(st) => st,
             Err(e) => {
                 let _ = std::fs::remove_file(&out);
-                self.flash(format!("A reflink nem sikerült ({e}) — farok-eltolás kell"));
+                self.flash(format!("Reflink failed ({e}) — tail shift needed"));
                 return false;
             }
         };
@@ -794,14 +801,14 @@ impl App {
             Ok(()) if ok => {
                 self.commit_note = None;
                 self.flash(format!(
-                    "Reflink: {:.0} ms · {} írás · {} klón — a .json kész, sidecar törölve, zár feloldva",
+                    "Reflink: {:.0} ms · {} written · {} cloned — .json done, sidecar deleted, lock released",
                     t.elapsed().as_secs_f64() * 1000.0,
                     human_bytes(st.written),
                     human_bytes(st.cloned)
                 ));
             }
             Ok(()) => {}
-            Err(e) => self.flash(format!("A reflink-csere nem sikerült: {e}")),
+            Err(e) => self.flash(format!("Reflink swap failed: {e}")),
         }
         true
     }
@@ -825,7 +832,7 @@ impl App {
             Ok(j) => self.shift_job = Some(j),
             Err(e) => {
                 self.open_with(path, None);
-                self.flash(format!("A farok-eltolás nem indítható: {e}"));
+                self.flash(format!("Cannot start the tail shift: {e}"));
             }
         }
     }
@@ -843,7 +850,7 @@ impl App {
                 if self.open_with(path, job.snap) {
                     self.commit_note = None;
                     self.flash(format!(
-                        "Farok-eltolás: {} · {} eltolva — a .json kész, sidecar törölve, zár feloldva",
+                        "Tail shift: {} · {} shifted — .json done, sidecar deleted, lock released",
                         crate::finalize::secs(secs),
                         human_bytes(job.total)
                     ));
@@ -852,7 +859,7 @@ impl App {
             Err(e) => {
                 self.open_with(path, job.snap);
                 self.error = Some(format!(
-                    "A farok-eltolás megszakadt: {e} — a naplóból folytatható (Folytatás)"
+                    "Tail shift interrupted: {e} — can be resumed from the journal (Continue)"
                 ));
             }
         }
@@ -878,7 +885,7 @@ impl App {
                 self.shift_offer = None;
                 if !resume {
                     self.flash(
-                        "A hosszabb lett értékek a sidecarban maradnak — a .json-hoz nem nyúltunk tovább",
+                        "The lengthened values stay in the sidecar — the .json was not touched further",
                     );
                 }
             }
@@ -894,7 +901,7 @@ impl App {
         }
     }
 
-    /// Export / „Mentés másként” ("Save as"): writes the logical content on a background thread
+    /// Export / "Save as": writes the logical content on a background thread
     /// (`.tmp` → rename).
     fn start_export(&mut self) {
         let Some(d) = &self.doc else { return };
@@ -923,13 +930,15 @@ impl App {
             _ => target == d.path,
         };
         if same {
-            self.flash("Az eredeti fájlra nem exportálhatsz — a helyben írás az E2-ben érkezik");
+            self.flash(
+                "You cannot export onto the original file — in-place writing is coming in E2",
+            );
             return;
         }
         let reader = match d.src.reader(&d.path) {
             Ok(r) => r,
             Err(e) => {
-                self.flash(format!("Az export nem indítható: {e}"));
+                self.flash(format!("Cannot start the export: {e}"));
                 return;
             }
         };
@@ -959,7 +968,7 @@ impl App {
                 let r = match r {
                     Ok(Ok(n)) => Ok(n),
                     Ok(Err(e)) => Err(e.to_string()),
-                    Err(_) => Err("az export szál pánikolt".to_owned()),
+                    Err(_) => Err("the export thread panicked".to_owned()),
                 };
                 let _ = tx.send(r);
                 ctx.request_repaint();
@@ -975,7 +984,7 @@ impl App {
                     started: Instant::now(),
                 })
             }
-            Err(e) => self.flash(format!("Az export nem indítható: {e}")),
+            Err(e) => self.flash(format!("Cannot start the export: {e}")),
         }
     }
 
@@ -984,12 +993,12 @@ impl App {
         let Ok(r) = job.rx.try_recv() else { return };
         let msg = match r {
             Ok(n) => format!(
-                "Exportálva: {} ({}, {:.1} s)",
+                "Exported: {} ({}, {:.1} s)",
                 job.target.display(),
                 human_bytes(n),
                 job.started.elapsed().as_secs_f64()
             ),
-            Err(e) => format!("Export sikertelen: {e}"),
+            Err(e) => format!("Export failed: {e}"),
         };
         self.export = None;
         self.flash(msg);
@@ -1004,7 +1013,7 @@ impl App {
         let sidecar = d.edit.sidecar_path().map(|p| p.display().to_string());
         let can_commit = match (d.commit_blocker(), self.export.is_some()) {
             (Some(b), _) => Some(b.to_owned()),
-            (None, true) => Some("export folyamatban".to_owned()),
+            (None, true) => Some("export in progress".to_owned()),
             (None, false) => None,
         };
         let note = self.commit_note.clone();
@@ -1023,18 +1032,18 @@ impl App {
                     ui.colored_label(
                         ui.visuals().error_fg_color,
                         format!(
-                            "A fájlhoz tartozó sidecar nem alkalmazható ({}): {}.",
+                            "The file's sidecar cannot be applied ({}): {}.",
                             c.path.display(),
                             c.reason
                         ),
                     );
                     set_aside = ui
-                        .button("Sidecar félretétele (.bak)")
-                        .on_hover_text("Átnevezi .jvedit.bak-ra; utána a fájl szerkeszthető")
+                        .button("Set sidecar aside (.bak)")
+                        .on_hover_text("Renames it to .jvedit.bak; the file becomes editable afterwards")
                         .clicked();
                     if ui
-                        .button("Megnyitás nélküle")
-                        .on_hover_text("A sidecar a helyén marad; ebben a munkamenetben nem szerkeszthetsz")
+                        .button("Open without it")
+                        .on_hover_text("The sidecar stays in place; no editing in this session")
                         .clicked()
                     {
                         self.conflict_hidden = true;
@@ -1045,31 +1054,31 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(format!(
-                            "● {} nem véglegesített módosítás (Sidecar) — A lemezen lévő .json még változatlan.",
-                            group(pending as u64)
+                            "● {} (sidecar) — the .json on disk is still unchanged.",
+                            count(pending as u64, "uncommitted modification")
                         ))
                         .color(PENDING)
                         .strong(),
                     )
                     .on_hover_text(sidecar.unwrap_or_default());
                     commit = ui
-                        .add_enabled(can_commit.is_none(), egui::Button::new("Véglegesítés a .json-ba"))
+                        .add_enabled(can_commit.is_none(), egui::Button::new("Commit to .json"))
                         .on_hover_text(
-                            "Az azonos hosszú / rövidülő értékek, a törlések, az NDJSON-sorok fájlvégi \
-                             hozzáfűzése és a közeli whitespace-be kiférő hosszabb értékek helyben, \
-                             undo-naplóval íródnak a .json-ba (Ctrl+S: csak ez a lépés). A maradék \
-                             hosszabb értékekhez reflink (ReFS / Dev Drive), különben megerősítés után \
-                             farok-eltolás.",
+                            "Same-length / shorter values, deletions, NDJSON lines appended at the end \
+                             of the file and longer values that fit into nearby whitespace are written \
+                             into the .json in place, with an undo journal (Ctrl+S: this step only). \
+                             The remaining longer values use reflink (ReFS / Dev Drive), otherwise a \
+                             tail shift after confirmation.",
                         )
                         .on_disabled_hover_text(can_commit.unwrap_or_default())
                         .clicked();
                     export = ui
-                        .add_enabled(self.export.is_none(), egui::Button::new("Exportálás…"))
-                        .on_hover_text("A módosított tartalom kiírása új fájlba (Mentés másként)")
+                        .add_enabled(self.export.is_none(), egui::Button::new("Export…"))
+                        .on_hover_text("Write the modified content to a new file (Save as)")
                         .clicked();
                     discard = ui
-                        .button("Sidecar elvetése…")
-                        .on_hover_text("Minden nem véglegesített módosítás eldobása; a .json zárolása feloldódik")
+                        .button("Discard sidecar…")
+                        .on_hover_text("Drop all uncommitted modifications; the .json gets unlocked")
                         .clicked();
                 });
                 if let Some(g) = &guard_error {
@@ -1088,12 +1097,12 @@ impl App {
                         egui::ProgressBar::new(frac)
                             .desired_width(240.0)
                             .text(format!(
-                                "Export: {:.0} % · {:.0} MB/s",
+                                "Export: {:.0}% · {:.0} MB/s",
                                 frac * 100.0,
                                 n as f64 / secs / 1e6
                             )),
                     );
-                    cancel_export = ui.button("Megszakítás").clicked();
+                    cancel_export = ui.button("Abort").clicked();
                 });
             }
             ui.add_space(2.0);
@@ -1113,10 +1122,10 @@ impl App {
         if set_aside && let Some(d) = &mut self.doc {
             match d.discard_sidecar() {
                 Ok(()) => {
-                    self.flash("A sidecar félretéve (.jvedit.bak)");
+                    self.flash("Sidecar set aside (.jvedit.bak)");
                     self.reload();
                 }
-                Err(e) => self.flash(format!("A sidecar nem tehető félre: {e}")),
+                Err(e) => self.flash(format!("Cannot set the sidecar aside: {e}")),
             }
         }
     }
@@ -1129,7 +1138,7 @@ impl App {
                 DialogResult::Committed(labels) => {
                     self.dialog = None;
                     self.mark_search_stale();
-                    self.flash(format!("{} — Ctrl+Z: visszavonás", labels.join("; ")));
+                    self.flash(format!("{} — Ctrl+Z: undo", labels.join("; ")));
                 }
             }
         }
@@ -1137,23 +1146,23 @@ impl App {
             let n = self.doc.as_ref().map_or(0, |d| d.src.map.pending());
             let mut close = false;
             let mut go = false;
-            egui::Window::new("Sidecar elvetése")
+            egui::Window::new("Discard sidecar")
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
                     ui.label(format!(
-                        "Elveted a(z) {} nem véglegesített módosítást?",
-                        group(n as u64)
+                        "Discard {}?",
+                        count(n as u64, "uncommitted modification")
                     ));
                     ui.label(
-                        "A sidecar törlődik, a zárolás feloldódik. A .json-ba már beírt (véglegesített) \
-                         módosításokat ez nem érinti.",
+                        "The sidecar is deleted and the lock released. Modifications already written \
+                         (committed) to the .json are not affected.",
                     );
-                    ui.label(RichText::new("Ez nem vonható vissza.").strong());
+                    ui.label(RichText::new("This cannot be undone.").strong());
                     ui.horizontal(|ui| {
-                        go = ui.button("Elvetés").clicked();
-                        close = ui.button("Mégse").clicked();
+                        go = ui.button("Discard").clicked();
+                        close = ui.button("Cancel").clicked();
                     });
                 });
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
@@ -1168,11 +1177,11 @@ impl App {
                         // original.
                         self.reload();
                         self.flash(format!(
-                            "{} módosítás elvetve — a sidecar törölve",
-                            group(n as u64)
+                            "{} discarded — sidecar deleted",
+                            count(n as u64, "modification")
                         ));
                     }
-                    Err(e) => self.flash(format!("Az elvetés nem sikerült: {e}")),
+                    Err(e) => self.flash(format!("Discard failed: {e}")),
                 }
             } else if close {
                 self.confirm_discard = false;
@@ -1182,13 +1191,13 @@ impl App {
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            if ui.button("Megnyitás…").clicked()
+            if ui.button("Open…").clicked()
                 && let Some(p) = rfd::FileDialog::new()
                     .add_filter(
                         "JSON / NDJSON",
                         &["json", "jsonl", "ndjson", "ldjson", "txt", "log"],
                     )
-                    .add_filter("Minden fájl", &["*"])
+                    .add_filter("All files", &["*"])
                     .pick_file()
             {
                 self.open(p);
@@ -1198,9 +1207,9 @@ impl App {
             if ui
                 .add_enabled(
                     self.last_path.is_some(),
-                    egui::Button::new("Újratöltés"),
+                    egui::Button::new("Reload"),
                 )
-                .on_hover_text("F5 — a fájl újraolvasása; a kinyitott ágak, a kijelölés és a pozíció megmarad")
+                .on_hover_text("F5 — re-read the file; expanded branches, selection and position are kept")
                 .clicked()
             {
                 self.reload();
@@ -1208,25 +1217,25 @@ impl App {
             ui.separator();
             let has_doc = self.doc.is_some();
             if ui
-                .add_enabled(has_doc, egui::Button::new("Kinyit"))
-                .on_hover_text("A kijelölt (vagy a gyökér) alatt, max. 10 000 konténer / 5 szint")
+                .add_enabled(has_doc, egui::Button::new("Expand"))
+                .on_hover_text("Under the selection (or the root), max 10,000 containers / 5 levels")
                 .clicked()
                 && let Some(d) = &mut self.doc
             {
                 let p = d.view.selected.clone().unwrap_or_else(|| vec![0]);
                 let n = d.expand_all(&p, 10_000, 5);
-                self.flash(format!("{} konténer kinyitva", group(n as u64)));
+                self.flash(format!("{} expanded", count(n as u64, "container")));
             }
             if ui
-                .add_enabled(has_doc, egui::Button::new("Összecsuk"))
-                .on_hover_text("Mindent összecsuk")
+                .add_enabled(has_doc, egui::Button::new("Collapse"))
+                .on_hover_text("Collapse all")
                 .clicked()
                 && let Some(d) = &mut self.doc
             {
                 d.collapse_all();
             }
             if ui
-                .add_enabled(has_doc, egui::Button::new("Keresés"))
+                .add_enabled(has_doc, egui::Button::new("Search"))
                 .on_hover_text("Ctrl/Cmd + F")
                 .clicked()
             {
@@ -1235,13 +1244,13 @@ impl App {
             }
             ui.separator();
             if ui
-                .add_enabled(has_doc, egui::Button::selectable(self.editing, "Szerkesztés"))
+                .add_enabled(has_doc, egui::Button::selectable(self.editing, "Edit"))
                 .on_hover_text(
-                    "Ctrl+E — szerkesztő mód. Enter / F2: szerkesztés, Insert: új elem utána, \
-                     Shift+Insert: új elem a konténer elejére, Delete: törlés, Ctrl+Z / Ctrl+Y: \
-                     visszavonás / újra, Ctrl+S: a sidecar lemezre írása. A módosítások a \
-                     <fájl>.jvedit sidecarba kerülnek, a .json érintetlen marad. Olvasó módban \
-                     semmi nem módosul, és a fájl nincs zárolva.",
+                    "Ctrl+E — editor mode. Enter / F2: edit, Insert: new item after, \
+                     Shift+Insert: new item at the start of the container, Delete: delete, \
+                     Ctrl+Z / Ctrl+Y: undo / redo, Ctrl+S: write the sidecar to disk. \
+                     Modifications go into the <file>.jvedit sidecar, the .json stays untouched. \
+                     In viewer mode nothing is modified and the file is not locked.",
                 )
                 .clicked()
             {
@@ -1254,7 +1263,7 @@ impl App {
                 if ui
                     .add_enabled(u, egui::Button::new("↶"))
                     .on_hover_text(format!(
-                        "Visszavonás (Ctrl+Z){}",
+                        "Undo (Ctrl+Z){}",
                         d.src.map.last_label().map_or(String::new(), |l| format!(": {l}"))
                     ))
                     .clicked()
@@ -1263,7 +1272,7 @@ impl App {
                 }
                 if ui
                     .add_enabled(r, egui::Button::new("↷"))
-                    .on_hover_text("Újra (Ctrl+Y)")
+                    .on_hover_text("Redo (Ctrl+Y)")
                     .clicked()
                 {
                     self.redo();
@@ -1271,9 +1280,9 @@ impl App {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let label = if self.dark {
-                    "Világos téma"
+                    "Light theme"
                 } else {
-                    "Sötét téma"
+                    "Dark theme"
                 };
                 if ui.button(label).clicked() {
                     self.dark = !self.dark;
@@ -1285,14 +1294,14 @@ impl App {
                 }
                 // F11: pread mode (no mmap) — takes effect from the next open.
                 let resp = ui
-                    .add_enabled(!self.force_pread, egui::Checkbox::new(&mut self.prefer_pread, "mmap nélkül"))
+                    .add_enabled(!self.force_pread, egui::Checkbox::new(&mut self.prefer_pread, "No mmap"))
                     .on_hover_text(
-                        "Pozicionált olvasás kis lapcache-sel. A fájlt nem tartja mappelve: más program \
-                         csonkíthatja / törölheti, hálózati meghajtón is megbízható. Kicsit lassabb navigáció. \
-                         A következő megnyitástól érvényes (parancssorból: --no-mmap).",
+                        "Positioned reads with a small page cache. The file is not kept mapped: other \
+                         programs can truncate / delete it, and it is reliable on network drives too. \
+                         Slightly slower navigation. Takes effect from the next open (command line: --no-mmap).",
                     );
                 if resp.changed() {
-                    self.flash("A beállítás a következő megnyitástól érvényes");
+                    self.flash("The setting takes effect from the next open");
                 }
             });
         });
@@ -1303,11 +1312,11 @@ impl App {
         let mut nav: Option<bool> = None;
         let mut close = false;
         ui.horizontal(|ui| {
-            ui.label("Keresés:");
+            ui.label("Search:");
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut self.search.text)
                     .desired_width(320.0)
-                    .hint_text("kulcs vagy érték…"),
+                    .hint_text("key or value…"),
             );
             if self.search.focus {
                 resp.request_focus();
@@ -1326,21 +1335,21 @@ impl App {
                 self.search.focus = true;
             }
             ui.toggle_value(&mut self.search.case_insensitive, "Aa")
-                .on_hover_text("ASCII kis/nagybetű-érzéketlen");
-            if ui.button("Keres").clicked() {
+                .on_hover_text("ASCII case-insensitive");
+            if ui.button("Find").clicked() {
                 start = true;
             }
             if ui
-                .add_enabled(!self.search.hits.is_empty(), egui::Button::new("< Előző"))
+                .add_enabled(
+                    !self.search.hits.is_empty(),
+                    egui::Button::new("< Previous"),
+                )
                 .clicked()
             {
                 nav = Some(false);
             }
             if ui
-                .add_enabled(
-                    !self.search.hits.is_empty(),
-                    egui::Button::new("Következő >"),
-                )
+                .add_enabled(!self.search.hits.is_empty(), egui::Button::new("Next >"))
                 .clicked()
             {
                 nav = Some(true);
@@ -1351,20 +1360,20 @@ impl App {
             } else {
                 let cur = s.current.map_or("–".into(), |c| group(c as u64 + 1));
                 let capped = if s.total > s.hits.len() as u64 {
-                    format!(" (az első {} navigálható)", group(s.hits.len() as u64))
+                    format!(" (first {} navigable)", group(s.hits.len() as u64))
                 } else {
                     String::new()
                 };
                 let progress = match (&self.doc, s.done) {
                     (Some(d), false) if !d.src.is_empty() => format!(
-                        " · keresés… {:.0} %",
+                        " · searching… {:.0}%",
                         s.scanned as f64 * 100.0 / d.src.len() as f64
                     ),
                     _ => s
                         .elapsed
                         .map_or(String::new(), |e| format!(" · {} ms", e.as_millis())),
                 };
-                format!("{cur} / {} találat{capped}{progress}", group(s.total))
+                format!("{cur} / {}{capped}{progress}", count(s.total, "hit"))
             };
             ui.label(info);
             if let Some(m) = &self.search.message {
@@ -1373,14 +1382,14 @@ impl App {
             if self.search.stale {
                 ui.colored_label(
                     ui.visuals().warn_fg_color,
-                    "A tartalom megváltozott (újratöltés / szerkesztés) — a korábbi találatok elavultak.",
+                    "Content changed (reload / edit) — previous hits are stale.",
                 );
-                if ui.button("Újrakeresés").clicked() {
+                if ui.button("Search again").clicked() {
                     start = true;
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Bezár").on_hover_text("Esc").clicked() {
+                if ui.button("Close").on_hover_text("Esc").clicked() {
                     close = true;
                 }
             });
@@ -1416,7 +1425,7 @@ impl App {
                     fmt(dim, egui::Color32::TRANSPARENT),
                 );
                 ui.label(job)
-                    .on_hover_text("A találat környezete a fájlban");
+                    .on_hover_text("Context of the hit in the file");
             }
         });
         if start {
@@ -1445,9 +1454,9 @@ impl App {
                     jv_core::Format::Ndjson => "NDJSON",
                 });
                 let (mode, tip) = match (d.src.mode(), d.src.fallback_reason()) {
-                    (Mode::Mmap, _) => ("mmap", "Memóriába mappelt fájl (alapértelmezett)".to_owned()),
+                    (Mode::Mmap, _) => ("mmap", "Memory-mapped file (default)".to_owned()),
                     (Mode::Pread, Some(r)) => ("pread (fallback)", r.to_owned()),
-                    (Mode::Pread, None) => ("pread", "Pozicionált olvasás 4 MiB-os lapcache-sel (mmap nélkül)".to_owned()),
+                    (Mode::Pread, None) => ("pread", "Positioned reads with a 4 MiB page cache (no mmap)".to_owned()),
                 };
                 ui.label(RichText::new(mode).weak()).on_hover_text(tip);
                 ui.separator();
@@ -1458,10 +1467,10 @@ impl App {
                     .map(|(m, _)| m.clone());
                 let root_n = d.ix().root_children();
                 let elems = if d.skel.format == jv_core::Format::Ndjson {
-                    format!("{} sor", group(root_n))
+                    count(root_n, "row")
                 } else {
                     let top = d.skel.containers.get(1).filter(|c| c.parent == 0).and_then(|_| d.ix().container(1)).map(|c| c.child_count);
-                    top.map_or_else(|| format!("{} top-level érték", group(root_n)), |n| format!("{} elem a gyökérben", group(n)))
+                    top.map_or_else(|| count(root_n, "top-level value"), |n| format!("{} in the root", count(n, "item")))
                 };
                 // While indexing, a fresh message takes the place of the (still growing) element
                 // count.
@@ -1471,7 +1480,7 @@ impl App {
                 }
                 if d.indexing() {
                     let pct = d.skel.indexed_until as f64 * 100.0 / d.src.len().max(1) as f64;
-                    ui.add(egui::ProgressBar::new((pct / 100.0) as f32).desired_width(120.0).text(format!("index {pct:.0} %")));
+                    ui.add(egui::ProgressBar::new((pct / 100.0) as f32).desired_width(120.0).text(format!("index {pct:.0}%")));
                     // A message from a reopen after a commit (reflink / tail shift) must stay
                     // visible during
                     // reindexing too.
@@ -1484,7 +1493,7 @@ impl App {
                         .on_hover_text(m);
                     }
                 } else if let Some(m) = &flash {
-                    // Fresh feedback (e.g. „Mentve helyben …” ("Saved in place …")) replaces the
+                    // Fresh feedback (e.g. "Saved in place …") replaces the
                     // static metrics;
                     // room is left for the RAM / UI labels on the right.
                     let max = (ui.available_width() - 560.0).max(120.0);
@@ -1494,20 +1503,20 @@ impl App {
                     )
                     .on_hover_text(m);
                 } else if let Some(t) = d.indexed_after {
-                    ui.label(format!("index kész: {:.2} s", t.as_secs_f64()));
+                    ui.label(format!("index done: {:.2} s", t.as_secs_f64()));
                 }
                 if flash.is_none() && let Some(t) = d.first_rows_after {
-                    ui.label(format!("első sorok: {} ms", t.as_millis()));
+                    ui.label(format!("first rows: {} ms", t.as_millis()));
                 }
                 if let Some(e) = &d.index_error {
-                    ui.colored_label(ui.visuals().error_fg_color, format!("index hiba: {e}"));
+                    ui.colored_label(ui.visuals().error_fg_color, format!("index error: {e}"));
                 }
                 if d.skel.error_count > 0 {
                     let first = d.skel.errors.first().copied();
-                    let label = format!("(!) {} hiba", group(d.skel.error_count));
+                    let label = format!("(!) {}", count(d.skel.error_count, "error"));
                     let hover = first.map_or(String::new(), |e| {
-                        let line = d.skel.line_of(&d.src.base, e.offset).map_or(String::new(), |l| format!("{}. sor, ", l + 1));
-                        format!("Első: {}{} — kattints az ugráshoz", line, e)
+                        let line = d.skel.line_of(&d.src.base, e.offset).map_or(String::new(), |l| format!("line {}, ", l + 1));
+                        format!("First: {}{} — click to jump", line, e)
                     });
                     if ui.add(egui::Button::new(RichText::new(label).color(ui.visuals().error_fg_color))).on_hover_text(hover).clicked() {
                         // Error offsets are original offsets: translate them to logical ones in an
@@ -1516,16 +1525,16 @@ impl App {
                     }
                 }
             } else {
-                ui.label("Húzz ide egy JSON / NDJSON fájlt, vagy nyomd meg a Megnyitás gombot.");
+                ui.label("Drop a JSON / NDJSON file here, or press the Open… button.");
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if let Some((ws, private)) = mem {
-                    ui.label(format!("RAM: {} (csúcs {}) · privát {}", human_bytes(ws), human_bytes(peak), human_bytes(private)))
-                        .on_hover_text("Working set / RSS: a mmap-elt fájl éppen érintett lapjait is tartalmazza (megosztott, az OS bármikor visszaveheti). Privát: a folyamat saját allokációi.");
+                    ui.label(format!("RAM: {} (peak {}) · private {}", human_bytes(ws), human_bytes(peak), human_bytes(private)))
+                        .on_hover_text("Working set / RSS: also includes the currently touched pages of the mmapped file (shared, the OS can reclaim them at any time). Private: the process's own allocations.");
                 }
-                ui.label(format!("UI: {:.1} ms", self.last_frame_cpu.as_secs_f64() * 1000.0)).on_hover_text("Az utolsó képkocka CPU-ideje (felület felépítése)");
+                ui.label(format!("UI: {:.1} ms", self.last_frame_cpu.as_secs_f64() * 1000.0)).on_hover_text("CPU time of the last frame (building the UI)");
                 if let Some(t) = self.first_frame_after {
-                    ui.label(format!("indulás: {} ms", t.as_millis())).on_hover_text("Folyamatindítástól az első képkockáig");
+                    ui.label(format!("startup: {} ms", t.as_millis())).on_hover_text("From process start to the first frame");
                 }
                 if self.doc.is_none()
                     && let Some((m, at)) = &self.status
@@ -1637,11 +1646,11 @@ impl eframe::App for App {
                     };
                     ui.colored_label(color, text);
                     let label = match kind {
-                        NoticeKind::Changed => "Újratöltés (F5)",
-                        _ => "Újrapróbálás (F5)",
+                        NoticeKind::Changed => "Reload (F5)",
+                        _ => "Retry (F5)",
                     };
                     reload = ui.button(label).clicked();
-                    hide = ui.button("Elrejtés").clicked();
+                    hide = ui.button("Hide").clicked();
                 });
                 ui.add_space(2.0);
             });
@@ -1680,7 +1689,7 @@ impl eframe::App for App {
                     ui.horizontal(|ui| {
                         ui.colored_label(ui.visuals().error_fg_color, err);
                         if self.doc.is_none() && self.last_path.is_some() {
-                            retry = ui.button("Újrapróbálás (F5)").clicked();
+                            retry = ui.button("Retry (F5)").clicked();
                         }
                     });
                     if retry {
@@ -1692,20 +1701,20 @@ impl eframe::App for App {
                     // errors.
                     Some(d) if d.content != Content::Text && !d.indexing() && d.indexed_after.is_none() => {
                         let what = match d.content {
-                            Content::Utf16Le => "UTF-16LE kódolású szöveg",
-                            Content::Utf16Be => "UTF-16BE kódolású szöveg",
-                            _ => "bináris tartalom (NUL-bájtok / vezérlőkarakterek)",
+                            Content::Utf16Le => "UTF-16LE encoded text",
+                            Content::Utf16Be => "UTF-16BE encoded text",
+                            _ => "binary content (NUL bytes / control characters)",
                         };
                         let mut start = false;
                         ui.vertical_centered(|ui| {
                             ui.add_space(ui.available_height() / 3.0);
-                            ui.heading("Ez a fájl nem UTF-8 JSON");
-                            ui.label(format!("Az első 8 KiB alapján: {what}."));
+                            ui.heading("This file is not UTF-8 JSON");
+                            ui.label(format!("Based on the first 8 KiB: {what}."));
                             if matches!(d.content, Content::Utf16Le | Content::Utf16Be) {
-                                ui.label("Konvertáld UTF-8-ra (pl. PowerShell: Get-Content x.json | Set-Content -Encoding utf8 y.json).");
+                                ui.label("Convert it to UTF-8 (e.g. PowerShell: Get-Content x.json | Set-Content -Encoding utf8 y.json).");
                             }
                             ui.add_space(8.0);
-                            start = ui.button("Megnyitás mégis (szövegként)").clicked();
+                            start = ui.button("Open anyway (as text)").clicked();
                         });
                         if start && let Err(e) = d.start_index() {
                             self.error = Some(e.to_string());
@@ -1716,7 +1725,7 @@ impl eframe::App for App {
                         ui.centered_and_justified(|ui| {
                             ui.label(
                                 RichText::new(
-                                    "Húzz ide egy JSON / NDJSON fájlt (Ctrl/Cmd + O: megnyitás)",
+                                    "Drop a JSON / NDJSON file here (Ctrl/Cmd + O: open)",
                                 )
                                 .size(16.0)
                                 .color(pal.dim),

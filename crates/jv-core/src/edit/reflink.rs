@@ -45,10 +45,7 @@ fn read_exact_at(f: &File, buf: &mut [u8], off: u64) -> io::Result<()> {
         #[cfg(unix)]
         let n = std::os::unix::fs::FileExt::read_at(f, dst, off + filled as u64)?;
         if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "rövid olvasás",
-            ));
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short read"));
         }
         filled += n;
     }
@@ -62,10 +59,7 @@ fn write_all_at(f: &File, mut buf: &[u8], mut off: u64) -> io::Result<()> {
         #[cfg(unix)]
         let n = std::os::unix::fs::FileExt::write_at(f, buf, off)?;
         if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "nem sikerült írni",
-            ));
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "write failed"));
         }
         buf = buf.get(n..).unwrap_or(&[]);
         off += n as u64;
@@ -98,7 +92,7 @@ impl Cloner for CopyCloner {
         let b = self.cluster;
         if !src_off.is_multiple_of(b) || !dst_off.is_multiple_of(b) || !len.is_multiple_of(b) {
             return Err(io::Error::other(format!(
-                "nem klaszterhatáros klón: {src_off} → {dst_off}, {len} B (klaszter {b})"
+                "clone not on a cluster boundary: {src_off} → {dst_off}, {len} B (cluster {b})"
             )));
         }
         copy_range(src, dst, src_off, dst_off, len)
@@ -295,19 +289,19 @@ pub fn splice(
     let mut bridges: Vec<Bridge> = Vec::with_capacity(raw.len());
     for r in raw {
         let edge = |o: u64, what: &str| {
-            pieces
-                .logical(Anchor::Orig(o))
-                .ok_or_else(|| io::Error::other(format!("a híd {what} nem élő eredeti bájt ({o})")))
+            pieces.logical(Anchor::Orig(o)).ok_or_else(|| {
+                io::Error::other(format!("bridge {what} is not a live original byte ({o})"))
+            })
         };
         let l0 = if r.a0 < r.a {
-            edge(r.a0, "eleje")?
+            edge(r.a0, "start")?
         } else {
             r.ls
         };
         let l1 = if r.s1 >= old_len {
             src.len()
         } else if r.s1 > r.sb {
-            edge(r.s1, "vége")?
+            edge(r.s1, "end")?
         } else {
             r.le
         };
@@ -385,10 +379,10 @@ pub fn splice(
 pub fn install(base: &Path, side: &Path, new_len: u64, fail_after_log: bool) -> io::Result<()> {
     let out = new_path(base);
     if std::fs::metadata(&out)?.len() != new_len {
-        return Err(io::Error::other("a .jvnew mérete nem a vártnak megfelelő"));
+        return Err(io::Error::other("the .jvnew size is not the expected one"));
     }
     let loaded =
-        super::sidecar::read(side)?.ok_or_else(|| io::Error::other("a sidecar hiányzik"))?;
+        super::sidecar::read(side)?.ok_or_else(|| io::Error::other("the sidecar is missing"))?;
     let add: u64 = loaded
         .records
         .iter()
@@ -401,7 +395,7 @@ pub fn install(base: &Path, side: &Path, new_len: u64, fail_after_log: bool) -> 
     w.log_replace(new_len)?;
     drop(w);
     if fail_after_log {
-        return Err(io::Error::other("teszt: összeomlás a commit-pont után"));
+        return Err(io::Error::other("test: crash after the commit point"));
     }
     roll_forward(base, side, new_len)
 }
@@ -410,7 +404,9 @@ fn roll_forward(base: &Path, side: &Path, new_len: u64) -> io::Result<()> {
     let out = new_path(base);
     if out.is_file() {
         if std::fs::metadata(&out)?.len() != new_len {
-            return Err(io::Error::other("a .jvnew csonka — nem iktatható be"));
+            return Err(io::Error::other(
+                "the .jvnew is truncated — cannot be installed",
+            ));
         }
         super::shift::retry_busy(|| std::fs::rename(&out, base))?;
     }

@@ -37,7 +37,7 @@ fn collect(path: &std::path::Path, len: u64, cfg: &IndexConfig) -> Skeleton {
             IndexEvent::Failed(e) => panic!("{e}"),
         }
     }
-    assert!(deltas >= 2, "progresszív deltáknak kell érkezniük");
+    assert!(deltas >= 2, "progressive deltas must arrive");
     skel
 }
 

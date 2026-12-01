@@ -61,7 +61,7 @@ fn check_invariants(bytes: &[u8], skel: &Skeleton, cfg: &IndexConfig) {
     for w in skel.containers.windows(2) {
         assert!(
             w[0].start < w[1].start || w[0].kind == ContainerKind::Root,
-            "pre-order sorrend"
+            "pre-order ordering"
         );
     }
     for c in &skel.containers {
@@ -79,9 +79,9 @@ fn check_invariants(bytes: &[u8], skel: &Skeleton, cfg: &IndexConfig) {
             let n = match v {
                 Value::Array(a) => a.len(),
                 Value::Object(o) => o.len(),
-                _ => panic!("nem konténer"),
+                _ => panic!("not a container"),
             };
-            assert_eq!(c.child_count, n as u64, "gyerekszám a {} offseten", c.start);
+            assert_eq!(c.child_count, n as u64, "child count at offset {}", c.start);
         }
     }
     // Every container with span >= T is in the skeleton.
@@ -226,7 +226,7 @@ fn parallel_stream_equals_sequential_on_large_input() {
         let seq = index_slice(bytes, &cfg).unwrap();
         let (par, applied) = stream(bytes, &cfg);
         assert_eq!(par, seq, "chunk={chunk}");
-        assert_eq!(applied, seq, "delta-alkalmazás, chunk={chunk}");
+        assert_eq!(applied, seq, "delta application, chunk={chunk}");
     }
     let cfg = small_cfg(Format::Json, 4096);
     let seq = index_slice(bytes, &cfg).unwrap();
@@ -314,18 +314,18 @@ fn assert_stage2_equal(bytes: &[u8], cfg: &IndexConfig) {
     let staged = index_slice_staged(bytes, cfg).unwrap();
     assert_eq!(
         staged, reference,
-        "index_slice_staged eltér (chunk={})",
+        "index_slice_staged differs (chunk={})",
         cfg.chunk_size
     );
     let (par, applied) = stream(bytes, cfg);
     assert_eq!(
         par, reference,
-        "index_stream eltér (chunk={})",
+        "index_stream differs (chunk={})",
         cfg.chunk_size
     );
     assert_eq!(
         applied, reference,
-        "delták eltérnek (chunk={})",
+        "deltas differ (chunk={})",
         cfg.chunk_size
     );
 }
@@ -419,7 +419,7 @@ fn stage2_default_thresholds_on_multi_megabyte_doc() {
         let reference = index_reference(bytes, &cfg);
         assert!(
             reference.containers.len() >= 6,
-            "{} nagy konténer",
+            "{} large containers",
             reference.containers.len()
         );
         assert_stage2_equal(bytes, &cfg);

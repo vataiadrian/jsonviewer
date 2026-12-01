@@ -1,17 +1,26 @@
 //! Small helpers: number formatting, memory measurement, a minimal PNG writer (for the measure-mode
 //! screenshot).
 
-/// Thousands grouping with spaces: 1204331 → "1 204 331".
+/// Thousands grouping with commas: 1204331 → "1,204,331".
 pub fn group(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
     for (i, c) in s.chars().enumerate() {
         if i > 0 && (s.len() - i).is_multiple_of(3) {
-            out.push(' ');
+            out.push(',');
         }
         out.push(c);
     }
     out
+}
+
+/// A count with its noun in the right number: `count(1, "row")` → "1 row", 1204 → "1,204 rows".
+pub fn count(n: u64, noun: &str) -> String {
+    if n == 1 {
+        format!("1 {noun}")
+    } else {
+        format!("{} {noun}s", group(n))
+    }
 }
 
 pub fn human_bytes(b: u64) -> String {
@@ -26,7 +35,7 @@ pub fn human_bytes(b: u64) -> String {
     if u == 0 {
         format!("{b} {unit}")
     } else {
-        format!("{v:.1} {unit}").replace('.', ",")
+        format!("{v:.1} {unit}")
     }
 }
 
@@ -112,8 +121,14 @@ mod tests {
     #[test]
     fn formats() {
         assert_eq!(group(0), "0");
-        assert_eq!(group(1_204_331), "1 204 331");
-        assert_eq!(human_bytes(1536), "1,5 KiB");
+        assert_eq!(group(1_204_331), "1,204,331");
+        assert_eq!(human_bytes(1536), "1.5 KiB");
+        assert_eq!(count(1, "row"), "1 row");
+        assert_eq!(count(0, "hit"), "0 hits");
+        assert_eq!(
+            count(1_204, "uncommitted modification"),
+            "1,204 uncommitted modifications"
+        );
     }
 
     #[test]

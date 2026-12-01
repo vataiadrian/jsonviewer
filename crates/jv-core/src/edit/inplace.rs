@@ -302,7 +302,7 @@ pub fn plan(src: &EditedSource, format: Format) -> Plan {
             let cost = base_len - aligned + BLOCK;
             if journal + cost > MAX_JOURNAL {
                 Class::Remains(format!(
-                    "a fájl végén túl nagy terület ({} MiB) a naplóhoz",
+                    "the region at the end of the file is too large for the journal ({} MiB)",
                     (base_len - a) >> 20
                 ))
             } else {
@@ -323,7 +323,7 @@ pub fn plan(src: &EditedSource, format: Format) -> Plan {
                     let cost = r1.div_ceil(BLOCK) * BLOCK - aligned;
                     if journal + cost > MAX_JOURNAL {
                         Class::Remains(format!(
-                            "a napló-plafon ({} MiB) betelt — a következő véglegesítéssel",
+                            "journal limit ({} MiB) reached — goes with the next commit",
                             MAX_JOURNAL >> 20
                         ))
                     } else {
@@ -347,8 +347,8 @@ pub fn plan(src: &EditedSource, format: Format) -> Plan {
                     }
                 }
                 None => Class::Remains(format!(
-                    "{need} B-tal hosszabb lett, és a közelben nincs elég ellopható whitespace \
-                     (≤ {} MiB régió, ≤ {} KiB) — farok-eltolás kell",
+                    "grew by {need} B and there is not enough stealable whitespace nearby \
+                     (≤ {} MiB region, ≤ {} KiB) — needs a tail shift",
                     MAX_SLACK_REGION >> 20,
                     MAX_STOLEN >> 10
                 )),
@@ -380,11 +380,12 @@ pub fn plan(src: &EditedSource, format: Format) -> Plan {
             let cost = (a + region).div_ceil(BLOCK) * BLOCK - aligned;
             if ndjson_too_long {
                 Class::Remains(
-                    "a törölt sor helyére kerülő szóközök túl hosszú sort adnának".into(),
+                    "the spaces replacing the deleted line would make the next line too long"
+                        .into(),
                 )
             } else if journal + cost > MAX_JOURNAL {
                 Class::Remains(format!(
-                    "a napló-plafon ({} MiB) betelt — a következő véglegesítéssel",
+                    "journal limit ({} MiB) reached — goes with the next commit",
                     MAX_JOURNAL >> 20
                 ))
             } else {
@@ -435,10 +436,7 @@ fn write_all_at(f: &File, mut buf: &[u8], mut off: u64) -> io::Result<()> {
         #[cfg(windows)]
         let n = std::os::windows::fs::FileExt::seek_write(f, buf, off)?;
         if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "nem sikerült írni",
-            ));
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "write failed"));
         }
         buf = buf.get(n..).unwrap_or(&[]);
         off += n as u64;
@@ -492,7 +490,7 @@ pub fn build(plan: &Plan, f: &File, id: u64) -> io::Result<(Intent, Vec<Vec<u8>>
         if pre.len() as u64 != b - a {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                "a .json rövidebb a vártnál",
+                "the .json is shorter than expected",
             ));
         }
         let mut post = pre.clone();
@@ -550,7 +548,10 @@ pub enum WriteError {
 impl std::fmt::Display for WriteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Changed => write!(f, "a .json közben megváltozott — nem írtunk bele"),
+            Self::Changed => write!(
+                f,
+                "the .json changed in the meantime — nothing was written to it"
+            ),
             Self::Io(e) => write!(f, "{e}"),
         }
     }
@@ -582,7 +583,7 @@ pub fn execute(
             // Simulated crash: half-finished write (half a block), no flush.
             let half = post.get(..post.len() / 2).unwrap_or(&[]);
             let _ = write_all_at(f, half, b.off);
-            return Err(WriteError::Io(io::Error::other("szimulált összeomlás")));
+            return Err(WriteError::Io(io::Error::other("simulated crash")));
         }
         write_all_at(f, post, b.off).map_err(WriteError::Io)?;
     }
@@ -643,10 +644,10 @@ pub enum CommitError {
 impl std::fmt::Display for CommitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NotWritten(e) => write!(f, "nem írtunk a .json-ba: {e}"),
+            Self::NotWritten(e) => write!(f, "nothing was written to the .json: {e}"),
             Self::Interrupted(e) => write!(
                 f,
-                "a véglegesítés megszakadt ({e}); a következő megnyitáskor a napló alapján visszaáll"
+                "the commit was interrupted ({e}); it will be rolled back from the journal on the next open"
             ),
         }
     }
@@ -713,7 +714,7 @@ pub fn commit(
         });
     }
     let Some(w) = writer.as_mut() else {
-        return Err(nw("nincs aktív sidecar".into()));
+        return Err(nw("no active sidecar".into()));
     };
     let id = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -761,7 +762,7 @@ pub fn commit(
         Ok(f) => f,
         Err(e) => {
             let why = if e.raw_os_error() == Some(32) {
-                "más program írásra nyitva tartja a fájlt".to_owned()
+                "another program has the file open for writing".to_owned()
             } else {
                 e.to_string()
             };
@@ -871,8 +872,8 @@ pub fn recover_interrupted(base: &Path, side: &Path) -> io::Result<Option<String
         w.update_header(&h)?;
     }
     Ok(Some(
-        "Egy megszakadt véglegesítést visszagörgettünk: a .json a korábbi állapotú, a módosítások \
-         a sidecarban vannak."
+        "An interrupted commit was rolled back: the .json is in its previous state, the changes \
+         are in the sidecar."
             .into(),
     ))
 }

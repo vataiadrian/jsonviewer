@@ -55,31 +55,31 @@ impl IndexConfig {
 
     pub fn validate(&self) -> Result<(), CoreError> {
         if self.chunk_size == 0 || self.first_chunk_size == 0 {
-            return Err(CoreError::Config("a chunk-méret nem lehet 0"));
+            return Err(CoreError::Config("chunk size cannot be 0"));
         }
         if u32::try_from(self.chunk_size).is_err() || u32::try_from(self.first_chunk_size).is_err()
         {
-            return Err(CoreError::Config("a chunk-méret legfeljebb u32::MAX lehet"));
+            return Err(CoreError::Config("chunk size can be at most u32::MAX"));
         }
         if self.checkpoint_gap == 0 || self.line_stride == 0 {
             return Err(CoreError::Config(
-                "checkpoint_gap és line_stride nem lehet 0",
+                "checkpoint_gap and line_stride cannot be 0",
             ));
         }
         // T >= C is required: then the sibling after a big child is guaranteed to be a
         // checkpoint, and navigation never scans across a big child.
         if self.big_threshold < self.checkpoint_gap {
             return Err(CoreError::Config(
-                "big_threshold >= checkpoint_gap szükséges",
+                "big_threshold >= checkpoint_gap is required",
             ));
         }
         if self.big_threshold > MAX_THRESHOLD || self.checkpoint_gap > MAX_THRESHOLD {
             return Err(CoreError::Config(
-                "big_threshold / checkpoint_gap max. 256 MiB",
+                "big_threshold / checkpoint_gap is at most 256 MiB",
             ));
         }
         if self.in_flight < 2 {
-            return Err(CoreError::Config("in_flight legalább 2"));
+            return Err(CoreError::Config("in_flight must be at least 2"));
         }
         Ok(())
     }

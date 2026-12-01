@@ -175,7 +175,7 @@ impl Source {
                 }),
                 Err(e) => Ok(pread(
                     file,
-                    Some(format!("a mmap nem sikerült ({e}), pread módra váltva")),
+                    Some(format!("mmap failed ({e}), switched to pread mode")),
                 )),
             },
         }
@@ -432,7 +432,7 @@ mod tests {
             assert_eq!(
                 b.range(start..start + len).unwrap_or(&[]),
                 expect,
-                "ablak {start}+{len}"
+                "window {start}+{len}"
             );
             assert_eq!(b.file_len(), data.len() as u64);
         }

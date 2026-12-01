@@ -92,7 +92,7 @@ fn editmap_benches(c: &mut Criterion) {
             let f = fixture(&path, users, Mode::Mmap, edits);
             let pieces = f.src.map.pieces.pieces().len();
             let len = f.src.len();
-            eprintln!("[translate] {edits} szerkesztés → {pieces} darab");
+            eprintln!("[translate] {edits} edits → {pieces} pieces");
             let probes: Vec<u64> = (0..1024u64).map(|i| (i * 7919 * 104_729) % len).collect();
             g.bench_with_input(BenchmarkId::new("anchor", pieces), &probes, |b, p| {
                 b.iter(|| {
@@ -121,7 +121,7 @@ fn editmap_benches(c: &mut Criterion) {
             for edits in [0u64, 500, 5000] {
                 let f = fixture(&path, users, mode, edits);
                 let pieces = f.src.map.pieces.pieces().len();
-                let id = format!("{mode:?}/{pieces}darab");
+                let id = format!("{mode:?}/{pieces}pieces");
                 let starts: Vec<u64> = (0..64u64).map(|i| (i * 104_729) % (f.users - 60)).collect();
                 g.bench_function(id, |b| {
                     let mut k = 0usize;

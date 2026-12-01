@@ -502,7 +502,7 @@ mod tests {
         assert!(m.is_expanded(&[2, 8, 0]));
         assert!(m.splice_children(&[], 2, 1, 0));
         assert_eq!(m.row_count(), 4);
-        assert!(!m.splice_children(&[3], 0, 0, 1), "nem kinyitott konténer");
+        assert!(!m.splice_children(&[3], 0, 0, 1), "container not expanded");
     }
 
     proptest! {

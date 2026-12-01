@@ -121,7 +121,7 @@ pub struct Txn {
     pub seq: u64, pub at: u64, pub removed: Vec<Piece>, pub inserted: Vec<Piece>,
     pub patch: PatchDelta,                   // child deltas, new overlay, new stale ranges
     pub rows: RowSplice,                     // { parent_path, at_ordinal, removed, inserted }
-    pub label: String,                       // „$.users[5].email átírva” ("$.users[5].email rewritten")
+    pub label: String,                       // "$.users[5].email rewritten"
 }
 
 // edit/view.rs
@@ -214,8 +214,7 @@ wins, so a header update is never left half-done.
 
 **Opening.**
 1. If there is a sidecar: header → fingerprint (size + mtime + FileId + 64 samples).
-2. On mismatch: **never applied**. Bar: „A .json megváltozott a sidecar óta. [Sidecar
-   félretétele] [Megnyitás nélküle]” ("The .json has changed since the sidecar. [Set sidecar aside] [Open without it]").
+2. On mismatch: **never applied**. Bar: "The .json has changed since the sidecar. [Set sidecar aside] [Open without it]".
 3. On match: replay up to the first bad or truncated record, truncating there.
 
 The structural patch (child deltas, overlay) is a fact stored in the record, not recomputed. So
@@ -225,8 +224,7 @@ replay does not need a finished index.
 closes). The handle is read-write (if possible) and shared as `FILE_SHARE_READ | FILE_SHARE_DELETE`:
 - An external writer cannot open the file (error 32). Our own indexer and reader handles are
   compatible. E2's writes go through this same handle, so there is no self-inflicted sharing conflict.
-- If the guard cannot be opened because someone else already holds the file for writing: yellow bar, „Más program írásra nyitva tartja
-  a fájlt — a módosítások a sidecarban maradnak, a helyben írás tiltva.” ("Another program holds the file open for writing — changes stay in the sidecar, in-place writing is disabled.")
+- If the guard cannot be opened because someone else already holds the file for writing: yellow bar, "Another program holds the file open for writing — changes stay in the sidecar, in-place writing is disabled."
 - On Unix there is no mandatory lock. There, a jv-watch fingerprint mismatch shows a red bar, and in-place writing
   is disabled.
 
@@ -247,15 +245,14 @@ closes). The handle is read-write (if possible) and shared as `FILE_SHARE_READ |
      record.
    - Test: does not apply on fingerprint mismatch.
    - Plus `BaseGuard` (Windows test: foreign write handle → error 32).
-6. `PieceReader` + export / „Mentés másként” ("Save As") (worker, `catch_unwind`, `.tmp` → fsync → rename; not allowed
+6. `PieceReader` + export / "Save As" (worker, `catch_unwind`, `.tmp` → fsync → rename; not allowed
    onto the base file) + CLI: `jsonviewer FILE --export OUT|-`.
 7. UI:
    - Editing: `Enter`/`F2` edits, `Insert` inserts after the selection, `Delete` deletes;
      `Ctrl+Z` / `Ctrl+Y`.
    - Draft editor with live validation (error location underlined).
-   - Orange bar: „● N nem véglegesített módosítás (Sidecar) — A lemezen lévő .json még
-     változatlan. [Véglegesítés a .json-ba] [Exportálás]” ("● N uncommitted changes (Sidecar) — The .json on disk is still unchanged. [Commit to the .json] [Export]"). In E1, „Véglegesítés” ("Commit") is **disabled**,
-     with an „E2-ben érkezik” ("Coming in E2") tooltip, because without a full copy it has nothing to do yet.
+   - Orange bar: "● N uncommitted changes (Sidecar) — The .json on disk is still unchanged. [Commit to the .json] [Export]". In E1, "Commit" is **disabled**,
+     with an "Coming in E2" tooltip, because without a full copy it has nothing to do yet.
 8. `benches/editmap.rs` + `measure.ps1` + ARCHITECTURE.md chapter 15.
 
 **Mandatory measurement (criterion):**
@@ -291,7 +288,7 @@ when idle; the measurements above are in ARCHITECTURE; a separate commit has bee
      write does not trigger an "external change" notice.
   7. The piece list merges back into the identity. `StructPatch.stale` keeps the overwritten
      ranges until reindexing happens.
-  8. Status bar: „Mentve helyben (X ms, 0 GB másolás)” ("Saved in place (X ms, 0 GB copied)").
+  8. Status bar: "Saved in place (X ms, 0 GB copied)".
 - **Recovery on open.** If there is an `Intent` without `Done`, the region's CRC decides:
   - post → done;
   - pre → not written;
@@ -336,16 +333,16 @@ Then flush → rename (`std::fs::rename`, POSIX semantics) → reopen `Source` �
 
 ### 8.3 Class C, tail shift
 
-**Confirmation dialog** for the „Véglegesítés a .json-ba” ("Commit to the .json") button. It only appears if neither A/D, nor
+**Confirmation dialog** for the "Commit to the .json" button. It only appears if neither A/D, nor
 B, nor reflink applies. Contents:
-- the size of the tail to shift (N − p_min, e.g. „38,4 GB”);
+- the size of the tail to shift (N − p_min, e.g. "38.4 GB");
 - extra disk space: Δ + 128 MiB journal space in the sidecar; no second file;
 - **write traffic:** (N − p), or ≈ 2 × (N − p) if Δ < chunk (see below);
 - estimated time from the drive type (`IOCTL_STORAGE_QUERY_PROPERTY` seek penalty → NVMe / SATA SSD /
-  HDD), as a range (e.g. „~1–4 perc” ("~1–4 min")), refined after the first GiB of the run;
+  HDD), as a range (e.g. "~1–4 min"), refined after the first GiB of the run;
 - warning: the .json is invalid JSON during the shift; after a power loss or close, the
   next open resumes from the journal; no other program should read it meanwhile;
-- buttons: **[Indítás] [Maradjon a Sidecarban] [Mentés új fájlba…]** ("[Start] [Keep in Sidecar] [Save to new file…]").
+- buttons: **[Start] [Keep in sidecar] [Save to new file…]**.
 
 **Execution.**
 - Without mmap, back to front, in 64 MiB chunks.
@@ -355,7 +352,7 @@ B, nor reflink applies. Contents:
   ring. Order: flush → write → base flush → progress. This is a physical constraint: without flush ordering, the
   source of a half-written chunk cannot be restored any other way.
 - Progress bar: %, MB/s, time remaining.
-- On window close, `CancelClose` + warning. „Szüneteltetés” ("Pause") stops at a chunk boundary, and the
+- On window close, `CancelClose` + warning. "Pause" stops at a chunk boundary, and the
   file is invalid until resumed; we state this next to the button.
 - At the end, `Skeleton::rebase`.
 
@@ -363,7 +360,7 @@ B, nor reflink applies. Contents:
 
 | # | Question | Proposal |
 |---|---|---|
-| 1 | What does `Ctrl+S` do? | Every commit is written to the sidecar immediately (write). In E1 `Ctrl+S` is a flush; from E2 on, flush + A/D in-place write. „Véglegesítés a .json-ba” ("Commit to the .json") tries everything (E3: B/C too). |
+| 1 | What does `Ctrl+S` do? | Every commit is written to the sidecar immediately (write). In E1 `Ctrl+S` is a flush; from E2 on, flush + A/D in-place write. "Commit to the .json" tries everything (E3: B/C too). |
 | 2 | Where should the sidecar live? | Next to the file, `<name>.jvedit`; `%LOCALAPPDATA%` fallback. |
 | 3 | Can you edit while indexing? | Only fully indexed values. In-place writing only with a complete index. |
 | 4 | Locking | From the first commit until the sidecar is emptied, the .json is held open without `FILE_SHARE_WRITE`: an external editor cannot save until then. |

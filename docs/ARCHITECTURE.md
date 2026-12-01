@@ -76,7 +76,7 @@ jsonviewer_rust/
 - **Display with mmap** (`memmap2`): random access, zero-copy, only the pages of the visible window.
 - **Progressive open:** the first block is 4 MiB (not 8); the stitcher sends the first `IndexDelta` at its end
   immediately. The root's child count grows while indexing runs; the scrollbar covers the already known part
-  + an „indexelés… 37 %” ("indexing… 37 %") row.
+  + an "indexing… 37 %" row.
 - **Panic isolation:** every worker runs under `catch_unwind`; a failure reaches the UI as `IndexEvent::Failed`.
 - **Cancellation:** `Arc<AtomicBool>` cancel flag; opening a new file stops the previous indexer.
 
@@ -255,7 +255,7 @@ validated by the lazy window parser.
 
 **Malformed / truncated file:** the first N (=1,000) errors are recorded with offset; indexing resynchronizes there
 (NDJSON: next `\n`; JSON: the container holding the error is marked as erroneous). Containers open at EOF:
-„csonka fájl, 3 lezáratlan konténer” ("truncated file, 3 unclosed containers") — the tree is usable up to the part read.
+"truncated file, 3 unclosed containers" — the tree is usable up to the part read.
 
 **SIMD strategy:** 1) scalar reference implementation (also the test oracle), 2) a 64-byte block classifier written
 for autovectorization, measurement, 3) explicit `std::arch` SSE2 (always available on x86_64) /
@@ -282,7 +282,7 @@ techniques, not the crate.
 | Syntax highlighting | `egui::text::LayoutJob`, theme-dependent palette |
 | Search (`Ctrl/Cmd+F`) | `egui::Modifiers::COMMAND` (Cmd on macOS) |
 | Copy JSON Path | ordinal chain + keys → `$.users[42].email` (non-identifier key: `$['a b']`) |
-| Copy value / subtree | `ctx.copy_text` (eframe `clipboard` feature); > 64 MiB → „Mentés fájlba…” ("Save to file…") |
+| Copy value / subtree | `ctx.copy_text` (eframe `clipboard` feature); > 64 MiB → "Save to file…" |
 | Drag & Drop | `ctx.input(|i| i.raw.dropped_files)` |
 | Status bar | file size, child count/element count, index progress, error count, line:column |
 | Theme | egui dark/light + `persistence` (theme, window size, recent files) |
@@ -449,7 +449,7 @@ scrolling works during indexing too.
   rayon-parallel aho-corasick within a block, with overlap at the boundaries. The UI thread only takes the
   matches with `try_recv` (non-blocking); it automatically jumps to the first match. 10,000 offsets stored,
   the count keeps running. 0 % CPU when idle (repaint only during background work, 20 Hz).
-- `measure.rs` — `--measure out.json [--search X] [--screenshot kép.png]`: plays through a scenario
+- `measure.rs` — `--measure out.json [--search X] [--screenshot shot.png]`: plays through a scenario
   in a real window and writes the measured values to JSON. Run: `testdata/measure.ps1`.
 
 **Measured results** (release, Windows 11, glow; the files were measured right after generation, so
@@ -478,7 +478,7 @@ Interpretation:
   that is why the status bar also shows private memory.
 
 **Known limitations:** case-insensitive search only applies to ASCII; jumping to a match in the not-yet-indexed
-part gives a „még nem indexelt” ("not indexed yet") message (it works once indexing ends); egui's
+part gives a "not indexed yet" message (it works once indexing ends); egui's
 default fonts have no emoji icons, so the buttons are text. Parallelizing Stage 2 is
 phase 4 (optional speedup).
 
@@ -571,7 +571,7 @@ measurement mode + screenshot).
 
 **What passed:** none of the cases hung (the process responded in every case, with idle CPU), the
 index matches the reference bit for bit on every input — the binary files included. The 500-level deep
-`locate` (0.18 ms, 501-element path), the `é` → `é` search, decoding of surrogate pairs and a lone
+`locate` (0.18 ms, 501-element path), the `é` → `\u00e9` search, decoding of surrogate pairs and a lone
 surrogate (U+FFFD), the truncated file's error report and NDJSON empty lines are all fine.
 While running: appending is OK (the length at open time is kept); Windows refuses truncation and deletion
 while the file is mapped.
@@ -583,8 +583,8 @@ while the file is mapped.
 | F0 ✅ | ws_1_5mib | For a string starting beyond the window, the length subtraction underflowed: **panic** in debug, wrong value in release | fixed (saturating subtraction) |
 | F1 ✅ | UTF-8 BOM | Valid JSON, **empty view**, 0 errors | skip the BOM (tokenizer, detection) |
 | F2 ✅ | binary / UTF-16 | Empty view, 200,000+ meaningless errors | content sniffing on open, clear message |
-| F3 ✅ | invalid scalar / raw control character | The local parser stops, the container's remaining elements **disappear**, „csonka/hibás” ("truncated/invalid") indication, while the index shows 0 errors | tolerant window parser: `Invalid` node and continue |
-| F4 ✅ | 1 MiB key, 50 MiB string, 1.5 MiB ws | For a key extending beyond the window (640 KiB) the member and the ones after it disappear; a valid value shows „csonka/hibás” ("truncated/invalid") | string scanning bounded from the string's own start; `children()` jumps to a checkpoint if the tape cannot be continued |
+| F3 ✅ | invalid scalar / raw control character | The local parser stops, the container's remaining elements **disappear**, "truncated/invalid" indication, while the index shows 0 errors | tolerant window parser: `Invalid` node and continue |
+| F4 ✅ | 1 MiB key, 50 MiB string, 1.5 MiB ws | For a key extending beyond the window (640 KiB) the member and the ones after it disappear; a valid value shows "truncated/invalid" | string scanning bounded from the string's own start; `children()` jumps to a checkpoint if the tape cannot be continued |
 | F5 ✅ | 64 MiB ws, 50 MiB string | First rows 477 ms, jump 236 ms; `decode_string` scans the remaining 25–50 MB of the string every frame (3 ms/frame, +50 MiB WS) | SIMD whitespace skipping, bounded `decode_string`, checkpoint jump |
 | F6 ✅ | 500 levels | 16 px/level indent → above ~60 levels the text runs off, rows look empty | indent cap + depth indicator |
 | F7 ✅ | special keys | JSON Path does not escape control characters; `$` key → `$.$` | fix `key_segment` |
@@ -597,16 +597,16 @@ while the file is mapped.
 | # | Solution |
 |---|---|
 | F1 | The indexer sees a UTF-8 BOM at the start of the file as **whitespace** (positions do not shift, equivalence is independent of chunk boundaries — tested with 1–11-byte chunks); `detect_format` skips it. |
-| F2 | `sniff_content`: only the first 8 KiB (UTF-16 BOM, ratio / even-odd distribution of NUL bytes, control characters). For non-text the indexer does not start; an info bar with a „Megnyitás mégis” ("Open anyway") button. |
+| F2 | `sniff_content`: only the first 8 KiB (UTF-16 BOM, ratio / even-odd distribution of NUL bytes, control characters). For non-text the indexer does not start; an info bar with a "Open anyway" button. |
 | F3 | Tolerant window parser: invalid scalar → `Invalid` node and continue; control character / unknown escape in a string accepted; missing comma/colon/key/value, extra comma, mismatched bracket → the same recovery as the builder's, the error is recorded, the parse does not stop. Only end of file and (in NDJSON) end of line remain fatal. |
 | F4 | String and key scanning from the string's OWN start up to `STRING_SCAN_CAP` = 16 MiB; a level-0 value gets its own budget. `Doc` jumps to the next ordinal's checkpoint if the tape cannot be continued. `u32` offset safety is provided by the checked conversion of `rel()`. |
 | F5 | SIMD whitespace skipping (`scan::skip_whitespace`, byte by byte for short runs), at level 0 the whitespace run length is bounded (→ checkpoint jump); `decode_string` only scans the needed length. |
-| F6 | Indentation stops at 24 levels, above that a `»mélység` ("»depth") indicator. |
+| F6 | Indentation stops at 24 levels, above that a `»<depth>` indicator. |
 | F7 | `key_segment`: control characters escaped (`\n`, `\u0000`), `$` key → `['$']`, only ASCII identifiers use dot notation. |
 | F8 | eframe `system_fonts` (on-demand system font fallback, loads only for a missing glyph), per-row clip. Hebrew and Arabic (joined), emoji and Zalgo render correctly. |
 | F9 | Key display up to 60 characters, the value is always visible. |
 | F10 | The match context (±40 B, match highlighted) in the row below the search bar; the pattern length comes from the variant that actually matched (e.g. the one with `é`). |
-| F11 | `Source` with two modes: **mmap** (default, zero-copy) and **pread** (positioned read, 64 × 64 KiB LRU). Navigation runs on a `ByteSource` abstraction (`Bytes` view with absolute offsets); in pread the `Doc` requests a window, and if it runs out before the end of the file, retries with a four-times-larger window (max. 64 MiB). Automatic fallback if mapping fails; `--no-mmap`; „mmap nélkül” ("without mmap") UI option (persisted); the status bar shows the mode. |
+| F11 | `Source` with two modes: **mmap** (default, zero-copy) and **pread** (positioned read, 64 × 64 KiB LRU). Navigation runs on a `ByteSource` abstraction (`Bytes` view with absolute offsets); in pread the `Doc` requests a window, and if it runs out before the end of the file, retries with a four-times-larger window (max. 64 MiB). Automatic fallback if mapping fails; `--no-mmap`; "without mmap" UI option (persisted); the status bar shows the mode. |
 
 Tests: 81 (jv-core 61 unit + 2 integration + **12 torture, 0 `#[ignore]`**, jv-app 6). New: pread ≡ mmap
 navigation for every torture case and on a 40,000-element document, BOM equivalence with tiny chunks,
@@ -641,7 +641,7 @@ tolerant error handling, content sniffing, LRU eviction. Stage 2 equivalence: 50
 
 **Principle:** no automatic reindexing (we do not read in a half-written save on our own, an active
 log does not spin the CPU). On a change only an indicator appears; rereading is the user's decision
-(F5, the toolbar's „🔄 Újratöltés” ("Reload"), or the bar's button).
+(F5, the toolbar's "Reload", or the bar's button).
 
 **Change watching (`jv-app/src/watch.rs`):**
 - Fingerprint: `metadata()` → size + `modified()`. Taken **before** opening, so a write happening
@@ -655,12 +655,12 @@ log does not spin the CPU). On a change only an indicator appears; rereading is 
 - Generation counter: after a reopen, a result concerning the old file does not leak through.
 - Indicators: *changed* (with +/− size difference), *deleted / renamed* (the view shows the content as
   of opening — with an open handle / mmap the data stays readable), *unreachable*.
-  „Elrejtés” ("Hide") silences that kind until the next open (with an active log it would come back otherwise).
+  "Hide" silences that kind until the next open (with an active log it would come back otherwise).
 
 **Lifecycle (`App::open_with`):** drop the search handle (cancel) → `doc = None` (the `IndexHandle`'s
 Drop cancels; the `Source`'s Drop unmaps / closes the handle) → **only then** the new `Source::open`. The
-mmap / pread choice comes from the user setting (`--no-mmap` and „mmap nélkül” ("without mmap") are kept). Open
-error (locking: Windows 32/33, `NotFound`, `PermissionDenied`) → understandable message + „Újrapróbálás (F5)” ("Retry (F5)");
+mmap / pread choice comes from the user setting (`--no-mmap` and "without mmap" are kept). Open
+error (locking: Windows 32/33, `NotFound`, `PermissionDenied`) → understandable message + "Retry (F5)";
 the saved view is kept in this case too, and the next successful attempt restores it.
 
 > **Windows pitfall (mmap mode):** while the file is mapped, other programs cannot **truncate** it
@@ -682,7 +682,7 @@ the saved view is kept in this case too, and the next successful attempt restore
 - The top of the screen is anchored to the saved row (branches expanding above it do not shift it). After the user's
   first scroll / click / jump, restoring stops: we do not yank the view around.
 - Search: old offsets are meaningless in the new content → matches are cleared, the query stays,
-  the bar indicates they are stale („Újrakeresés” ("Search again") / Enter). It does not search again automatically (on 50 GiB this would
+  the bar indicates they are stale ("Search again" / Enter). It does not search again automatically (on 50 GiB this would
   compete with the indexer for the disk for minutes).
 
 **Tests (jv-app 6 → 15):** modification detection (size, mtime only, rename, delete, recreate);
@@ -700,7 +700,7 @@ appears within ≤ 1.5 s, and immediately on the focus change when returning fro
 ## 15. E1: editing — EditMap, sidecar, edit mode
 
 Plan and background: `docs/EDITING-PLAN.md` (E0), `docs/EDITING-RESEARCH.md`. In E1 the .json is
-**not touched**: every modification goes into the `<fájl>.jvedit` sidecar, and the logical view is assembled on top
+**not touched**: every modification goes into the `<file>.jvedit` sidecar, and the logical view is assembled on top
 of the physical file.
 
 **Layers (`jv-core/src/edit/`):**
@@ -738,12 +738,12 @@ top bit (`ContainerId`), because the base Vec grows during indexing.
 **Sidecar and lock:**
 - The sidecar is created at the first valid commit. Every commit / undo / redo is an immediate `write` (survives a process
   crash); **Ctrl+S** does `FlushFileBuffers` (against power loss).
-- When the pending modifications run out (everything undone, or „Sidecar elvetése” ("Discard sidecar")), the sidecar is deleted,
+- When the pending modifications run out (everything undone, or "Discard sidecar"), the sidecar is deleted,
   and the lock is released **immediately**. A redo after that opens a new sidecar.
 - On open we look only with metadata (`Fingerprint::quick`, ~0.2 ms). The CRC of the 64 content samples is only
   read if there is a sidecar.
-  - With a mismatching fingerprint the sidecar is **not applied**. Red bar: „Sidecar félretétele (.bak)” ("Set sidecar aside (.bak)") /
-    „Megnyitás nélküle” ("Open without it"); until then editing is disabled.
+  - With a mismatching fingerprint the sidecar is **not applied**. Red bar: "Set sidecar aside (.bak)" /
+    "Open without it"; until then editing is disabled.
   - Damaged tail: truncated at the last intact record.
 - `BaseGuard`: **read access only**, `FILE_SHARE_READ | FILE_SHARE_DELETE`. A foreign writer cannot open it
   (32); a foreign reader can.
@@ -753,17 +753,16 @@ top bit (`ContainerId`), because the base Vec grows during indexing.
 
 **UI (`jv-app/src/editing.rs`, `edit_ui.rs`):**
 - **Reader mode by default.** Enter expands/collapses, Delete/Insert do nothing, no sidecar, no lock.
-  The „✏ Szerkesztés” ("✏ Edit") button / **Ctrl+E** switches. If a valid sidecar exists on open, it automatically
+  The "✏ Edit" button / **Ctrl+E** switches. If a valid sidecar exists on open, it automatically
   enters edit mode (the status bar indicates it).
 - In edit mode: Enter / F2 / double-click (on a scalar) → draft window (key + value, live validation with line:column
   error, Ctrl+Enter saves); Insert = new element after; Shift+Insert = new element at the start of the container;
   Delete = delete; Ctrl+Z / Ctrl+Y (Ctrl+Shift+Z); the operations are in the right-click menu too.
-- Orange bar while modifications exist only in the sidecar: „● N nem véglegesített módosítás (Sidecar) — A
-  lemezen lévő .json még változatlan. [Véglegesítés a .json-ba] [Exportálás…] [Sidecar elvetése…]” ("● N uncommitted modifications (Sidecar) — The .json on disk is still unchanged. [Commit to .json] [Export…] [Discard sidecar…]").
+- Orange bar while modifications exist only in the sidecar: "● N uncommitted modifications (Sidecar) — The .json on disk is still unchanged. [Commit to .json] [Export…] [Discard sidecar…]".
   - Commit is disabled in E1, with a tooltip: without a full copy there is nothing for it to do yet.
   - Discarding asks for confirmation, then reopens with view restore.
 - Export on a background thread (`catch_unwind`, progress, cancellable); it does not allow exporting onto the original file.
-- CLI: `jsonviewer FÁJL --export KI|-` (FILE, OUT; `-` = stdout; works from the GUI-subsystem release exe too,
+- CLI: `jsonviewer FILE --export OUT|-` (`-` = stdout; works from the GUI-subsystem release exe too,
   verified in a PowerShell pipeline and with `cmd` redirection).
 - After an edit the offset-dependent `refs` cache is dropped, `RowModel::splice_children` adjusts the
   expanded branches, and search matches are marked stale.
@@ -833,7 +832,7 @@ top bit (`ContainerId`), because the base Vec grows during indexing.
 ## 16. E2: in-place write to the .json (classes A and D) with an undo log
 
 Code: `jv-core/src/edit/inplace.rs` (plan, log, write, rollback, commit), `map.rs::materialize`,
-`sidecar.rs` (format 2), `jv-app/src/editing.rs::commit_in_place`. The „Véglegesítés a .json-ba” ("Commit to .json") button
+`sidecar.rs` (format 2), `jv-app/src/editing.rs::commit_in_place`. The "Commit to .json" button
 and **Ctrl+S** (in edit mode, with a complete index) start the same thing.
 
 **What is written in place (classification per dirty section).** Section = the maximal non-identity run
@@ -888,11 +887,11 @@ padding: the logical view is byte for byte the disk), but the old Skeleton still
 - a further edit inside a frozen overlay reindexes the container (it becomes a pending overlay,
   in the sidecar too); otherwise on reopen a logically large container would appear small.
 
-**UI:** in the orange bar, „Véglegesítés a .json-ba” ("Commit to .json") is active (the tooltip gives the reason when it is not possible: indexing,
-export, conflict). On success the status bar shows: „Mentve helyben: N szakasz, X B (Y ms, 0 GB másolás)” ("Saved in place: N sections, X B (Y ms, 0 GB copied)"); whatever
+**UI:** in the orange bar, "Commit to .json" is active (the tooltip gives the reason when it is not possible: indexing,
+export, conflict). On success the status bar shows: "Saved in place: N sections, X B (Y ms, 0 GB copied)"; whatever
 stayed in the sidecar is listed in the bar's second line with JSON Path and reason. After a full commit
 the sidecar is deleted and the lock released. Steps before the commit can no longer be undone individually (the
-log is compacted into a snapshot); „Sidecar elvetése” ("Discard sidecar") discards the remaining pending modifications and does not
+log is compacted into a snapshot); "Discard sidecar" discards the remaining pending modifications and does not
 touch what was already written.
 
 **Tests (E2):**
@@ -941,12 +940,12 @@ Code: `jv-core/src/edit/inplace.rs` (`steal`, B in the commit), `patch.rs` (`Epo
 (probe, splice, installation, recovery), `sidecar.rs` (`Shift`, `Step`, `Replace` records),
 `jv-app/src/finalize.rs` (confirmation and progress window, background thread), `app.rs::finalize`.
 
-**What happens on the „Véglegesítés a .json-ba” ("Commit to .json") button:**
+**What happens on the "Commit to .json" button:**
 1. E2 + class B in place (**Ctrl+S** performs only this one step and never starts a tail shift).
 2. If a grown section remains: **reflink probe** in the file's directory (two temporary files, one
    cluster of `FSCTL_DUPLICATE_EXTENTS_TO_FILE`, verified byte for byte — we do not look at the file system name).
    Success → reflink splice, without asking (no large write).
-3. Otherwise the **confirmation window**; tail shift only after „Indítás” ("Start").
+3. Otherwise the **confirmation window**; tail shift only after "Start".
 
 ### 17.1 Class B: whitespace borrowing in place
 
@@ -1014,15 +1013,15 @@ moved, a fresh index is simpler and ~0.6 s on 1 GiB).
 | Read, estimated time | drive type (`IOCTL_STORAGE_QUERY_PROPERTY`: NVMe / SSD / HDD) × conservative MB/s, range: 40–100 % |
 
 Warnings: power cut / battery (resumable from the log), the file is exclusively locked and meanwhile
-invalid JSON, close protection. Buttons: **[Indítás] [Maradjon a Sidecarban] [Mentés új fájlba…]** ("Start", "Keep in sidecar", "Save to new file…")
-(the latter is the export: the full logical content into a new file, the original untouched). „Indítás” ("Start") is disabled
+invalid JSON, close protection. Buttons: **[Start] [Keep in sidecar] [Save to new file…]**
+(the latter is the export: the full logical content into a new file, the original untouched). "Start" is disabled
 if the free space is less than needed.
 
 **Run:** the document (mapping, lock, sidecar writer, index) lets go; a `jv-shift` background thread
 (`catch_unwind`; if one of our own threads that is just shutting down — `jv-unmap`, search — still holds the file, the
 exclusive open waits up to 5 s with `retry_busy`; nothing is written before that). Modal
 progress window: %, MB/s, remaining time, done / total. **Close protection:** closing the window
-(`close_requested`) is cancelled (`CancelClose`), replaced by „Megvárom / Bezárás mégis” ("I'll wait / Close anyway") — with the latter, the
+(`close_requested`) is cancelled (`CancelClose`), replaced by "I'll wait / Close anyway" — with the latter, the
 next open resumes. On completion, reopen while keeping the view (expanded branches, selection, position);
 the change watcher does not flag our own write.
 
@@ -1058,8 +1057,7 @@ puts a checkpoint there again (proptest regression).
   tail, `≈ 2 × (N − p) = 2,0 GiB` of writing and a 21–54 s estimate. The real run took about 8–9 s
   (from the screenshot timings; the freshly copied file was in the page cache, hence faster than the
   estimate). The file +395 B, 5,060,024 lines, the sampled lines are valid JSON, sidecar and
-  log deleted, the view (selection) restored. During the run, close protection brought up the „Megvárom /
-  Bezárás mégis” ("I'll wait / Close anyway") question; the „Maradjon a Sidecarban” ("Keep in sidecar") branch left the .json untouched.
+  log deleted, the view (selection) restored. During the run, close protection brought up the "I'll wait / Close anyway" question; the "Keep in sidecar" branch left the .json untouched.
 - **`measure.ps1`** (two runs, no editing): first rows 3–4 / 13 / 10–11 / 12 ms, scrolling
   p95 0.14–0.74 ms, index 537–541 / 442–453 / 2,282–2,319 ms, WS peak 121–127 MiB — at the E2 level.
 - **`benches/editmap.rs`**, `children(…, 50)` on mmap: 89 / 191 / 199 µs (1 / 1,001 / 10,001 pieces).
@@ -1091,7 +1089,7 @@ puts a checkpoint there again (proptest regression).
 **Volume:** ReFS, `DevDrive` label, **4 KiB cluster** (`Get-Volume … AllocationUnitSize`). The
 capability probe (`reflink::probe`) returns `Some(4096)` here — a real `FSCTL_DUPLICATE_EXTENTS_TO_FILE`.
 
-**Live tests** (`JV_REFLINK_DIR=<könyvtár egy ReFS / Dev Drive köteten>` (a directory on a ReFS / Dev Drive volume); skipped when unset,
+**Live tests** (`JV_REFLINK_DIR=<a directory on a ReFS / Dev Drive volume>`; skipped when unset,
 compiled only on Windows):
 - `live_reflink_with_real_block_clone`: the reflink oracle (random edits, with / without E2
   before, crash after the commit point, mmap / pread) **with real block cloning**, 64 cases; run 7
@@ -1100,13 +1098,13 @@ compiled only on Windows):
   multiple** (partial-cluster tail), mmap and pread: the clone is almost the whole file, the physical write is
   ≤ 4 clusters, after installation and reopen the content matches by value.
 
-**UI trial on 1 GiB files** (release exe, with the „Véglegesítés a .json-ba” ("Commit to .json") button):
+**UI trial on 1 GiB files** (release exe, with the "Commit to .json" button):
 
 | File | Mode | Edit | Result |
 |---|---|---|---|
 | minified NDJSON, 1,073,741,880 B | pread | record 1 +~420 B | reflink, **without the confirmation window**; the file +4,096 B (the bridge-end padding up to the cluster boundary); 5,060,024 lines, the sample lines are valid |
 | minified JSON array, 1,073,741,881 B | **mmap** | `[1]` +~430 B | reflink without asking; 5,060,024 elements, reindexing error-free, head / tail fine, the view (selection) restored |
-| same, second round | mmap | `[2]` +~450 B | **„Reflink: 273 ms · 8,1 KiB írás · 1,0 GiB klón”** ("Reflink: 273 ms · 8.1 KiB written · 1.0 GiB cloned") (splice + flush + commit point + rename + reopen combined) |
+| same, second round | mmap | `[2]` +~450 B | **"Reflink: 273 ms · 8.1 KiB written · 1.0 GiB cloned"** (splice + flush + commit point + rename + reopen combined) |
 
 **Free space** (`Get-Volume E`, before → after): net −120 KiB / +61 KiB / +12 KiB — **no
 double copy**. Observation: right after the replacement the free space is temporarily ~1 GiB lower,
@@ -1116,9 +1114,8 @@ clusters (here: those belonging only to the old file) with a delay; the replacem
 space permanently.
 
 Quirks found and fixed:
-- the progress indicator of the reindexing after reopen (~8 s on a cold cache) covered the „Mentve
-  reflinkkel …” ("Saved with reflink …") message → the message is now visible during indexing too (in place of the element count), and the numbers
-  moved to the front („Reflink: 273 ms · 8,1 KiB írás · …”);
+- the progress indicator of the reindexing after reopen (~8 s on a cold cache) covered the "Saved with reflink …" message → the message is now visible during indexing too (in place of the element count), and the numbers
+  moved to the front ("Reflink: 273 ms · 8.1 KiB written · …");
 - no ReFS-specific bug (alignment, `SetEndOfFile` ordering, Dev Drive filter) **showed up**: the
   `.jvnew` length is set before the clones (`set_len`), every clone target is cluster-aligned, the
   partial-cluster tail is copied physically.

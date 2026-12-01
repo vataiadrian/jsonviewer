@@ -527,7 +527,7 @@ mod tests {
         assert_eq!(p.skel_fwd(25), Some(25));
         assert_eq!(p.skel_fwd(31), None);
         assert_eq!(p.skel_fwd(32), Some(34));
-        assert_eq!(p.skel_fwd(34), None, "ellopott");
+        assert_eq!(p.skel_fwd(34), None, "stolen");
         assert_eq!(p.skel_fwd(35), Some(36));
         assert_eq!(p.skel_fwd(37), Some(37));
         assert_eq!(p.skel_fwd(40), Some(40));
@@ -535,8 +535,8 @@ mod tests {
             let f = p.skel_fwd(o).unwrap();
             assert_eq!(p.skel_inv(f), Some(o), "{o}");
         }
-        assert_eq!(p.skel_inv(31), None, "új tartalom");
-        assert_eq!(p.skel_inv(15), None, "felülírt");
+        assert_eq!(p.skel_inv(31), None, "new content");
+        assert_eq!(p.skel_inv(15), None, "overwritten");
         let mut prev = 0;
         for o in 0..50 {
             let f = p.skel_fwd_floor(o);

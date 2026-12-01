@@ -64,15 +64,15 @@ impl ShiftPlan {
     pub fn new(src: &EditedSource, chunk: u64) -> Result<Self, String> {
         let spans = super::inplace::spans(src);
         let Some(&(_, _, p, _)) = spans.first() else {
-            return Err("nincs függő módosítás".into());
+            return Err("no pending changes".into());
         };
         let pieces = src.map.pieces.pieces().to_vec();
         let mut l = 0u64;
         for pc in &pieces {
             if pc.buf == Buf::Orig && l + pc.len > p && l < pc.start {
                 return Err(
-                    "van rövidült szakasz a növekedő után — előbb a helyben írható szakaszokat \
-                     kell véglegesíteni"
+                    "a shrunk section follows the grown one — the sections writable in place must be \
+                     committed first"
                         .into(),
                 );
             }
@@ -153,10 +153,11 @@ impl ShiftPlan {
             let from = pc.start + (pos - s);
             let n = end - pos;
             match pc.buf {
-                Buf::Add => out.extend_from_slice(
-                    add.get(from as usize..(from + n) as usize)
-                        .ok_or_else(|| io::Error::other("az add buffer rövidebb a vártnál"))?,
-                ),
+                Buf::Add => {
+                    out.extend_from_slice(add.get(from as usize..(from + n) as usize).ok_or_else(
+                        || io::Error::other("the add buffer is shorter than expected"),
+                    )?)
+                }
                 Buf::Orig => {
                     let mut buf = vec![0u8; usize::try_from(n).unwrap_or(0)];
                     read_exact_at(f, &mut buf, from)?;
@@ -180,10 +181,7 @@ fn read_exact_at(f: &File, buf: &mut [u8], off: u64) -> io::Result<()> {
         #[cfg(unix)]
         let n = std::os::unix::fs::FileExt::read_at(f, dst, off + filled as u64)?;
         if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "rövid olvasás",
-            ));
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short read"));
         }
         filled += n;
     }
@@ -197,10 +195,7 @@ fn write_all_at(f: &File, mut buf: &[u8], mut off: u64) -> io::Result<()> {
         #[cfg(unix)]
         let n = std::os::unix::fs::FileExt::write_at(f, buf, off)?;
         if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "nem sikerült írni",
-            ));
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "write failed"));
         }
         buf = buf.get(n..).unwrap_or(&[]);
         off += n as u64;
@@ -260,13 +255,13 @@ impl Ring {
         let crc = u32::from_le_bytes(field(20, 24).try_into().unwrap_or([0; 4]));
         if magic != JOURNAL_MAGIC || ht0 != t0 || hlen != len {
             return Err(io::Error::other(
-                "a naplógyűrű slotja nem ehhez a lépéshez tartozik",
+                "the journal ring slot does not belong to this step",
             ));
         }
         let mut data = vec![0u8; usize::try_from(len).unwrap_or(0)];
         read_exact_at(&self.f, &mut data, off + SLOT_HEADER)?;
         if crc32fast::hash(&data) != crc {
-            return Err(io::Error::other("a naplógyűrű slotja sérült"));
+            return Err(io::Error::other("the journal ring slot is corrupted"));
         }
         Ok(data)
     }
@@ -367,7 +362,7 @@ pub fn run(
     fail_after: Option<usize>,
 ) -> io::Result<()> {
     let f = open_exclusive(base)?;
-    let loaded = sidecar::read(side)?.ok_or_else(|| io::Error::other("a sidecar hiányzik"))?;
+    let loaded = sidecar::read(side)?.ok_or_else(|| io::Error::other("the sidecar is missing"))?;
     let mut w = SidecarWriter::resume(side, loaded.valid_end, add.len() as u64)?;
     let ring = Ring::open(&journal_path(base), plan.chunk)?;
     let t = plan.table();
@@ -412,7 +407,7 @@ pub fn run(
         if fail_after == Some(k) {
             let half = data.get(..data.len() / 2).unwrap_or(&[]);
             let _ = write_all_at(&f, half, t0);
-            return Err(io::Error::other("szimulált összeomlás"));
+            return Err(io::Error::other("simulated crash"));
         }
         write_all_at(&f, &data, t0)?;
         f.sync_all()?;
@@ -456,7 +451,7 @@ impl Drive {
             Self::Nvme => "NVMe SSD",
             Self::Ssd => "SSD",
             Self::Hdd => "HDD",
-            Self::Unknown => "ismeretlen meghajtó",
+            Self::Unknown => "unknown drive",
         }
     }
 }

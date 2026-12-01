@@ -128,7 +128,7 @@ fn stage_benches(c: &mut Criterion) {
             .sum();
         let total: usize = toks.iter().map(|(_, t, _)| t.positions.len()).sum();
         eprintln!(
-            "[{name}] visszajátszott tokenek: {replayed} / {total} ({:.2} %)",
+            "[{name}] replayed tokens: {replayed} / {total} ({:.2}%)",
             replayed as f64 * 100.0 / total as f64
         );
         g.bench_function("stage2_stitch_1thread", |b| {
@@ -167,7 +167,7 @@ fn stage_benches(c: &mut Criterion) {
             + cks * std::mem::size_of::<jv_core::index::Checkpoint>()
             + skel.line_table.len() * std::mem::size_of::<jv_core::index::LineMark>();
         eprintln!(
-            "[{name}] fájl: {:.1} MiB, nagy konténer: {}, checkpoint: {cks}, skeleton ≈ {:.1} KiB ({:.4} %)",
+            "[{name}] file: {:.1} MiB, large containers: {}, checkpoints: {cks}, skeleton ≈ {:.1} KiB ({:.4}%)",
             data.len() as f64 / MIB as f64,
             skel.containers.len(),
             mem as f64 / 1024.0,

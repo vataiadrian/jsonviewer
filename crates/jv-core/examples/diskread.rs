@@ -35,9 +35,9 @@ fn main() {
     }
     let s = t.elapsed().as_secs_f64();
     println!(
-        "{} kérés {:>5} KiB: {:.0} MiB / {:.2} s = {:.0} MiB/s",
+        "{} request {:>5} KiB: {:.0} MiB / {:.2} s = {:.0} MiB/s",
         if plain {
-            "flag nélkül:  "
+            "no flags:     "
         } else {
             "SEQUENTIAL:   "
         },

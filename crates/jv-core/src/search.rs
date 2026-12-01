@@ -274,7 +274,7 @@ pub fn spawn_search_in<R: Read + Send + 'static>(
                     let _ = tx.send(SearchEvent::Failed(e.to_string()));
                 }
                 Err(_) => {
-                    let _ = tx.send(SearchEvent::Failed("a kereső szál pánikolt".into()));
+                    let _ = tx.send(SearchEvent::Failed("the search thread panicked".into()));
                 }
             }
             notify();

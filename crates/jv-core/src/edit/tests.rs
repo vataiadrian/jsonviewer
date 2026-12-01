@@ -34,7 +34,7 @@ fn tmp(name: &str, bytes: &[u8]) -> PathBuf {
 fn tree<S: ByteSource + ?Sized>(doc: &Doc<'_, S>, node: NodeRef, kind: Kind) -> Value {
     let n = doc.child_count(node);
     let kids = doc.children(node, 0, n as usize);
-    assert_eq!(kids.len() as u64, n, "gyerekszám ≠ bejárt gyerekek");
+    assert_eq!(kids.len() as u64, n, "child count ≠ traversed children");
     let val = |c: &crate::nav::ChildInfo| -> Value {
         let w = doc.src.window(c.value, 1 << 20);
         match c.kind {
@@ -46,7 +46,7 @@ fn tree<S: ByteSource + ?Sized>(doc: &Doc<'_, S>, node: NodeRef, kind: Kind) -> 
             Kind::True => Value::Bool(true),
             Kind::False => Value::Bool(false),
             Kind::Null => Value::Null,
-            Kind::Invalid => panic!("Invalid csomópont"),
+            Kind::Invalid => panic!("Invalid node"),
         }
     };
     for (i, c) in kids.iter().enumerate() {
@@ -140,13 +140,13 @@ impl Case {
         assert_eq!(
             fresh.error_count,
             0,
-            "a materializált dokumentum hibás: {}",
+            "the materialized document is invalid: {}",
             String::from_utf8_lossy(&bytes)
         );
         let want = root_tree(&Doc::new(&bytes[..], &fresh, &self.cfg));
         let doc = Doc::with_index(&self.src, self.src.index(&self.skel), &self.cfg);
         let got = root_tree(&doc);
-        assert_eq!(got, want, "dokumentum: {}", String::from_utf8_lossy(&bytes));
+        assert_eq!(got, want, "document: {}", String::from_utf8_lossy(&bytes));
         // locate: every value start points to the matching path.
         let fdoc = Doc::new(&bytes[..], &fresh, &self.cfg);
         // On a closing bracket / separator, `locate` of a large and a small container answers
@@ -163,7 +163,7 @@ impl Case {
             assert_eq!(
                 a,
                 b,
-                "locate({off}) a dokumentumban: {}",
+                "locate({off}) in document: {}",
                 String::from_utf8_lossy(&bytes)
             );
         }
@@ -174,7 +174,11 @@ impl Case {
         let before = self.bytes();
         let r = self.src.edit(&self.skel, &self.cfg, op);
         if r.is_err() {
-            assert_eq!(self.bytes(), before, "hibás művelet nem változtathat");
+            assert_eq!(
+                self.bytes(),
+                before,
+                "a failed operation must not change anything"
+            );
         }
         r
     }
@@ -325,7 +329,10 @@ fn deleting_first_child_of_big_container_keeps_navigation() {
             .join(",")
     );
     let mut c = open(doc.as_bytes(), Format::Json, Mode::Mmap);
-    assert!(c.skel.containers.len() > 1, "legyen nagy konténer");
+    assert!(
+        c.skel.containers.len() > 1,
+        "there should be a large container"
+    );
     c.apply(&Op::Delete { path: vec![0, 0] }).unwrap();
     c.apply(&Op::Delete { path: vec![0, 0] }).unwrap();
     c.apply(&Op::Insert {
@@ -470,7 +477,7 @@ fn reopen(c: &Case, side: &std::path::Path, mode: Mode) -> Case {
         assert_eq!(
             l.header.base,
             Fingerprint::of(&std::fs::File::open(&c.path).unwrap()).unwrap(),
-            "a sidecar az új alapfájlra mutat"
+            "the sidecar points to the new base file"
         );
         let (n, err) = sidecar::replay(&mut src.map, &l.records);
         assert_eq!((n, err), (l.records.len(), None));
@@ -518,7 +525,7 @@ fn run_commit_case(bytes: &[u8], format: Format, mode: Mode, ops: &[(usize, usiz
         // The disk is always valid JSON / NDJSON.
         let _ = serde_values(&disk, ndjson);
         if !rep.pending_left {
-            assert_eq!(disk, after, "minden beírva: a lemez = a logikai nézet");
+            assert_eq!(disk, after, "everything written: disk = logical view");
             assert!(!side.exists() && writer.is_none());
         } else {
             assert!(side.exists() && writer.is_some());
@@ -589,7 +596,11 @@ fn padding_goes_after_the_comma_before_lf() {
     assert_eq!((rep.written, rep.pending_left), (1, false));
     let disk = std::fs::read_to_string(&c.path).unwrap();
     assert_eq!(disk, "{\n  \"a\": \"x\",           \n  \"b\": 2\n}");
-    assert_eq!(disk.len(), <[u8]>::len(doc), "a fájl hossza nem változik");
+    assert_eq!(
+        disk.len(),
+        <[u8]>::len(doc),
+        "the file length does not change"
+    );
     c.check();
 }
 
@@ -654,7 +665,7 @@ fn growth_stays_in_sidecar_while_others_are_written() {
         inplace::commit(&mut c.src, &c.path, &mut writer, &header, &mut NoLock, None).unwrap();
     assert_eq!(rep.written, 1);
     assert_eq!(rep.remaining.len(), 1);
-    assert!(rep.remaining[0].1.contains("hosszabb"));
+    assert!(rep.remaining[0].1.contains("grew by"));
     assert!(rep.pending_left && c.src.map.pending() == 1);
     assert_eq!(
         std::fs::read_to_string(&c.path).unwrap(),
@@ -713,14 +724,14 @@ fn crash_during_write_is_rolled_back_on_open() {
         assert_ne!(
             std::fs::read(&c.path).unwrap(),
             doc.as_bytes(),
-            "félig írt állapot"
+            "half-written state"
         );
         let msg = inplace::recover_interrupted(&c.path, &side).unwrap();
         assert!(msg.is_some());
         assert_eq!(
             std::fs::read(&c.path).unwrap(),
             doc.as_bytes(),
-            "visszagörgetve"
+            "rolled back"
         );
         // The sidecar holds the old edits and applies under the new fingerprint.
         let skel = index_slice(doc.as_bytes(), &c.cfg).unwrap();
@@ -767,7 +778,7 @@ fn foreign_writer_blocks_commit_without_writing() {
         .open(&c.path)
         .unwrap();
     let r = inplace::commit(&mut c.src, &c.path, &mut writer, &header, &mut NoLock, None);
-    assert!(matches!(r, Err(CommitError::NotWritten(ref e)) if e.contains("más program")));
+    assert!(matches!(r, Err(CommitError::NotWritten(ref e)) if e.contains("another program")));
     drop(foreign);
     assert_eq!(std::fs::read(&c.path).unwrap(), b"[\"hosszu\", 2]");
     // The intent was removed from the journal: the sidecar replays unchanged.
@@ -852,7 +863,10 @@ fn growth_borrows_whitespace_and_relocates_skeleton() {
     let doc = pretty_users(40);
     for mode in [Mode::Mmap, Mode::Pread] {
         let mut c = open(doc.as_bytes(), Format::Json, mode);
-        assert!(c.skel.containers.len() > 3, "legyenek nagy konténerek");
+        assert!(
+            c.skel.containers.len() > 3,
+            "there should be large containers"
+        );
         let side = tmp("slack.jvedit", b"");
         let header = header_for(&c.path, Format::Json);
         let mut writer = Some(SidecarWriter::create(&side, &header).unwrap());
@@ -873,8 +887,8 @@ fn growth_borrows_whitespace_and_relocates_skeleton() {
             inplace::commit(&mut c.src, &c.path, &mut writer, &header, &mut NoLock, None).unwrap();
         assert_eq!((rep.written, rep.remaining.len()), (2, 0), "{rep:?}");
         let disk = std::fs::read(&c.path).unwrap();
-        assert_eq!(disk.len(), doc.len(), "a fájl hossza nem változik");
-        assert_eq!(disk, c.bytes(), "a logikai nézet = a lemez");
+        assert_eq!(disk.len(), doc.len(), "the file length does not change");
+        assert_eq!(disk, c.bytes(), "logical view = disk");
         assert_eq!(serde_values(&disk, false), serde_values(&logical, false));
         assert!(!c.src.map.patch.epochs.is_empty());
         let v = c.check();
@@ -1001,7 +1015,7 @@ fn run_shift_case(
         Ok(()) => assert!(crash.is_none_or(|k| k >= plan.steps().len())),
         Err(_) => {
             // "Crash": the next start resumes from the journal.
-            let r = shift::pending_at(&side).expect("a sidecar a megszakadt eltolást jelzi");
+            let r = shift::pending_at(&side).expect("the sidecar reports the interrupted shift");
             assert_eq!(r.plan, plan);
             shift::run(
                 &c.path,
@@ -1018,7 +1032,10 @@ fn run_shift_case(
     shift::finish(&c.path, &side).unwrap();
     assert!(shift::pending_at(&side).is_none());
     let disk = std::fs::read(&c.path).unwrap();
-    assert_eq!(disk, logical, "a lemez bájtra a logikai dokumentum");
+    assert_eq!(
+        disk, logical,
+        "the disk is byte-for-byte the logical document"
+    );
     // Reopen (fresh index, no sidecar): the same tree.
     let skel = index_slice(&disk, &c.cfg).unwrap();
     let r = Case {
@@ -1087,7 +1104,7 @@ fn journal_only_when_source_overlaps_target() {
     let small = ShiftPlan::new(&c.src, 64).unwrap().volume();
     assert!(small.journal > 0 && small.journal <= small.data);
     let big = ShiftPlan::new(&c.src, 8).unwrap().volume();
-    assert_eq!(big.journal, 0, "Δ ≥ chunk: nincs átfedés, nincs napló");
+    assert_eq!(big.journal, 0, "Δ ≥ chunk: no overlap, no journal");
     let (lo, hi) = shift::estimate_secs(&small, shift::Drive::Hdd);
     assert!(lo > 0.0 && hi > lo);
     // Drive detection does not panic (the result depends on the machine).
@@ -1225,8 +1242,11 @@ fn run_reflink_case_in(
     let r = reflink::install(&c.path, &side, st.new_len, crash);
     assert_eq!(r.is_err(), crash);
     if crash {
-        assert!(side.is_file(), "a commit-pont után a sidecar még megvan");
-        assert!(reflink::recover(&c.path, &side).unwrap(), "előregörgetés");
+        assert!(
+            side.is_file(),
+            "the sidecar still exists after the commit point"
+        );
+        assert!(reflink::recover(&c.path, &side).unwrap(), "roll-forward");
     }
     assert!(!side.is_file() && !reflink::new_path(&c.path).exists());
     assert!(!reflink::recover(&c.path, &side).unwrap());
@@ -1352,7 +1372,7 @@ fn live_dir() -> Option<PathBuf> {
 #[test]
 fn live_reflink_with_real_block_clone() {
     let Some(dir) = live_dir() else { return };
-    let cluster = reflink::probe(&dir).expect("a JV_REFLINK_DIR kötete tud blokk-klónt");
+    let cluster = reflink::probe(&dir).expect("the JV_REFLINK_DIR volume supports block cloning");
     let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig::with_cases(64));
     let strat = (
         json_value(),
@@ -1398,7 +1418,7 @@ fn live_reflink_with_real_block_clone() {
 #[test]
 fn live_reflink_large_file_clones_almost_everything() {
     let Some(dir) = live_dir() else { return };
-    let cluster = reflink::probe(&dir).expect("a JV_REFLINK_DIR kötete tud blokk-klónt");
+    let cluster = reflink::probe(&dir).expect("the JV_REFLINK_DIR volume supports block cloning");
     let doc = format!(
         "[{}]",
         (0..400_000)
@@ -1408,7 +1428,7 @@ fn live_reflink_large_file_clones_almost_everything() {
     );
     assert!(
         !(doc.len() as u64).is_multiple_of(cluster),
-        "a farok részklaszter legyen"
+        "the tail should be a partial cluster"
     );
     for mode in [Mode::Mmap, Mode::Pread] {
         let mut c = open_in(Some(&dir), doc.as_bytes(), Format::Json, mode);

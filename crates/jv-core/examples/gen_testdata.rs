@@ -17,10 +17,10 @@ const CITIES: [&str; 7] = [
 fn main() -> std::io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() != 4 {
-        eprintln!("használat: gen_testdata <json|ndjson> <MiB> <kimenet>");
+        eprintln!("usage: gen_testdata <json|ndjson> <MiB> <output>");
         std::process::exit(2);
     }
-    let target = args[2].parse::<u64>().expect("MiB szám") * 1024 * 1024;
+    let target = args[2].parse::<u64>().expect("MiB must be a number") * 1024 * 1024;
     let path = std::path::Path::new(&args[3]);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -86,13 +86,13 @@ fn main() -> std::io::Result<()> {
             }
         }
         other => {
-            eprintln!("ismeretlen fajta: {other}");
+            eprintln!("unknown kind: {other}");
             std::process::exit(2);
         }
     }
     w.flush()?;
     println!(
-        "{}: {} rekord, {:.1} MiB",
+        "{}: {} records, {:.1} MiB",
         path.display(),
         i,
         written as f64 / 1048576.0

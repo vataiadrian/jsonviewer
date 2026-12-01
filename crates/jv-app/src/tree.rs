@@ -7,7 +7,7 @@
 //! fraction.
 
 use crate::doc::{OpenDoc, ParentKind, RowData};
-use crate::util::group;
+use crate::util::{count, group};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Key, Modifiers, Pos2, Rect, Sense, Shape, Stroke,
     Ui, Vec2,
@@ -141,7 +141,7 @@ fn row_job(od: &OpenDoc, row: &RowData, pal: &Palette, font: &FontId) -> LayoutJ
                 push(&mut job, ": ", pal.dim);
             }
         }
-        ParentKind::Array => push(&mut job, &format!("[{}]  ", group(info.ordinal)), pal.dim),
+        ParentKind::Array => push(&mut job, &format!("[{}]  ", info.ordinal), pal.dim),
         ParentKind::Root => {
             let single = od.skel.format == Format::Json
                 && od.rows.row_count() > 0
@@ -149,32 +149,29 @@ fn row_job(od: &OpenDoc, row: &RowData, pal: &Palette, font: &FontId) -> LayoutJ
             if single {
                 push(&mut job, "$  ", pal.dim);
             } else {
-                push(
-                    &mut job,
-                    &format!("#{}  ", group(info.ordinal + 1)),
-                    pal.dim,
-                );
+                push(&mut job, &format!("#{}  ", info.ordinal + 1), pal.dim);
             }
         }
     }
     match info.kind {
         Kind::Object | Kind::Array => {
             let (open, close, unit) = if info.kind == Kind::Object {
-                ("{", "}", "kulcs")
+                ("{", "}", "key")
             } else {
-                ("[", "]", "elem")
+                ("[", "]", "item")
             };
             if row.expanded {
                 push(&mut job, open, pal.dim);
             } else {
                 push(&mut job, &format!("{open}…{close}"), pal.dim);
             }
-            let plus = if row.growing { "+" } else { "" };
-            push(
-                &mut job,
-                &format!("  {}{plus} {unit}", group(info.n)),
-                pal.dim,
-            );
+            // While a container is still growing (indexing) the count is a lower bound: "12+ items".
+            let label = if row.growing {
+                format!("  {}+ {unit}s", group(info.n))
+            } else {
+                format!("  {}", count(info.n, unit))
+            };
+            push(&mut job, &label, pal.dim);
         }
         Kind::String => {
             let w = od.src.window(info.value, MAX_VALUE_CHARS * 4 + 16);
@@ -200,15 +197,15 @@ fn row_job(od: &OpenDoc, row: &RowData, pal: &Palette, font: &FontId) -> LayoutJ
         Kind::True => push(&mut job, "true", pal.literal),
         Kind::False => push(&mut job, "false", pal.literal),
         Kind::Null => push(&mut job, "null", pal.literal),
-        Kind::Invalid => push(&mut job, "(!) hibás érték", pal.error),
+        Kind::Invalid => push(&mut job, "(!) invalid value", pal.error),
     }
     if info.partial {
         // A too-long string is not an error, it just doesn't fit in the window (F4); a truncated
         // container is.
         if info.kind == Kind::String {
-            push(&mut job, "  (hosszú string)", pal.dim);
+            push(&mut job, "  (long string)", pal.dim);
         } else {
-            push(&mut job, "  (!) csonka/hibás", pal.error);
+            push(&mut job, "  (!) truncated/invalid", pal.error);
         }
     }
     job
@@ -477,9 +474,9 @@ impl OpenDoc {
         }
         if rows.is_empty() {
             let msg = if self.indexing() {
-                "Indexelés…"
+                "Indexing…"
             } else {
-                "Nincs megjeleníthető érték"
+                "No value to display"
             };
             painter.text(
                 list_rect.center(),
@@ -515,42 +512,42 @@ impl OpenDoc {
                 ui.close();
                 return;
             };
-            if ui.button("JSON Path másolása").clicked() {
+            if ui.button("Copy JSON Path").clicked() {
                 actions.push(TreeAction::CopyPath(path.clone()));
                 ui.close();
             }
-            if ui.button("Érték másolása").clicked() {
+            if ui.button("Copy value").clicked() {
                 actions.push(TreeAction::CopyValue(path.clone()));
                 ui.close();
             }
-            if ui.button("Részfa másolása (JSON)").clicked() {
+            if ui.button("Copy subtree (JSON)").clicked() {
                 actions.push(TreeAction::CopySubtree(path.clone()));
                 ui.close();
             }
             ui.separator();
-            if ui.button("Mindent kinyit alatta").clicked() {
+            if ui.button("Expand all below").clicked() {
                 actions.push(TreeAction::ExpandAll(path.clone()));
                 ui.close();
             }
-            if ui.button("Összecsuk").clicked() {
+            if ui.button("Collapse").clicked() {
                 actions.push(TreeAction::CollapseSubtree(path.clone()));
                 ui.close();
             }
             if editing {
                 ui.separator();
-                if ui.button("Szerkesztés (Enter / F2)").clicked() {
+                if ui.button("Edit (Enter / F2)").clicked() {
                     actions.push(TreeAction::Edit(path.clone()));
                     ui.close();
                 }
-                if ui.button("Új elem utána (Insert)").clicked() {
+                if ui.button("New item after (Insert)").clicked() {
                     actions.push(TreeAction::InsertAfter(path.clone()));
                     ui.close();
                 }
-                if ui.button("Új elem az elejére (Shift+Insert)").clicked() {
+                if ui.button("New item at the start (Shift+Insert)").clicked() {
                     actions.push(TreeAction::InsertInto(path.clone()));
                     ui.close();
                 }
-                if ui.button("Törlés (Delete)").clicked() {
+                if ui.button("Delete (Delete)").clicked() {
                     actions.push(TreeAction::Delete(path));
                     ui.close();
                 }

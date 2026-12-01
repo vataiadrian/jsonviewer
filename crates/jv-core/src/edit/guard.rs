@@ -22,7 +22,7 @@ impl std::fmt::Display for GuardError {
         match self {
             Self::Busy => write!(
                 f,
-                "más program írásra nyitva tartja a fájlt — a módosítások a sidecarban maradnak"
+                "another program has the file open for writing — the changes stay in the sidecar"
             ),
             Self::Io(e) => write!(f, "{e}"),
         }

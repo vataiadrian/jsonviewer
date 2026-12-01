@@ -66,7 +66,7 @@ fn top_children<S: jv_core::bytes::ByteSource + ?Sized>(
     let top = doc
         .child(doc.root(), 0)
         .and_then(|c| c.node_ref())
-        .expect("top-level konténer");
+        .expect("top-level container");
     let n = doc.child_count(top);
     (top, n, doc.children(top, 0, n as usize))
 }
@@ -89,7 +89,7 @@ fn every_case_indexes_identically_and_never_panics() {
         assert_eq!(
             index(&c.bytes, &cfg),
             reference,
-            "{}: staged ≠ referencia",
+            "{}: staged ≠ reference",
             c.name
         );
         let par = index_stream(
@@ -100,7 +100,7 @@ fn every_case_indexes_identically_and_never_panics() {
             |_| {},
         )
         .unwrap();
-        assert_eq!(par, reference, "{}: párhuzamos ≠ referencia", c.name);
+        assert_eq!(par, reference, "{}: parallel ≠ reference", c.name);
         // Navigation and locate must not panic, on any input.
         let doc = Doc::new(&c.bytes, &reference, &cfg);
         let n = doc.child_count(doc.root());
@@ -118,7 +118,7 @@ fn every_case_indexes_identically_and_never_panics() {
                 if let Some(last) = path.last() {
                     assert!(
                         last.start <= h,
-                        "{}: locate rossz csomópontot adott",
+                        "{}: locate returned the wrong node",
                         c.name
                     );
                 }
@@ -163,11 +163,11 @@ fn special_keys_decode_and_search_escaped_e() {
     assert!(keys.contains(&"עברית".to_owned()));
     assert!(
         keys.contains(&"🦀".to_owned()),
-        "surrogate-pár kulcs dekódolása"
+        "decoding a surrogate-pair key"
     );
     assert!(
         keys.iter().any(|k| k == "magányos \u{FFFD}"),
-        "magányos surrogate → U+FFFD"
+        "lone surrogate → U+FFFD"
     );
 }
 
@@ -248,12 +248,16 @@ fn values_beyond_window_are_complete() {
         let skel = index(&c.bytes, &cfg);
         let doc = Doc::new(&c.bytes, &skel, &cfg);
         let (_, n, kids) = top_children(&doc);
-        assert_eq!(kids.len() as u64, n, "{name}: nem minden tag járható be");
+        assert_eq!(
+            kids.len() as u64,
+            n,
+            "{name}: not every member is traversable"
+        );
         let partial: Vec<_> = kids
             .iter()
             .filter(|k| k.partial && k.kind != Kind::String)
             .collect();
-        assert!(partial.is_empty(), "{name}: hibásnak jelölt valid érték");
+        assert!(partial.is_empty(), "{name}: valid value marked as invalid");
     }
 }
 
@@ -312,13 +316,13 @@ fn every_case_navigates_identically_on_pread() {
         assert_eq!(
             strip(km.clone()),
             strip(kp.clone()),
-            "{}: gyökér-gyerekek",
+            "{}: root children",
             c.name
         );
         if let Some(top) = km.first().and_then(|k| k.node_ref()) {
             let m = dm.children(top, 0, 50);
             let p = dp.children(top, 0, 50);
-            assert_eq!(strip(m), strip(p), "{}: top-level tagok", c.name);
+            assert_eq!(strip(m), strip(p), "{}: top-level members", c.name);
         }
         if let Some(needle) = &c.needle {
             for h in search(&c.bytes, needle).into_iter().take(3) {

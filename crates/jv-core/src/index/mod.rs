@@ -165,7 +165,7 @@ fn panic_message(p: &(dyn std::any::Any + Send)) -> String {
     p.downcast_ref::<&str>()
         .map(|s| (*s).to_owned())
         .or_else(|| p.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "ismeretlen pánik".to_owned())
+        .unwrap_or_else(|| "unknown panic".to_owned())
 }
 
 fn read_full<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -276,7 +276,7 @@ pub fn index_stream<R: Read + Send>(
                 stage2: Stage2Chunk::default(),
             };
             if free_tx.send(work).is_err() {
-                return Err(CoreError::Internal("buffer-pool inicializálás".into()));
+                return Err(CoreError::Internal("buffer pool initialization".into()));
             }
         }
         let reader_tx = msg_tx.clone();
@@ -305,7 +305,7 @@ pub fn index_stream<R: Read + Send>(
                 Ok(m) => m,
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
                 Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
-                    return Err(CoreError::Internal("az indexelő csatorna lezárult".into()));
+                    return Err(CoreError::Internal("the indexer channel closed".into()));
                 }
             };
             match msg {

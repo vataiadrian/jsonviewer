@@ -81,7 +81,7 @@ impl Read for PieceReader {
             if n == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
-                    "az alapfájl rövidebb a vártnál (közben megváltozott?)",
+                    "the base file is shorter than expected (did it change in the meantime?)",
                 ));
             }
             self.off += n as u64;
@@ -109,7 +109,7 @@ pub fn export(
         let mut done = 0u64;
         loop {
             if cancel.load(Ordering::Relaxed) {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "megszakítva"));
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
             }
             let n = reader.read(&mut buf)?;
             if n == 0 {

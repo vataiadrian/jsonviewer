@@ -1,5 +1,5 @@
 //! Draft editor window (E1): edits a value / member / NDJSON line with live validation.
-//! The piece list is touched only on „Mentés” ("Save"), as a validated production.
+//! The piece list is touched only on "Save", as a validated production.
 
 use crate::doc::OpenDoc;
 use eframe::egui::{self, Key, Modifiers, RichText};
@@ -79,7 +79,7 @@ impl EditDialog {
             error: None,
             checked: None,
             focus: true,
-            title: format!("Szerkesztés: {title}"),
+            title: format!("Edit: {title}"),
             kind: Kind2::Edit {
                 path: path.to_vec(),
                 member,
@@ -106,7 +106,7 @@ impl EditDialog {
             error: None,
             checked: None,
             focus: true,
-            title: format!("Új elem: {where_} [{at}]"),
+            title: format!("New item: {where_} [{at}]"),
             kind: Kind2::Insert {
                 parent: parent.to_vec(),
                 at,
@@ -131,7 +131,7 @@ impl EditDialog {
         };
         self.error = validate_value(text.as_bytes()).err().map(|e| {
             let (l, c) = line_col(&self.value, e.at);
-            format!("{l}. sor, {c}. oszlop: {}", e.msg)
+            format!("line {l}, column {c}: {}", e.msg)
         });
     }
 
@@ -162,7 +162,7 @@ impl EditDialog {
             }
             Kind2::Insert { parent, at, object } => {
                 if *object && self.key.is_empty() {
-                    return Err("objektumba kulccsal lehet beszúrni".into());
+                    return Err("inserting into an object requires a key".into());
                 }
                 Ok(vec![Op::Insert {
                     parent: parent.clone(),
@@ -197,23 +197,23 @@ impl EditDialog {
             .show(ctx, |ui| {
                 if has_key {
                     ui.horizontal(|ui| {
-                        ui.label("Kulcs:");
+                        ui.label("Key:");
                         ui.add(
                             egui::TextEdit::singleline(&mut self.key)
                                 .desired_width(f32::INFINITY)
-                                .hint_text("sima szöveg — a JSON-escape automatikus"),
+                                .hint_text("plain text — JSON escaping is automatic"),
                         );
                     });
                 }
                 ui.label(if self.ndjson_line {
-                    "Érték (JSON; a sortörések szóközzé válnak — az NDJSON-sor egysoros marad):"
+                    "Value (JSON; line breaks become spaces — the NDJSON line stays on one line):"
                 } else {
-                    "Érték (JSON — a számokat és stringeket bájtra pontosan megtartjuk):"
+                    "Value (JSON — numbers and strings are kept byte for byte):"
                 });
                 if too_big {
                     ui.colored_label(
                         ui.visuals().warn_fg_color,
-                        "Az érték nagyobb 256 KiB-nál, ezért nincs betöltve. Új értéket megadva lecseréled; üresen hagyva csak a kulcs változik.",
+                        "The value is larger than 256 KiB, so it is not loaded. Entering a new value replaces it; leaving it empty changes only the key.",
                     );
                 }
                 let resp = egui::ScrollArea::vertical()
@@ -236,19 +236,19 @@ impl EditDialog {
                         ui.colored_label(ui.visuals().error_fg_color, e);
                     }
                     None if self.value.len() > LIVE_LIMIT => {
-                        ui.label(RichText::new("Nagy vázlat: mentéskor validáljuk.").weak());
+                        ui.label(RichText::new("Large draft: validated on save.").weak());
                     }
                     None => {
-                        ui.label(RichText::new("✔ érvényes JSON").weak());
+                        ui.label(RichText::new("✔ valid JSON").weak());
                     }
                 }
                 ui.horizontal(|ui| {
                     let ok = self.error.is_none() || self.value.is_empty() && too_big;
                     save = ui
-                        .add_enabled(ok, egui::Button::new("Mentés a sidecarba"))
-                        .on_hover_text("Ctrl+Enter — a .json érintetlen marad")
+                        .add_enabled(ok, egui::Button::new("Save to sidecar"))
+                        .on_hover_text("Ctrl+Enter — the .json stays untouched")
                         .clicked();
-                    cancel = ui.button("Mégse").on_hover_text("Esc").clicked();
+                    cancel = ui.button("Cancel").on_hover_text("Esc").clicked();
                 });
             });
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter)) {
@@ -264,7 +264,7 @@ impl EditDialog {
             return DialogResult::Open;
         }
         if self.value.len() > MAX_DRAFT {
-            self.error = Some(format!("a vázlat legfeljebb {} MiB lehet", MAX_DRAFT >> 20));
+            self.error = Some(format!("the draft can be at most {} MiB", MAX_DRAFT >> 20));
             return DialogResult::Open;
         }
         let ops = match self.ops() {

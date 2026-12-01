@@ -3,8 +3,8 @@
 //! Lifecycle (EDITING-PLAN §5 + the amendments from its approval):
 //! - the sidecar and the `BaseGuard` are created on the first valid commit;
 //! - every commit / undo / redo goes to the journal immediately (`write`; `Ctrl+S` flushes);
-//! - when no modifications remain (everything undone, or „Sidecar elvetése” ("Discard sidecar")),
-//!   the sidecar is deleted and the lock is released IMMEDIATELY.
+//! - when no modifications remain (everything undone, or "Discard sidecar"), the sidecar is
+//!   deleted and the lock is released IMMEDIATELY.
 
 use crate::doc::OpenDoc;
 use jv_core::edit::guard::{BaseGuard, GuardError};
@@ -63,21 +63,21 @@ pub(crate) fn recover_before_open(path: &Path) -> Option<String> {
     match jv_core::edit::reflink::recover(path, &side) {
         Ok(true) => {
             return Some(
-                "Egy megszakadt reflink-véglegesítés befejeződött — a .json a módosított tartalom."
+                "An interrupted reflink commit was completed — the .json now holds the modified content."
                     .into(),
             );
         }
         Ok(false) => {}
         Err(e) => {
             return Some(format!(
-                "Egy megszakadt reflink-véglegesítés nem fejezhető be ({e}) — a sidecar a helyén maradt."
+                "An interrupted reflink commit could not be completed ({e}) — the sidecar was left in place."
             ));
         }
     }
     match inplace::recover_interrupted(path, &side) {
         Ok(m) => m,
         Err(e) => Some(format!(
-            "Egy megszakadt véglegesítés helyreállítása nem sikerült ({e}) — a sidecar a helyén maradt."
+            "Recovering an interrupted commit failed ({e}) — the sidecar was left in place."
         )),
     }
 }
@@ -149,7 +149,7 @@ impl OpenDoc {
                 self.edit.guard_error = None;
             }
             Err(e @ GuardError::Busy) => self.edit.guard_error = Some(e.to_string()),
-            Err(e) => self.edit.guard_error = Some(format!("a fájl nem zárolható: {e}")),
+            Err(e) => self.edit.guard_error = Some(format!("the file cannot be locked: {e}")),
         }
     }
 
@@ -170,14 +170,14 @@ impl OpenDoc {
             Ok(None) => {
                 self.edit.conflict = Some(SidecarConflict {
                     path,
-                    reason: "a sidecar fejléce sérült vagy ismeretlen formátumú".into(),
+                    reason: "the sidecar header is corrupt or in an unknown format".into(),
                 });
                 return;
             }
             Err(e) => {
                 self.edit.conflict = Some(SidecarConflict {
                     path,
-                    reason: format!("a sidecar nem olvasható: {e}"),
+                    reason: format!("the sidecar cannot be read: {e}"),
                 });
                 return;
             }
@@ -185,8 +185,8 @@ impl OpenDoc {
         if loaded.header.base != fp || loaded.header.format != self.cfg.format {
             self.edit.conflict = Some(SidecarConflict {
                 path,
-                reason: "a .json megváltozott a sidecar létrehozása óta — a módosítások nem \
-                         alkalmazhatók rá biztonságosan"
+                reason: "the .json has changed since the sidecar was created — the modifications \
+                         cannot be applied to it safely"
                     .into(),
             });
             return;
@@ -206,7 +206,7 @@ impl OpenDoc {
                 self.src.map.reset();
                 self.edit.conflict = Some(SidecarConflict {
                     path,
-                    reason: format!("a sidecar nem írható: {e}"),
+                    reason: format!("the sidecar cannot be written: {e}"),
                 });
                 return;
             }
@@ -223,7 +223,7 @@ impl OpenDoc {
         }
         let fp = self
             .fingerprint()
-            .map_err(|e| format!("az alapfájl nem olvasható: {e}"))?;
+            .map_err(|e| format!("the base file cannot be read: {e}"))?;
         let header = Header {
             seq: 1,
             flags: 0,
@@ -231,7 +231,7 @@ impl OpenDoc {
             base: fp,
         };
         let w = sidecar::create_for(&self.path, &header)
-            .map_err(|e| format!("a sidecar nem hozható létre: {e}"))?;
+            .map_err(|e| format!("the sidecar cannot be created: {e}"))?;
         self.edit.writer = Some(w);
         self.edit.header = Some(header);
         self.acquire_guard();
@@ -287,7 +287,7 @@ impl OpenDoc {
     /// Executes and journals one edit operation.
     pub fn commit(&mut self, op: &Op) -> Result<Outcome, String> {
         if self.edit.conflict.is_some() {
-            return Err("előbb dönts a nem alkalmazható sidecarról".into());
+            return Err("decide about the inapplicable sidecar first".into());
         }
         let out = self.src.edit(&self.skel, &self.cfg, op)?;
         if let Err(e) = self.open_session() {
@@ -302,7 +302,7 @@ impl OpenDoc {
         if let Err(e) = logged {
             self.src.map.undo();
             self.src.map.forget_redo();
-            return Err(format!("a sidecar nem írható: {e}"));
+            return Err(format!("the sidecar cannot be written: {e}"));
         }
         self.after_edit(Some(&out.rows));
         self.view.selected = Some(out.select.clone());
@@ -352,8 +352,7 @@ impl OpenDoc {
         }
     }
 
-    /// „Sidecar elvetése” ("Discard sidecar"): drops every uncommitted modification and releases
-    /// the lock.
+    /// "Discard sidecar": drops every uncommitted modification and releases the lock.
     /// On a conflict, sets the inapplicable sidecar aside as `.jvedit.bak`.
     pub fn discard_sidecar(&mut self) -> Result<(), String> {
         if let Some(c) = self.edit.conflict.take() {
@@ -380,13 +379,13 @@ impl OpenDoc {
             return Some(b);
         }
         if self.src.map.pending() == 0 {
-            return Some("nincs nem véglegesített módosítás");
+            return Some("no uncommitted modifications");
         }
         if self.indexing() || !self.skel.complete {
-            return Some("az indexelés még fut — utána lehet a .json-ba írni");
+            return Some("indexing is still running — the .json can be written after it finishes");
         }
         if self.edit.header.is_none() {
-            return Some("nincs aktív sidecar");
+            return Some("no active sidecar");
         }
         None
     }
@@ -397,7 +396,7 @@ impl OpenDoc {
         if let Some(b) = self.commit_blocker() {
             return Err(b.into());
         }
-        let header = self.edit.header.clone().ok_or("nincs aktív sidecar")?;
+        let header = self.edit.header.clone().ok_or("no active sidecar")?;
         // Human-readable locations of the remaining spans (in pre-commit coordinates).
         let plan = inplace::plan(&self.src, self.cfg.format);
         let doc = self.doc();
@@ -470,10 +469,10 @@ impl OpenDoc {
     /// Whether a value can be edited now (indexing doesn't block it, no unresolved conflict).
     pub fn edit_blocker(&self) -> Option<&'static str> {
         if self.edit.conflict.is_some() {
-            return Some("a fájlhoz tartozó sidecar nem alkalmazható — előbb dönts róla");
+            return Some("the file's sidecar cannot be applied — decide about it first");
         }
         if self.content != jv_core::source::Content::Text {
-            return Some("nem szöveges fájl");
+            return Some("not a text file");
         }
         None
     }
@@ -486,7 +485,7 @@ pub fn export_cli(file: &std::path::Path, out: &std::ffi::OsStr) -> Result<u64, 
     use jv_core::source::{Mode, Source};
     if jv_core::edit::shift::pending(file).is_some() {
         return Err(
-            "a fájl farok-eltolása korábban megszakadt — nyisd meg a GUI-ban a folytatáshoz".into(),
+            "the file's tail shift was interrupted earlier — open it in the GUI to resume".into(),
         );
     }
     // Recover an interrupted commit, as on GUI open.
@@ -500,15 +499,15 @@ pub fn export_cli(file: &std::path::Path, out: &std::ffi::OsStr) -> Result<u64, 
     if let Some(path) = sidecar::find(file, &fp) {
         let l = sidecar::read(&path)
             .map_err(|e| e.to_string())?
-            .ok_or("a sidecar fejléce sérült")?;
+            .ok_or("the sidecar header is corrupt")?;
         if l.header.base != fp {
             return Err(format!(
-                "a .json megváltozott a sidecar ({}) óta — nem alkalmazható",
+                "the .json has changed since the sidecar ({}) — cannot be applied",
                 path.display()
             ));
         }
         if let (_, Some(e)) = sidecar::replay(&mut src.map, &l.records) {
-            return Err(format!("a sidecar nem játszható vissza: {e}"));
+            return Err(format!("the sidecar cannot be replayed: {e}"));
         }
     }
     let reader = src.reader(file).map_err(|e| e.to_string())?;
@@ -519,7 +518,7 @@ pub fn export_cli(file: &std::path::Path, out: &std::ffi::OsStr) -> Result<u64, 
     } else {
         let target = std::path::Path::new(out);
         if std::fs::canonicalize(target).ok() == std::fs::canonicalize(file).ok() {
-            return Err("az eredeti fájlra nem exportálhatsz".into());
+            return Err("you cannot export onto the original file".into());
         }
         let cancel = std::sync::atomic::AtomicBool::new(false);
         jv_core::edit::reader::export(reader, target, &cancel, |_| {}).map_err(|e| e.to_string())
@@ -597,7 +596,7 @@ mod tests {
                     value: "\"uj@x.hu\"".into(),
                 })
                 .unwrap();
-            assert_eq!(out.label, "$.users[7].email átírva");
+            assert_eq!(out.label, "$.users[7].email rewritten");
             assert_eq!(text_at(&d, &[0, 1, 7, 1]), "uj@x.hu");
             assert!(side.is_file() && d.edit.locked());
             #[cfg(windows)]
@@ -615,7 +614,7 @@ mod tests {
             assert_eq!(
                 std::fs::read_to_string(&p).unwrap(),
                 original,
-                "a .json érintetlen"
+                "the .json is untouched"
             );
 
             // Everything undone: the sidecar is deleted, the lock is released IMMEDIATELY.
@@ -634,7 +633,7 @@ mod tests {
             #[cfg(windows)]
             assert!(
                 !foreign_write_blocked(&p),
-                "a doc eldobása elengedi a zárat"
+                "dropping the doc releases the lock"
             );
             let mut d = open(&p, mode);
             assert_eq!(d.edit.loaded, Some((1, false)));
@@ -667,7 +666,7 @@ mod tests {
         let mut d = open(&p, Mode::Pread);
         assert!(d.edit.conflict.is_some());
         assert!(d.edit_blocker().is_some());
-        assert_eq!(text_at(&d, &[0, 0]), "1", "nem alkalmazzuk");
+        assert_eq!(text_at(&d, &[0, 0]), "1", "not applied");
         assert!(d.commit(&Op::Delete { path: vec![0, 0] }).is_err());
         d.discard_sidecar().unwrap(); // set aside
         let mut bak = side.as_os_str().to_owned();
@@ -701,10 +700,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(d.rows.row_count(), 1001);
-        assert!(
-            d.rows.is_expanded(&[4]),
-            "a kinyitott sor eggyel feljebb csúszott"
-        );
+        assert!(d.rows.is_expanded(&[4]), "the expanded row moved up by one");
         let rows = d.visible(998, 5);
         assert_eq!(rows.last().map(|r| r.path.clone()), Some(vec![999]));
         assert_eq!(text_at(&d, &[999]), "{  \"n\": \"vég\" }");
@@ -822,7 +818,7 @@ mod e2_tests {
             // Within the session, navigation is correct even with the old Skeleton.
             assert_eq!(text_at(&d, &[0, 1, 7, 1]), "r@x.hu");
             assert_eq!(text_at(&d, &[0, 1, 100, 0]), "101");
-            assert_eq!(d.mode_for_test(), mode, "a mód megmarad (remap / pread)");
+            assert_eq!(d.mode_for_test(), mode, "the mode is kept (remap / pread)");
             // Editable and committable again.
             d.commit(&Op::Replace {
                 path: vec![0, 1, 0, 1],
@@ -855,7 +851,11 @@ mod e2_tests {
         assert_eq!((s.written, s.remaining.len()), (1, 0));
         assert!(!sidecar::beside(&p).exists() && !d.edit.locked());
         let disk = std::fs::read(&p).unwrap();
-        assert_eq!(disk.len(), original.len(), "a fájl hossza nem változik");
+        assert_eq!(
+            disk.len(),
+            original.len(),
+            "the file length does not change"
+        );
         let v: serde_json::Value = serde_json::from_slice(&disk).unwrap();
         assert_eq!(v["users"][3]["email"], "sokkal-hosszabb-cim@pelda.hu");
         assert_eq!(text_at(&d, &[0, 1, 3, 1]), "sokkal-hosszabb-cim@pelda.hu");
@@ -898,7 +898,7 @@ mod e2_tests {
         assert_eq!(v["users"][9]["email"], "r");
         assert_eq!(
             v["users"][3]["email"], "u3@pelda.hu",
-            "a hosszabb még nincs a .json-ban"
+            "the longer one is not in the .json yet"
         );
         drop(d);
         // Reopened: the remainder comes from the sidecar, the written part from the .json.
@@ -952,7 +952,10 @@ mod e2_tests {
         );
         let n = original.len() as u64;
         assert_eq!(o.tail(), n - o.plan.p);
-        assert!(o.tail() < n / 3, "a farok a fájl vége (a 1500. elemtől)");
+        assert!(
+            o.tail() < n / 3,
+            "the tail is the end of the file (from item 1500)"
+        );
         assert_eq!(o.growth(), d.src.len() - n);
         // Δ < block: every step is journaled → write traffic ≈ 2 × (N − p).
         assert_eq!(o.vol.journal, o.vol.data);
@@ -964,7 +967,7 @@ mod e2_tests {
         // "Crash" in the middle of the first step.
         let done = std::sync::atomic::AtomicU64::new(0);
         assert!(shift::run(&p, &side, &plan, &o.add, None, &done, Some(0)).is_err());
-        let r = shift::pending(&p).expect("megszakadt eltolás");
+        let r = shift::pending(&p).expect("interrupted shift");
         assert!(export_cli(&p, std::ffi::OsStr::new("-")).is_err());
         let o = ShiftOffer::resuming(p.clone(), r);
         assert!(o.resume.is_some());
@@ -973,7 +976,7 @@ mod e2_tests {
         assert!(shift::pending(&p).is_none());
         assert!(!side.exists() && !shift::journal_path(&p).exists());
         let disk = std::fs::read(&p).unwrap();
-        assert_eq!(disk, want, "a lemez bájtra a logikai dokumentum");
+        assert_eq!(disk, want, "the disk is byte-for-byte the logical document");
         let d = open(&p, Mode::Pread);
         assert!(d.edit.loaded.is_none() && !d.edit.locked());
         assert_eq!(

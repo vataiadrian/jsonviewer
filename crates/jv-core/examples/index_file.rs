@@ -59,7 +59,7 @@ fn main() {
     sampler.join().unwrap();
     let peak_mib = peak.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1048576.0;
     println!(
-        "{} {:?} chunk={} KiB in_flight={} → {:.2} s, {:.0} MiB/s, első delta {:.1} ms, {} hiba, {} konténer, WS indulás {:.0} MiB, csúcs {:.0} MiB",
+        "{} {:?} chunk={} KiB in_flight={} → {:.2} s, {:.0} MiB/s, first delta {:.1} ms, {} errors, {} containers, WS at start {:.0} MiB, peak {:.0} MiB",
         path.display(),
         format == Format::Ndjson,
         cfg.chunk_size / 1024,

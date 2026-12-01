@@ -62,7 +62,7 @@ impl P<'_> {
         self.i += 1; // opening "
         loop {
             match self.peek() {
-                None => return err(start, "lezáratlan string"),
+                None => return err(start, "unterminated string"),
                 Some(b'"') => {
                     self.i += 1;
                     return Ok(());
@@ -75,14 +75,14 @@ impl P<'_> {
                         Some(b'u') => {
                             let hex = self.b.get(self.i + 1..self.i + 5);
                             if !hex.is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit)) {
-                                return err(at, "érvénytelen \\u escape");
+                                return err(at, "invalid \\u escape");
                             }
                             self.i += 5;
                         }
-                        _ => return err(at, "érvénytelen escape"),
+                        _ => return err(at, "invalid escape"),
                     }
                 }
-                Some(c) if c < 0x20 => return err(self.i, "vezérlőkarakter a stringben"),
+                Some(c) if c < 0x20 => return err(self.i, "control character in string"),
                 Some(_) => self.i += 1,
             }
         }
@@ -106,12 +106,12 @@ impl P<'_> {
             Some(b'1'..=b'9') => {
                 self.digits();
             }
-            _ => return err(start, "érvénytelen szám"),
+            _ => return err(start, "invalid number"),
         }
         if self.peek() == Some(b'.') {
             self.i += 1;
             if self.digits() == 0 {
-                return err(start, "érvénytelen szám (tizedesjegy hiányzik)");
+                return err(start, "invalid number (missing fraction digits)");
             }
         }
         if matches!(self.peek(), Some(b'e' | b'E')) {
@@ -120,7 +120,7 @@ impl P<'_> {
                 self.i += 1;
             }
             if self.digits() == 0 {
-                return err(start, "érvénytelen szám (kitevő hiányzik)");
+                return err(start, "invalid number (missing exponent)");
             }
         }
         Ok(())
@@ -131,7 +131,7 @@ impl P<'_> {
             self.i += lit.len();
             Ok(())
         } else {
-            err(self.i, "ismeretlen érték")
+            err(self.i, "unknown value")
         }
     }
 }
@@ -200,9 +200,9 @@ pub fn validate_value(b: &[u8]) -> Result<Valid, VError> {
                     }
                     continue;
                 }
-                (St::After, None) => return err(p.i, "lezáratlan konténer"),
-                (St::After, _) => return err(p.i, "hiányzó vessző vagy záró zárójel"),
-                (St::First | St::Next, None) => return err(p.i, "lezáratlan konténer"),
+                (St::After, None) => return err(p.i, "unclosed container"),
+                (St::After, _) => return err(p.i, "missing comma or closing bracket"),
+                (St::First | St::Next, None) => return err(p.i, "unclosed container"),
                 (St::First | St::Next, _) => {}
             }
             if let Some(t) = stack.last_mut() {
@@ -210,12 +210,12 @@ pub fn validate_value(b: &[u8]) -> Result<Valid, VError> {
             }
             if obj {
                 if p.peek() != Some(b'"') {
-                    return err(p.i, "kulcs (string) várható");
+                    return err(p.i, "expected key (string)");
                 }
                 p.string()?;
                 p.ws();
                 if p.peek() != Some(b':') {
-                    return err(p.i, "kettőspont várható");
+                    return err(p.i, "expected colon");
                 }
                 p.i += 1;
                 p.ws();
@@ -224,7 +224,7 @@ pub fn validate_value(b: &[u8]) -> Result<Valid, VError> {
         // A value.
         let at = p.i;
         match p.peek() {
-            None => return err(at, "érték várható"),
+            None => return err(at, "expected value"),
             Some(b'{') => {
                 p.i += 1;
                 stack.push((true, St::First));
@@ -257,7 +257,7 @@ pub fn validate_value(b: &[u8]) -> Result<Valid, VError> {
                 p.literal(b"null")?;
                 kind.get_or_insert(VKind::Null);
             }
-            Some(_) => return err(at, "érték várható"),
+            Some(_) => return err(at, "expected value"),
         }
         if stack.is_empty() {
             break;
@@ -266,11 +266,11 @@ pub fn validate_value(b: &[u8]) -> Result<Valid, VError> {
     let end = p.i;
     p.ws();
     if p.i < b.len() {
-        return err(p.i, "fölösleges tartalom az érték után");
+        return err(p.i, "unexpected content after the value");
     }
     let kind = match (kind, first) {
         (Some(k), _) => k,
-        (None, _) => return err(start, "érték várható"),
+        (None, _) => return err(start, "expected value"),
     };
     Ok(Valid { kind, start, end })
 }

@@ -55,7 +55,7 @@ fn main() {
         let ext = path.extension().and_then(|e| e.to_str());
         let format = detect_format(&bytes[..bytes.len().min(1 << 20)], ext);
         let cfg = IndexConfig::new(format);
-        println!("  méret {} B, formátum {:?}", bytes.len(), format);
+        println!("  size {} B, format {:?}", bytes.len(), format);
 
         let t = Instant::now();
         let par = index_stream(
@@ -72,12 +72,12 @@ fn main() {
         let t_staged = ms(t);
         let reference = index_reference(bytes, &cfg);
         println!(
-            "  index: párhuzamos {t_par:.1} ms, staged {t_staged:.1} ms | ≡ referencia: párhuzamos {}, staged {}",
+            "  index: parallel {t_par:.1} ms, staged {t_staged:.1} ms | ≡ reference: parallel {}, staged {}",
             par == reference,
             staged == reference
         );
         println!(
-            "  hibák: {} (tárolva {}), első: {:?}; nagy konténerek: {}",
+            "  errors: {} (stored {}), first: {:?}; large containers: {}",
             par.error_count,
             par.errors.len(),
             par.errors.first(),
@@ -90,7 +90,7 @@ fn main() {
         let t = Instant::now();
         let root_kids = doc.children(doc.root(), 0, root_n.min(200_000) as usize);
         println!(
-            "  gyökér: skeleton {root_n} gyerek, bejárható {} ({:.1} ms)",
+            "  root: skeleton {root_n} children, traversable {} ({:.1} ms)",
             root_kids.len(),
             ms(t)
         );
@@ -117,13 +117,13 @@ fn main() {
             let kids = doc.children(node, 0, n.min(5000) as usize);
             let took = ms(t);
             if took > slowest.0 {
-                slowest = (took, format!("{node:?} ({n} gyerek)"));
+                slowest = (took, format!("{node:?} ({n} children)"));
             }
             if kids.len() as u64 != n.min(5000) {
                 mismatch += 1;
                 if mismatch <= 3 {
                     println!(
-                        "    ! darabszám-eltérés {node:?}: skeleton/tape {n}, bejárható {}",
+                        "    ! count mismatch {node:?}: skeleton/tape {n}, traversable {}",
                         kids.len()
                     );
                 }
@@ -137,7 +137,7 @@ fn main() {
             }
         }
         println!(
-            "  bejárás: {visited} konténer, max mélység {max_depth}, darabszám-eltérés {mismatch}, partial {partial}, invalid {invalid}, leglassabb children(): {:.2} ms {}",
+            "  traversal: {visited} containers, max depth {max_depth}, count mismatches {mismatch}, partial {partial}, invalid {invalid}, slowest children(): {:.2} ms {}",
             slowest.0, slowest.1
         );
 
@@ -156,7 +156,7 @@ fn main() {
                     _ => raw_slice(bytes, k.value, k.n.min(40), 40),
                 };
                 println!(
-                    "    kulcs {:?} → {:?} (partial {}) | path {:?}",
+                    "    key {:?} → {:?} (partial {}) | path {:?}",
                     key.chars().take(60).collect::<String>(),
                     val.chars().take(70).collect::<String>(),
                     k.partial,
@@ -196,12 +196,12 @@ fn main() {
                     let jp = doc.json_path(&path);
                     let ok = path.last().is_some_and(|c| c.start <= h);
                     println!(
-                        "  keresés {needle:?}: {total} találat, {t_search:.1} ms | locate({h}) {t_loc:.2} ms → {:?} (mélység {}, tartalmazza: {ok})",
+                        "  search {needle:?}: {total} hits, {t_search:.1} ms | locate({h}) {t_loc:.2} ms → {:?} (depth {}, contains: {ok})",
                         jp.chars().take(100).collect::<String>(),
                         path.len()
                     );
                 }
-                None => println!("  keresés {needle:?}: 0 találat ({t_search:.1} ms)"),
+                None => println!("  search {needle:?}: 0 hits ({t_search:.1} ms)"),
             }
         }
         let _ = Format::Json;

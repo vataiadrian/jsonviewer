@@ -26,8 +26,8 @@ use eframe::egui;
 use std::path::PathBuf;
 use std::time::Instant;
 
-const USAGE: &str = "Használat: jsonviewer [FÁJL] [--no-mmap] [--measure KIMENET.json] [--search SZÖVEG] [--screenshot KÉP.png]
-           jsonviewer FÁJL --export KIMENET|-   (a .jvedit sidecar módosításaival együtt; '-' = stdout)";
+const USAGE: &str = "Usage: jsonviewer [FILE] [--no-mmap] [--measure OUT.json] [--search TEXT] [--screenshot IMAGE.png]
+       jsonviewer FILE --export OUT|-   (including the .jvedit sidecar's modifications; '-' = stdout)";
 
 fn parse_args() -> Result<Args, String> {
     let mut args = Args {
@@ -78,12 +78,12 @@ fn main() -> eframe::Result {
         match editing::export_cli(file, &out) {
             Ok(n) => {
                 if out != "-" {
-                    eprintln!("Exportálva: {} bájt", n);
+                    eprintln!("Exported: {} bytes", n);
                 }
                 std::process::exit(0);
             }
             Err(e) => {
-                eprintln!("Export sikertelen: {e}");
+                eprintln!("Export failed: {e}");
                 std::process::exit(1);
             }
         }

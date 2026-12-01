@@ -92,10 +92,7 @@ impl Measure {
         match self.phase {
             Phase::WaitRows => {
                 if app.error.is_some() || app.doc.is_none() {
-                    let e = app
-                        .error
-                        .clone()
-                        .unwrap_or_else(|| "nincs megnyitott fájl".into());
+                    let e = app.error.clone().unwrap_or_else(|| "no file open".into());
                     self.put_str("error", &e);
                     self.go(Phase::Finish);
                     return;
@@ -118,7 +115,7 @@ impl Measure {
                     // BOM-prefixed file):
                     // record that too, and continue on to the screenshot.
                     self.put("file_bytes", d.src.len());
-                    self.put_str("first_rows", "nincs megjeleníthető sor");
+                    self.put_str("first_rows", "no rows to display");
                     self.go(Phase::WaitIndex);
                 }
             }
@@ -288,7 +285,7 @@ impl Measure {
                         }
                         self.go(Phase::Finish);
                     } else if self.frames > 300 {
-                        self.put_str("screenshot_error", "időtúllépés");
+                        self.put_str("screenshot_error", "timed out");
                         self.go(Phase::Finish);
                     }
                 }

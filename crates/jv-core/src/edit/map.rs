@@ -295,14 +295,14 @@ impl EditMap {
     pub fn apply_forward(&mut self, txn: &Txn) -> Result<(), String> {
         if txn.at > self.len() || txn.at + txn.removed_len() > self.len() {
             return Err(format!(
-                "a {}. tranzakció a dokumentumon kívül esik",
+                "transaction {} falls outside the document",
                 txn.seq
             ));
         }
         let removed = self.pieces.splice(txn.at, txn.removed_len(), &txn.inserted);
         if removed != txn.removed {
             return Err(format!(
-                "a {}. tranzakció kivett darabjai eltérnek",
+                "the removed pieces of transaction {} differ",
                 txn.seq
             ));
         }
@@ -313,7 +313,7 @@ impl EditMap {
             for (i, _, new) in list {
                 match v.get_mut(*i as usize) {
                     Some(d) => *d = *new,
-                    None => return Err("érvénytelen delta-index".into()),
+                    None => return Err("invalid delta index".into()),
                 }
             }
         }
@@ -328,7 +328,7 @@ impl EditMap {
                 if (*i as usize) < v.len() {
                     v.remove(*i as usize);
                 } else {
-                    return Err("érvénytelen checkpoint-index".into());
+                    return Err("invalid checkpoint index".into());
                 }
             }
         }
@@ -432,7 +432,7 @@ impl EditMap {
                 Buf::Add => p.end() <= add_len,
             };
             if !ok {
-                return Err("a pillanatkép darabjai kilógnak".into());
+                return Err("the snapshot pieces are out of bounds".into());
             }
         }
         self.pieces = PieceTable::from_pieces(s.base_len, &s.pieces);

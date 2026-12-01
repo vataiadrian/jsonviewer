@@ -74,7 +74,7 @@ type D<'a> = Doc<'a, EditedSource>;
 fn check_draft(text: &str, ndjson_line: bool) -> Result<(String, VKind), String> {
     if text.len() > MAX_DRAFT {
         return Err(format!(
-            "a vázlat túl nagy ({} MiB > {} MiB)",
+            "draft too large ({} MiB > {} MiB)",
             text.len() >> 20,
             MAX_DRAFT >> 20
         ));
@@ -86,11 +86,7 @@ fn check_draft(text: &str, ndjson_line: bool) -> Result<(String, VKind), String>
     };
     match validate_value(text.as_bytes()) {
         Ok(v) => Ok((text.get(v.start..v.end).unwrap_or("").to_owned(), v.kind)),
-        Err(e) => Err(format!(
-            "érvénytelen JSON a {}. bájtnál: {}",
-            e.at + 1,
-            e.msg
-        )),
+        Err(e) => Err(format!("invalid JSON at byte {}: {}", e.at + 1, e.msg)),
     }
 }
 
@@ -192,7 +188,7 @@ struct Parent {
 }
 
 fn parent_of(doc: &D<'_>, path: &[u64]) -> Result<Parent, String> {
-    let chain = doc.resolve(path).ok_or("a cél nem található")?;
+    let chain = doc.resolve(path).ok_or("target not found")?;
     let mut smalls = Vec::new();
     for c in chain.iter().rev() {
         // An overlay frozen by a commit lives only in the session (it never reaches the sidecar): a
@@ -210,7 +206,7 @@ fn parent_of(doc: &D<'_>, path: &[u64]) -> Result<Parent, String> {
     let (node, is_obj, is_root) = match chain.last() {
         None => (NodeRef::Big(0), false, true),
         Some(c) => {
-            let r = c.node_ref().ok_or("a cél nem konténer")?;
+            let r = c.node_ref().ok_or("target is not a container")?;
             (r, c.kind == Kind::Object, false)
         }
     };
@@ -232,7 +228,7 @@ fn parent_of(doc: &D<'_>, path: &[u64]) -> Result<Parent, String> {
 fn ensure_indexed(doc: &D<'_>, l: u64) -> Result<(), String> {
     match doc.ix.orig_of_logical(l) {
         Some(o) if o > doc.ix.skel.indexed_until && !doc.ix.skel.complete => {
-            Err("ez a rész még nincs indexelve — várd meg az indexelés végét".into())
+            Err("this part is not indexed yet — wait for indexing to finish".into())
         }
         _ => Ok(()),
     }
@@ -246,12 +242,12 @@ fn dup_check(
 ) -> Result<Option<String>, String> {
     if p.count > DUP_CHECK_LIMIT {
         return Ok(Some(format!(
-            "duplikált kulcs nincs ellenőrizve (> {DUP_CHECK_LIMIT} tag)"
+            "duplicate keys not checked (> {DUP_CHECK_LIMIT} members)"
         )));
     }
     for c in doc.children(p.node, 0, usize::try_from(p.count).unwrap_or(usize::MAX)) {
         if Some(c.ordinal) != except && key_of(doc, &c).as_deref() == Some(key) {
-            return Err(format!("ilyen kulcs már van ebben az objektumban: {key:?}"));
+            return Err(format!("this object already has the key {key:?}"));
         }
     }
     Ok(None)
@@ -270,7 +266,7 @@ fn plan(doc: &D<'_>, op: &Op, t: u64) -> Result<Plan, String> {
         Op::Replace { path, value } => {
             let (parent_path, k) = split(path)?;
             let p = parent_of(doc, parent_path)?;
-            let c = doc.child(p.node, k).ok_or("a cél nem található")?;
+            let c = doc.child(p.node, k).ok_or("target not found")?;
             let (text, kind) = check_draft(value, ndjson && p.is_root)?;
             let end = doc.value_end(&c);
             ensure_indexed(doc, end)?;
@@ -301,7 +297,7 @@ fn plan(doc: &D<'_>, op: &Op, t: u64) -> Result<Plan, String> {
                     inserted: 0,
                     collapse: c.kind.is_container().then(|| path.clone()),
                 },
-                label: label(doc, path, "átírva"),
+                label: label(doc, path, "rewritten"),
                 warning: None,
                 promote,
                 select: path.clone(),
@@ -311,11 +307,11 @@ fn plan(doc: &D<'_>, op: &Op, t: u64) -> Result<Plan, String> {
             let (parent_path, k) = split(path)?;
             let p = parent_of(doc, parent_path)?;
             if !p.is_obj {
-                return Err("csak objektumtag kulcsa nevezhető át".into());
+                return Err("only an object member's key can be renamed".into());
             }
-            let c = doc.child(p.node, k).ok_or("a cél nem található")?;
-            let kpos = c.key.ok_or("a tagnak nincs kulcsa")?;
-            let kend = string_end(doc, kpos).ok_or("a kulcs vége nem található")?;
+            let c = doc.child(p.node, k).ok_or("target not found")?;
+            let kpos = c.key.ok_or("the member has no key")?;
+            let kend = string_end(doc, kpos).ok_or("end of key not found")?;
             ensure_indexed(doc, kend)?;
             let warning = dup_check(doc, &p, key, Some(k))?;
             let text = encode_key(key);
@@ -338,7 +334,7 @@ fn plan(doc: &D<'_>, op: &Op, t: u64) -> Result<Plan, String> {
                     at: k,
                     ..RowSplice::default()
                 },
-                label: label(doc, path, "kulcsa átnevezve"),
+                label: label(doc, path, "key renamed"),
                 warning,
                 promote,
                 select: path.clone(),
@@ -353,11 +349,11 @@ fn plan(doc: &D<'_>, op: &Op, t: u64) -> Result<Plan, String> {
             let p = parent_of(doc, parent)?;
             let k = *k;
             if k > p.count {
-                return Err("érvénytelen beszúrási hely".into());
+                return Err("invalid insert position".into());
             }
             if p.is_root && !ndjson {
                 return Err(
-                    "JSON-fájl gyökérszintjére nem szúrható be (egyetlen gyökérérték van)".into(),
+                    "cannot insert at the root of a JSON file (it has a single root value)".into(),
                 );
             }
             let (text, kind) = check_draft(value, ndjson && p.is_root)?;
@@ -373,7 +369,7 @@ fn plan(doc: &D<'_>, op: &Op, t: u64) -> Result<Plan, String> {
                     v.extend_from_slice(&sep);
                     v
                 }
-                (true, None) => return Err("objektumba kulccsal lehet beszúrni".into()),
+                (true, None) => return Err("inserting into an object requires a key".into()),
                 (false, _) => Vec::new(),
             };
             let mut item = key_part.clone();
@@ -381,7 +377,7 @@ fn plan(doc: &D<'_>, op: &Op, t: u64) -> Result<Plan, String> {
             let (at, insert, child_pos) = if p.is_root {
                 // NDJSON: one record per line.
                 if k < p.count {
-                    let c = doc.child(p.node, k).ok_or("a cél nem található")?;
+                    let c = doc.child(p.node, k).ok_or("target not found")?;
                     ensure_indexed(doc, c.start)?;
                     let mut ins = item.clone();
                     ins.push(b'\n');
@@ -390,7 +386,7 @@ fn plan(doc: &D<'_>, op: &Op, t: u64) -> Result<Plan, String> {
                     let total = doc.src.len();
                     ensure_indexed(doc, total)?;
                     if !doc.ix.skel.complete {
-                        return Err("indexelés közben a fájl végére nem fűzhető".into());
+                        return Err("cannot append to the end of the file while indexing".into());
                     }
                     let last = total
                         .checked_sub(1)
@@ -407,12 +403,12 @@ fn plan(doc: &D<'_>, op: &Op, t: u64) -> Result<Plan, String> {
             } else if p.count == 0 {
                 let open = match p.node {
                     NodeRef::Small(s) => s,
-                    NodeRef::Big(i) => doc.ix.container(i).ok_or("a szülő nem található")?.start,
+                    NodeRef::Big(i) => doc.ix.container(i).ok_or("parent not found")?.start,
                 };
                 ensure_indexed(doc, open + 1)?;
                 (open + 1, item.clone(), open + 1)
             } else if k < p.count {
-                let c = doc.child(p.node, k).ok_or("a cél nem található")?;
+                let c = doc.child(p.node, k).ok_or("target not found")?;
                 ensure_indexed(doc, c.start)?;
                 let mut ins = item.clone();
                 ins.push(b',');
@@ -421,7 +417,7 @@ fn plan(doc: &D<'_>, op: &Op, t: u64) -> Result<Plan, String> {
             } else {
                 let last = doc
                     .child(p.node, p.count - 1)
-                    .ok_or("az utolsó gyerek nem található")?;
+                    .ok_or("last child not found")?;
                 let e = doc.value_end(&last);
                 ensure_indexed(doc, e)?;
                 let mut ins = vec![b','];
@@ -457,7 +453,7 @@ fn plan(doc: &D<'_>, op: &Op, t: u64) -> Result<Plan, String> {
                     inserted: 1,
                     collapse: None,
                 },
-                label: format!("{} beszúrva", label_child(doc, parent, k)),
+                label: format!("{} inserted", label_child(doc, parent, k)),
                 warning,
                 promote,
                 select: sel,
@@ -468,11 +464,12 @@ fn plan(doc: &D<'_>, op: &Op, t: u64) -> Result<Plan, String> {
             let p = parent_of(doc, parent_path)?;
             if p.is_root && !ndjson {
                 return Err(
-                    "a JSON-fájl egyetlen gyökérértéke nem törölhető (csak átírható)".into(),
+                    "the single root value of a JSON file cannot be deleted (only rewritten)"
+                        .into(),
                 );
             }
-            let c = doc.child(p.node, k).ok_or("a cél nem található")?;
-            let lbl = label(doc, path, "törölve");
+            let c = doc.child(p.node, k).ok_or("target not found")?;
+            let lbl = label(doc, path, "deleted");
             let (a, b) = if p.is_root {
                 let e = doc.value_end(&c);
                 let tail = doc.src.read_range(e, e + 4096);
@@ -488,14 +485,12 @@ fn plan(doc: &D<'_>, op: &Op, t: u64) -> Result<Plan, String> {
             } else if p.count == 1 {
                 (c.start, doc.value_end(&c))
             } else if k + 1 < p.count {
-                let n = doc
-                    .child(p.node, k + 1)
-                    .ok_or("a következő testvér nem található")?;
+                let n = doc.child(p.node, k + 1).ok_or("next sibling not found")?;
                 (c.start, n.start)
             } else {
                 let prev = doc
                     .child(p.node, k - 1)
-                    .ok_or("az előző testvér nem található")?;
+                    .ok_or("previous sibling not found")?;
                 (doc.value_end(&prev), doc.value_end(&c))
             };
             ensure_indexed(doc, b)?;
@@ -548,7 +543,7 @@ fn shift(pos: u64, delta: i64) -> u64 {
 fn split(path: &[u64]) -> Result<(&[u64], u64), String> {
     match path.split_last() {
         Some((&k, parent)) => Ok((parent, k)),
-        None => Err("üres útvonal".into()),
+        None => Err("empty path".into()),
     }
 }
 

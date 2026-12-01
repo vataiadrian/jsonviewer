@@ -744,7 +744,7 @@ pub fn replay(map: &mut EditMap, records: &[Record]) -> (usize, Option<String>) 
                     Ok(())
                 } else {
                     Err(format!(
-                        "add-buffer eltolás eltér ({off} ≠ {})",
+                        "add buffer offset mismatch ({off} ≠ {})",
                         map.add.len()
                     ))
                 }
@@ -756,21 +756,23 @@ pub fn replay(map: &mut EditMap, records: &[Record]) -> (usize, Option<String>) 
                     Ok(())
                 }
                 _ => Err(format!(
-                    "az undo ({seq}) nem a legutóbbi tranzakcióra vonatkozik"
+                    "the undo ({seq}) does not refer to the latest transaction"
                 )),
             },
             Record::Redo(seq) => match map.redo() {
                 Some(t) if t.seq == *seq => Ok(()),
-                _ => Err(format!("a redo ({seq}) nem illeszkedik")),
+                _ => Err(format!("the redo ({seq}) does not match")),
             },
             Record::Snapshot(s) => map.load_snapshot(s),
             Record::Intent(_) => {
-                Err("félbeszakadt helyben írás — előbb helyre kell állítani".into())
+                Err("interrupted in-place write — it must be recovered first".into())
             }
             Record::Shift(_) | Record::Step(_) => {
-                Err("megszakadt farok-eltolás — előbb be kell fejezni".into())
+                Err("interrupted tail shift — it must be finished first".into())
             }
-            Record::Replace(_) => Err("félbeszakadt reflink-csere — előbb be kell fejezni".into()),
+            Record::Replace(_) => {
+                Err("interrupted reflink swap — it must be finished first".into())
+            }
         };
         if let Err(e) = res {
             return (n, Some(e));

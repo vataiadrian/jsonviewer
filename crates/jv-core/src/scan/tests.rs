@@ -23,7 +23,7 @@ fn tokenize_chunked(input: &[u8], cuts: &[usize], ndjson: bool) -> (Vec<u64>, Ve
         assert_eq!(
             parity.apply(state),
             exit,
-            "pass_a eltérés a {a}..{b} chunkon"
+            "pass_a mismatch on chunk {a}..{b}"
         );
         positions.extend(out.positions.iter().map(|&p| a as u64 + u64::from(p)));
         resets.extend(out.string_resets.iter().map(|&p| a as u64 + u64::from(p)));
@@ -39,7 +39,7 @@ fn check_all_splits(input: &[u8], ndjson: bool) {
         assert_eq!(
             p,
             expected.positions,
-            "vágás: {cut}, input: {:?}",
+            "cut: {cut}, input: {:?}",
             String::from_utf8_lossy(input)
         );
         assert_eq!(r, expected.string_resets);
