@@ -81,12 +81,12 @@ impl BaseGuard {
     }
 }
 
-#[cfg(test)]
+// A megosztási szabályok Windows-specifikusak (Unixon nincs kötelező zár).
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 
     #[test]
-    #[cfg(windows)]
     fn foreign_writer_is_blocked_while_readers_work() {
         let p = std::env::temp_dir().join(format!("jv-guard-{}.json", std::process::id()));
         std::fs::write(&p, b"{\"a\":1}").unwrap();

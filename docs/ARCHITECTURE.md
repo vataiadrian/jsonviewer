@@ -1137,9 +1137,14 @@ Talált és javított furcsaságok:
   562–569 vs 569–574 ms, NDJSON 467–492 vs 464–475 ms, 5 GiB 2 501–2 524 vs 2 555–2 641 ms,
   keresés azonos: **nincs mérhető különbség** (a futások közti szóráson belül).
 
-**Linux és macOS (előkészítve, helyben NEM fordítva).** Ezen a gépen csak az
-`x86_64-pc-windows-msvc` target van, a WSL-ben csak a `docker-desktop` belső disztró; letöltés
-nélkül nem lehetett Linuxra / macOS-re fordítani. Amit ellenőriztem:
+**Linux és macOS (keresztellenőrizve, nem linkelve).** A `x86_64-unknown-linux-gnu` és az
+`aarch64-apple-darwin` target telepítve; mindkettőre `cargo check --workspace --all-targets` és
+`cargo clippy --workspace --all-targets -- -D warnings` **tiszta**. Egyetlen lelet volt: a `guard.rs`
+teszt-modulja Unixon üres maradt (nem használt import) → a modul `#[cfg(all(test, windows))]`.
+A criterion dev-függősége (`alloca`) C-fordítót kér a build scriptben; Windowsról a telepített LLVM
+`clang` a keresztfordító (`CC_<target>=clang`, `AR_<target>=llvm-ar` — csak lokálisan, a CI natív
+fordítót használ). Linkelés / futtatás nincs (ahhoz a célrendszer libc-je / SDK-ja kellene) — azt a
+CI végzi. Amit ellenőriztem:
 - minden `windows-sys` / `std::os::windows` használat `#[cfg(windows)]` mögött van, mindegyiknek van
   `#[cfg(unix)]` / `#[cfg(not(windows))]` párja (pozicionált I/O, fájlazonosító, zár, meghajtó-típus,
   szabad hely, reflink-próba → `None`); a `windows-sys` csak `cfg(windows)` függőség;
