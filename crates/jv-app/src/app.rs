@@ -1,5 +1,6 @@
 use crate::doc::{CLIPBOARD_LIMIT, OpenDoc};
 use crate::edit_ui::{DialogResult, EditDialog};
+use crate::finalize::{OfferChoice, ShiftJob, ShiftOffer};
 use crate::measure::Measure;
 use crate::restore::Snapshot;
 use crate::tree::{TreeAction, palette};
@@ -132,6 +133,12 @@ pub struct App {
     /// Az utolsó véglegesítés (vagy helyreállítás) megjegyzése a narancs sávban: mi maradt a
     /// sidecarban és miért.
     commit_note: Option<String>,
+    /// E3: a farok-eltolás megerősítő ablaka (új ajánlat vagy megszakadt eltolás folytatása).
+    shift_offer: Option<ShiftOffer>,
+    /// E3: a futó farok-eltolás (közben nincs megnyitott dokumentum).
+    shift_job: Option<ShiftJob>,
+    /// A felhasználó a futó eltolás alatt is bezárást kért, megerősítve.
+    allow_close: bool,
 }
 
 impl App {
@@ -183,6 +190,9 @@ impl App {
             conflict_hidden: false,
             export: None,
             commit_note: None,
+            shift_offer: None,
+            shift_job: None,
+            allow_close: false,
         };
         if let Some(f) = args.file {
             app.open(f);
@@ -203,6 +213,11 @@ impl App {
     /// az új megnyitás. Az mmap / pread beállítás a felhasználói beállításból jön, így újratöltéskor
     /// is megmarad.
     fn open_with(&mut self, path: PathBuf, snap: Option<Snapshot>) -> bool {
+        if self.shift_job.is_some() {
+            self.flash("Farok-eltolás folyamatban — várd meg a végét");
+            return false;
+        }
+        self.shift_offer = None;
         self.search.handle = None; // Drop → cancel
         self.dialog = None;
         self.confirm_discard = false;
@@ -212,6 +227,17 @@ impl App {
         self.muted.clear();
         self.last_path = Some(path.clone());
         self.watch.unwatch();
+        // E3: megszakadt farok-eltolás — a fájl belseje inkonzisztens, csak a folytatás után
+        // nyitható meg (a megerősítő ablak „Folytatás” gombja).
+        if let Some(r) = jv_core::edit::shift::pending(&path) {
+            self.error = Some(format!(
+                "{}: egy farok-eltolás korábban megszakadt — a fájl a folytatásig nem nyitható meg",
+                path.display()
+            ));
+            self.shift_offer = Some(ShiftOffer::resuming(path, r));
+            self.pending_snapshot = snap;
+            return false;
+        }
         let ctx = self.ctx.clone();
         let mode = if self.force_pread || self.prefer_pread {
             Mode::Pread
@@ -629,15 +655,15 @@ impl App {
     /// „Véglegesítés a .json-ba” (E2): A / D osztály helyben, undo-naplóval. A változásfigyelő
     /// a saját írást nem jelzi külső változásként (előtte leválasztjuk, utána az új
     /// ujjlenyomattal figyelünk tovább).
-    fn commit_in_place(&mut self) {
+    fn commit_in_place(&mut self) -> bool {
         if self.export.is_some() {
             self.flash("Export közben nem írunk a .json-ba — várd meg a végét");
-            return;
+            return false;
         }
         // A futó keresés a régi bájtokat olvasná: leállítjuk, a találatok elavultak.
         self.search.handle = None;
         self.mark_search_stale();
-        let Some(d) = &mut self.doc else { return };
+        let Some(d) = &mut self.doc else { return false };
         self.watch.unwatch();
         let r = d.commit_in_place();
         self.watch.watch(d.path.clone(), d.stamp);
@@ -676,8 +702,186 @@ impl App {
                     format!(" — {pending} szakasz a sidecarban maradt")
                 };
                 self.flash(format!("{head}{tail}"));
+                true
             }
-            Err(e) => self.flash(format!("A véglegesítés nem sikerült: {e}")),
+            Err(e) => {
+                self.flash(format!("A véglegesítés nem sikerült: {e}"));
+                false
+            }
+        }
+    }
+
+    /// „Véglegesítés a .json-ba” gomb (E2 + E3): előbb minden helyben írható (A / D / B osztály),
+    /// a maradék hosszabb lett szakaszokra reflink-gyorsút (ha a kötet tud blokk-klónt), különben
+    /// a farok-eltolás megerősítő ablaka. A Ctrl+S csak az első lépést végzi.
+    fn finalize(&mut self) {
+        if !self.commit_in_place() {
+            return;
+        }
+        let Some(d) = &self.doc else { return };
+        let left = d.src.map.pending();
+        if left == 0 {
+            return;
+        }
+        let Some(side) = d.edit.sidecar_path().map(std::path::Path::to_path_buf) else {
+            return;
+        };
+        let dir = d
+            .path
+            .parent()
+            .map_or_else(|| PathBuf::from("."), std::path::Path::to_path_buf);
+        if let Some(cluster) = jv_core::edit::reflink::probe(&dir)
+            && self.finalize_reflink(cluster, &side)
+        {
+            return;
+        }
+        let Some(d) = &self.doc else { return };
+        match jv_core::edit::shift::ShiftPlan::new(&d.src, jv_core::edit::shift::CHUNK) {
+            Ok(plan) => {
+                self.shift_offer = Some(ShiftOffer::new(
+                    d.path.clone(),
+                    side,
+                    plan,
+                    d.src.map.add.clone(),
+                    left,
+                ));
+            }
+            Err(e) => self.flash(format!(
+                "A maradék nem írható a .json-ba: {e} — exportálással menthető"
+            )),
+        }
+    }
+
+    /// C osztály gyorsút: `.jvnew` klónokból + hidakból → commit-pont a sidecarban → atomi csere
+    /// → újranyitás (a nézet megmarad). `false`: nem sikerült, jöhet a farok-eltolás ajánlata.
+    fn finalize_reflink(&mut self, cluster: u64, side: &std::path::Path) -> bool {
+        use jv_core::edit::reflink;
+        let Some(d) = &mut self.doc else { return false };
+        let path = d.path.clone();
+        let out = reflink::new_path(&path);
+        let t = Instant::now();
+        #[cfg(windows)]
+        let st = reflink::splice(&d.src, &path, &out, cluster, &reflink::BlockClone);
+        #[cfg(not(windows))]
+        let st: std::io::Result<reflink::SpliceStats> = {
+            let _ = cluster;
+            Err(std::io::Error::other("nincs blokk-klón"))
+        };
+        let st = match st {
+            Ok(st) => st,
+            Err(e) => {
+                let _ = std::fs::remove_file(&out);
+                self.flash(format!("A reflink nem sikerült ({e}) — farok-eltolás kell"));
+                return false;
+            }
+        };
+        let snap = d.snapshot();
+        self.search.handle = None;
+        self.mark_search_stale();
+        self.watch.unwatch();
+        self.doc = None; // leképezés, zár, sidecar-író el — az átnevezés előtt
+        let r = reflink::install(&path, side, st.new_len, false);
+        let ok = self.open_with(path, Some(snap));
+        match r {
+            Ok(()) if ok => {
+                self.commit_note = None;
+                self.flash(format!(
+                    "Mentve reflinkkel ({:.0} ms): {} klón, {} fizikai írás — a sidecar törölve, a zár feloldva",
+                    t.elapsed().as_secs_f64() * 1000.0,
+                    human_bytes(st.cloned),
+                    human_bytes(st.written)
+                ));
+            }
+            Ok(()) => {}
+            Err(e) => self.flash(format!("A reflink-csere nem sikerült: {e}")),
+        }
+        true
+    }
+
+    /// A megerősített farok-eltolás indítása: a dokumentum (leképezés, zár, sidecar-író) el,
+    /// háttérszál indul; befejezéskor újranyitás a nézet megtartásával.
+    fn start_shift(&mut self, o: ShiftOffer) {
+        let path = o.path.clone();
+        let snap = match &mut self.doc {
+            Some(d) => Some(d.snapshot()),
+            None => self.pending_snapshot.take(),
+        };
+        self.search.handle = None;
+        self.mark_search_stale();
+        self.watch.unwatch();
+        self.dialog = None;
+        self.doc = None;
+        self.error = None;
+        match crate::finalize::spawn(o, snap, self.ctx.clone()) {
+            Ok(j) => self.shift_job = Some(j),
+            Err(e) => {
+                self.open_with(path, None);
+                self.flash(format!("A farok-eltolás nem indítható: {e}"));
+            }
+        }
+    }
+
+    fn poll_shift(&mut self) {
+        let Some(job) = &self.shift_job else { return };
+        let Ok(r) = job.rx.try_recv() else { return };
+        let Some(job) = self.shift_job.take() else {
+            return;
+        };
+        let secs = job.started.elapsed().as_secs_f64();
+        let path = job.path.clone();
+        match r {
+            Ok(()) => {
+                if self.open_with(path, job.snap) {
+                    self.commit_note = None;
+                    self.flash(format!(
+                        "A .json-ba írva farok-eltolással ({} eltolva, {}) — a sidecar törölve, a zár feloldva",
+                        human_bytes(job.total),
+                        crate::finalize::secs(secs)
+                    ));
+                }
+            }
+            Err(e) => {
+                self.open_with(path, job.snap);
+                self.error = Some(format!(
+                    "A farok-eltolás megszakadt: {e} — a naplóból folytatható (Folytatás)"
+                ));
+            }
+        }
+    }
+
+    /// Az E3 ablakai: megerősítés / folytatás, haladás, bezárás-védelem.
+    fn shift_windows(&mut self, ctx: &egui::Context) {
+        if let Some(job) = &mut self.shift_job {
+            if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                job.close_asked = true;
+            }
+            if crate::finalize::show_progress(ctx, job) {
+                self.allow_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+        let Some(o) = &self.shift_offer else { return };
+        match crate::finalize::show_offer(ctx, o) {
+            OfferChoice::None => {}
+            OfferChoice::Keep => {
+                let resume = o.resume.is_some();
+                self.shift_offer = None;
+                if !resume {
+                    self.flash(
+                        "A hosszabb lett értékek a sidecarban maradnak — a .json-hoz nem nyúltunk tovább",
+                    );
+                }
+            }
+            OfferChoice::SaveAs => {
+                self.shift_offer = None;
+                self.start_export();
+            }
+            OfferChoice::Start => {
+                if let Some(o) = self.shift_offer.take() {
+                    self.start_shift(o);
+                }
+            }
         }
     }
 
@@ -841,9 +1045,11 @@ impl App {
                     commit = ui
                         .add_enabled(can_commit.is_none(), egui::Button::new("Véglegesítés a .json-ba"))
                         .on_hover_text(
-                            "Ctrl+S — az azonos hosszú / rövidülő értékek, a törlések és az NDJSON-sorok \
-                             fájlvégi hozzáfűzése helyben, undo-naplóval íródik a .json-ba (a fájl nem \
-                             másolódik). A hosszabb lett értékek a sidecarban maradnak (E3).",
+                            "Az azonos hosszú / rövidülő értékek, a törlések, az NDJSON-sorok fájlvégi \
+                             hozzáfűzése és a közeli whitespace-be kiférő hosszabb értékek helyben, \
+                             undo-naplóval íródnak a .json-ba (Ctrl+S: csak ez a lépés). A maradék \
+                             hosszabb értékekhez reflink (ReFS / Dev Drive), különben megerősítés után \
+                             farok-eltolás.",
                         )
                         .on_disabled_hover_text(can_commit.unwrap_or_default())
                         .clicked();
@@ -889,7 +1095,7 @@ impl App {
             self.start_export();
         }
         if commit {
-            self.commit_in_place();
+            self.finalize();
         }
         if discard {
             self.confirm_discard = true;
@@ -1334,7 +1540,10 @@ impl eframe::App for App {
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F5)) {
             self.reload();
         }
-        let modal = self.dialog.is_some() || self.confirm_discard;
+        let modal = self.dialog.is_some()
+            || self.confirm_discard
+            || self.shift_offer.is_some()
+            || self.shift_job.is_some();
         if !modal && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::E)) {
             self.toggle_editing();
         }
@@ -1358,6 +1567,7 @@ impl eframe::App for App {
             }
         }
         self.poll_export();
+        self.poll_shift();
         // Változásfigyelés: a szál fókuszban 1,5 s-onként ellenőriz, és csak változáskor ébreszt;
         // fókusz nélkül alszik. Itt csak a fókuszt közöljük és átvesszük az eredményt.
         self.watch.set_focused(ctx.input(|i| i.focused));
@@ -1380,7 +1590,7 @@ impl eframe::App for App {
             }
         }
         self.pump_search();
-        busy |= self.search.handle.is_some() || self.export.is_some();
+        busy |= self.search.handle.is_some() || self.export.is_some() || self.shift_job.is_some();
 
         egui::Panel::top("toolbar").show(ui, |ui| {
             ui.add_space(2.0);
@@ -1487,6 +1697,7 @@ impl eframe::App for App {
             });
         self.handle_actions(&ctx, actions);
         self.show_dialogs(&ctx);
+        self.shift_windows(&ctx);
 
         if let Some(mut m) = self.measure.take() {
             m.step(self, &ctx);

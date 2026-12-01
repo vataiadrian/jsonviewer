@@ -97,15 +97,20 @@ impl<'a> IndexView<'a> {
         if idx == 0 {
             return Some(ContainerId::Root);
         }
-        self.skel.container(idx).map(|c| ContainerId::Base(c.start))
+        // A kulcs a konténer MAI fizikai kezdete (egy B osztályú régió-újraírás elmozdíthatja):
+        // így egy újranyitás friss indexében is ugyanaz.
+        self.skel.container(idx).map(|c| {
+            ContainerId::Base(
+                self.map
+                    .map_or(c.start, |m| m.patch.skel_fwd_floor(c.start)),
+            )
+        })
     }
 
     /// Él-e (a memóriabeli Skeleton szerint érvényes-e) egy eredeti offseten kezdődő bejegyzés.
     fn skel_live(m: &EditMap, o: u64) -> Option<u64> {
-        if m.patch.is_stale(o) {
-            return None;
-        }
-        m.pieces.logical(Anchor::Orig(o))
+        let p = m.patch.skel_fwd(o)?;
+        m.pieces.logical(Anchor::Orig(p))
     }
 
     pub fn container(&self, idx: u32) -> Option<CView> {
@@ -136,7 +141,10 @@ impl<'a> IndexView<'a> {
                 let end = if c.is_open() {
                     OPEN_END
                 } else {
-                    m.pieces.logical_end_orig(c.end)?
+                    match c.end.checked_sub(1) {
+                        Some(last) => Self::skel_live(m, last)? + 1,
+                        None => 0,
+                    }
                 };
                 Some(CView {
                     start,
@@ -168,7 +176,7 @@ impl<'a> IndexView<'a> {
             return id.overlay_code();
         }
         match m.pieces.anchor(l) {
-            Anchor::Orig(o) if !m.patch.is_stale(o) => self.skel.big_at(o),
+            Anchor::Orig(o) => m.patch.skel_inv(o).and_then(|so| self.skel.big_at(so)),
             _ => None,
         }
     }
@@ -198,7 +206,9 @@ impl<'a> IndexView<'a> {
             match Self::skel_live(m, ck.offset) {
                 Some(p) => (p, b + m.patch.d_all(id, p)),
                 None => {
-                    let p = m.pieces.logical_floor_orig(ck.offset);
+                    let p = m
+                        .pieces
+                        .logical_floor_orig(m.patch.skel_fwd_floor(ck.offset));
                     (p, b + m.patch.d_all_strict(id, p))
                 }
             }

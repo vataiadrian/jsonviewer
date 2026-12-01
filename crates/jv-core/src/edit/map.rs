@@ -3,7 +3,7 @@
 //! az állapotot adja — a szerkezeti tényeket tároljuk, nem számoljuk újra.
 
 use super::patch::{
-    ChildDelta, ContainerId, Deltas, ExtraCheckpoint, OverlayContainer, StructPatch,
+    ChildDelta, ContainerId, Deltas, ExtraCheckpoint, OverlayContainer, Reloc, StructPatch,
 };
 use super::pieces::{Anchor, Buf, Piece, PieceTable};
 use std::collections::HashMap;
@@ -69,6 +69,20 @@ pub struct Written {
     pub a: u64,
     pub b: u64,
     pub region_len: u64,
+    /// B osztály (E3): a `[b, b + tail_len)` régióból ellopott whitespace régi offsetjei;
+    /// üres: A osztály (legfeljebb egy vessző költözik).
+    pub stolen: Vec<u64>,
+}
+
+impl Written {
+    fn reloc(&self) -> Option<Reloc> {
+        (!self.stolen.is_empty()).then(|| Reloc {
+            a: self.a,
+            b: self.b,
+            r1: self.b + self.tail_len,
+            stolen: self.stolen.clone(),
+        })
+    }
 }
 
 /// A véglegesítés tény-szétválasztásához: egy szakasz logikai tartománya (`[ls, le]`, plusz a
@@ -695,8 +709,13 @@ impl EditMap {
                         };
                     }
                     Anchor::Orig(o) if o >= w.b && o < w.b + w.tail_len => {
-                        // Az áthelyezett vessző / sorvégi whitespace: közvetlenül L után.
-                        return Anchor::Orig(w.a + w.l_len);
+                        // B osztály: a régió bájtjai elcsúsztak (az ellopottak a következő
+                        // megmaradt bájt helyére); A osztály: az áthelyezett vessző / sorvégi
+                        // whitespace közvetlenül L után.
+                        return match w.reloc() {
+                            Some(r) => Anchor::Orig(r.fwd_floor(o)),
+                            None => Anchor::Orig(w.a + w.l_len),
+                        };
                     }
                     _ => {}
                 }
@@ -710,6 +729,23 @@ impl EditMap {
         // A befagyott overlay-k tény-kulcsa a (most már eredeti) kezdőoffsetjük.
         for o in p.frozen.iter_mut() {
             o.start = map_anchor(o.start);
+        }
+        // A meglévő alap-konténerek kulcsa (mai fizikai kezdőoffset) a B osztályú régióban
+        // továbbcsúszik. CSAK a régi `Base` kulcsokra: a most befagyó overlay-k tényei még
+        // `Frozen` kulcsúak, és a kezdetük már az új koordinátában van.
+        let relocs: Vec<Reloc> = written.iter().filter_map(Written::reloc).collect();
+        let rekey_base = |c: &mut ContainerId| {
+            if let ContainerId::Base(o) = *c
+                && let Some(r) = relocs.iter().find(|r| o >= r.b && o < r.r1)
+            {
+                *c = ContainerId::Base(r.fwd_floor(o));
+            }
+        };
+        for d in p.deltas.iter_mut().chain(p.committed_deltas.iter_mut()) {
+            rekey_base(&mut d.container);
+        }
+        for e in p.extras.iter_mut().chain(p.committed_extras.iter_mut()) {
+            rekey_base(&mut e.container);
         }
         let keys: Vec<ContainerId> = (0..p.frozen.len())
             .map(|k| p.frozen_key(u32::try_from(k).unwrap_or(u32::MAX)))
@@ -765,8 +801,9 @@ impl EditMap {
             self.pieces
                 .set_base_len(new_base_len.max(self.pieces.base_len()));
             self.pieces.splice(w.ls, w.l_len + w.tail_len, ins);
-            self.patch.add_stale(w.a, w.b);
         }
+        self.patch
+            .push_epoch(written.iter().map(|w| (w.a, w.b)).collect(), relocs);
         self.pieces.set_base_len(new_base_len);
         self.baseline = spans.iter().filter(|s| !s.written).count();
         self.undo.clear();

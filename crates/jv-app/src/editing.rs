@@ -56,6 +56,21 @@ pub struct CommitSummary {
 pub(crate) fn recover_before_open(path: &Path) -> Option<String> {
     let quick = File::open(path).and_then(|f| Fingerprint::quick(&f)).ok()?;
     let side = sidecar::find(path, &quick)?;
+    // E3: egy commit-pont utáni reflink-csere előregörgetése (vagy egy félkész .jvnew törlése).
+    match jv_core::edit::reflink::recover(path, &side) {
+        Ok(true) => {
+            return Some(
+                "Egy megszakadt reflink-véglegesítés befejeződött — a .json a módosított tartalom."
+                    .into(),
+            );
+        }
+        Ok(false) => {}
+        Err(e) => {
+            return Some(format!(
+                "Egy megszakadt reflink-véglegesítés nem fejezhető be ({e}) — a sidecar a helyén maradt."
+            ));
+        }
+    }
     match inplace::recover_interrupted(path, &side) {
         Ok(m) => m,
         Err(e) => Some(format!(
@@ -462,6 +477,11 @@ impl OpenDoc {
 pub fn export_cli(file: &std::path::Path, out: &std::ffi::OsStr) -> Result<u64, String> {
     use jv_core::edit::EditedSource;
     use jv_core::source::{Mode, Source};
+    if jv_core::edit::shift::pending(file).is_some() {
+        return Err(
+            "a fájl farok-eltolása korábban megszakadt — nyisd meg a GUI-ban a folytatáshoz".into(),
+        );
+    }
     // Egy megszakadt véglegesítés helyreállítása, mint a GUI-megnyitásnál.
     if let Some(msg) = recover_before_open(file) {
         eprintln!("{msg}");
@@ -810,19 +830,53 @@ mod e2_tests {
         }
     }
 
+    /// E3 / B osztály: pretty fájlban a hosszabb érték a közeli whitespace-ből helyben íródik.
     #[test]
-    fn growth_stays_in_sidecar_and_is_reported_by_path() {
-        let p = dir().join("grow.json");
-        std::fs::write(&p, users(50)).unwrap();
+    fn growth_borrows_nearby_whitespace() {
+        let p = dir().join("borrow.json");
+        let original = users(50);
+        std::fs::write(&p, &original).unwrap();
         let _ = std::fs::remove_file(sidecar::beside(&p));
-        let mut d = open(&p, Mode::Pread);
+        let mut d = open(&p, Mode::Mmap);
         d.commit(&Op::Replace {
             path: vec![0, 1, 3, 1],
             value: "\"sokkal-hosszabb-cim@pelda.hu\"".into(),
         })
         .unwrap();
+        let s = d.commit_in_place().unwrap();
+        assert_eq!((s.written, s.remaining.len()), (1, 0));
+        assert!(!sidecar::beside(&p).exists() && !d.edit.locked());
+        let disk = std::fs::read(&p).unwrap();
+        assert_eq!(disk.len(), original.len(), "a fájl hossza nem változik");
+        let v: serde_json::Value = serde_json::from_slice(&disk).unwrap();
+        assert_eq!(v["users"][3]["email"], "sokkal-hosszabb-cim@pelda.hu");
+        assert_eq!(text_at(&d, &[0, 1, 3, 1]), "sokkal-hosszabb-cim@pelda.hu");
+        assert_eq!(text_at(&d, &[0, 1, 49, 1]), "u49@pelda.hu");
+        drop(d);
+        let d = open(&p, Mode::Pread);
+        assert_eq!(text_at(&d, &[0, 1, 3, 1]), "sokkal-hosszabb-cim@pelda.hu");
+        drop(d);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    fn minified(n: usize) -> String {
+        let v: serde_json::Value = serde_json::from_str(&users(n)).unwrap();
+        serde_json::to_string(&v).unwrap()
+    }
+
+    #[test]
+    fn growth_stays_in_sidecar_and_is_reported_by_path() {
+        let p = dir().join("grow.json");
+        std::fs::write(&p, minified(50)).unwrap();
+        let _ = std::fs::remove_file(sidecar::beside(&p));
+        let mut d = open(&p, Mode::Pread);
         d.commit(&Op::Replace {
-            path: vec![0, 1, 9, 1],
+            path: vec![0, 1, 3, 0],
+            value: "\"sokkal-hosszabb-cim@pelda.hu\"".into(),
+        })
+        .unwrap();
+        d.commit(&Op::Replace {
+            path: vec![0, 1, 9, 0],
             value: "\"r\"".into(),
         })
         .unwrap();
@@ -842,10 +896,113 @@ mod e2_tests {
         // Újranyitva: a maradék a sidecarból jön, a beírt rész a .json-ból.
         let d = open(&p, Mode::Mmap);
         assert_eq!(d.edit.loaded.map(|l| l.0), Some(1));
-        assert_eq!(text_at(&d, &[0, 1, 3, 1]), "sokkal-hosszabb-cim@pelda.hu");
-        assert_eq!(text_at(&d, &[0, 1, 9, 1]), "r");
+        assert_eq!(text_at(&d, &[0, 1, 3, 0]), "sokkal-hosszabb-cim@pelda.hu");
+        assert_eq!(text_at(&d, &[0, 1, 9, 0]), "r");
         drop(d);
         let _ = std::fs::remove_file(sidecar::beside(&p));
+        let _ = std::fs::remove_file(&p);
+    }
+
+    fn wait(job: &crate::finalize::ShiftJob) -> Result<(), String> {
+        job.rx
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap_or_else(|e| Err(e.to_string()))
+    }
+
+    /// E3 / C osztály az app útján: minifikált fájl (nincs ellopható whitespace) → az ajánlat
+    /// számai (farok, ≈ 2 × (N − p) forgalom, többlethely) → „összeomlás” → a megnyitás helyett
+    /// folytatás (az export is elutasítja) → háttérszálas befejezés → újranyitás: sidecar és
+    /// napló nincs, a .json a módosított tartalom.
+    #[test]
+    fn tail_shift_offer_crash_resume_and_reopen() {
+        use crate::finalize::{ShiftOffer, spawn};
+        use jv_core::edit::shift::{self, CHUNK, ShiftPlan};
+        let p = dir().join("shift.json");
+        let original = minified(2000);
+        std::fs::write(&p, &original).unwrap();
+        let _ = std::fs::remove_file(sidecar::beside(&p));
+        let mut d = open(&p, Mode::Mmap);
+        let long = "\"egy-jóval-hosszabb-cím@pelda.hu\"";
+        d.commit(&Op::Replace {
+            path: vec![0, 1, 1500, 0],
+            value: long.into(),
+        })
+        .unwrap();
+        let s = d.commit_in_place().unwrap();
+        assert_eq!(s.remaining.len(), 1);
+        assert_eq!(s.remaining[0].0, "$.users[1500].email");
+        let side = d.edit.sidecar_path().unwrap().to_path_buf();
+        let plan = ShiftPlan::new(&d.src, CHUNK).unwrap();
+        let o = ShiftOffer::new(
+            p.clone(),
+            side.clone(),
+            plan.clone(),
+            d.src.map.add.clone(),
+            1,
+        );
+        let n = original.len() as u64;
+        assert_eq!(o.tail(), n - o.plan.p);
+        assert!(o.tail() < n / 3, "a farok a fájl vége (a 1500. elemtől)");
+        assert_eq!(o.growth(), d.src.len() - n);
+        // Δ < blokk: minden lépés naplózott → az írási forgalom ≈ 2 × (N − p).
+        assert_eq!(o.vol.journal, o.vol.data);
+        assert_eq!(o.vol.data, d.src.len() - o.plan.p);
+        assert_eq!(o.extra_space(), o.growth() + 2 * CHUNK);
+        assert!(o.est.0 > 0.0 && o.est.1 > o.est.0);
+        let want = d.src.read_range(0, d.src.len()).into_owned();
+        drop(d); // leképezés, zár, sidecar-író el
+        // „Összeomlás” az első lépés közepén.
+        let done = std::sync::atomic::AtomicU64::new(0);
+        assert!(shift::run(&p, &side, &plan, &o.add, None, &done, Some(0)).is_err());
+        let r = shift::pending(&p).expect("megszakadt eltolás");
+        assert!(export_cli(&p, std::ffi::OsStr::new("-")).is_err());
+        let o = ShiftOffer::resuming(p.clone(), r);
+        assert!(o.resume.is_some());
+        let job = spawn(o, None, eframe::egui::Context::default()).unwrap();
+        wait(&job).unwrap();
+        assert!(shift::pending(&p).is_none());
+        assert!(!side.exists() && !shift::journal_path(&p).exists());
+        let disk = std::fs::read(&p).unwrap();
+        assert_eq!(disk, want, "a lemez bájtra a logikai dokumentum");
+        let d = open(&p, Mode::Pread);
+        assert!(d.edit.loaded.is_none() && !d.edit.locked());
+        assert_eq!(
+            text_at(&d, &[0, 1, 1500, 0]),
+            "egy-jóval-hosszabb-cím@pelda.hu"
+        );
+        assert_eq!(text_at(&d, &[0, 1, 1999, 1]), "1999");
+        drop(d);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// Megszakítás nélküli futás: a háttérszál végez, a sidecar törlődik.
+    #[test]
+    fn tail_shift_runs_in_background_to_completion() {
+        use crate::finalize::{ShiftOffer, spawn};
+        use jv_core::edit::shift::{CHUNK, ShiftPlan};
+        let p = dir().join("shift2.json");
+        std::fs::write(&p, minified(300)).unwrap();
+        let _ = std::fs::remove_file(sidecar::beside(&p));
+        let mut d = open(&p, Mode::Pread);
+        for i in [5u64, 250] {
+            d.commit(&Op::Replace {
+                path: vec![0, 1, i, 0],
+                value: format!("\"hosszabb-{i}@pelda.hu\""),
+            })
+            .unwrap();
+        }
+        d.commit_in_place().unwrap();
+        let side = d.edit.sidecar_path().unwrap().to_path_buf();
+        let plan = ShiftPlan::new(&d.src, CHUNK).unwrap();
+        let o = ShiftOffer::new(p.clone(), side.clone(), plan, d.src.map.add.clone(), 2);
+        drop(d);
+        let job = spawn(o, None, eframe::egui::Context::default()).unwrap();
+        wait(&job).unwrap();
+        assert!(!side.exists());
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        assert_eq!(v["users"][5]["email"], "hosszabb-5@pelda.hu");
+        assert_eq!(v["users"][250]["email"], "hosszabb-250@pelda.hu");
+        assert_eq!(v["users"].as_array().map(Vec::len), Some(300));
         let _ = std::fs::remove_file(&p);
     }
 }

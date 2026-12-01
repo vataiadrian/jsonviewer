@@ -81,6 +81,51 @@ impl<'a, S: ByteSource + ?Sized> Doc<'a, S> {
         NodeRef::Big(0)
     }
 
+    /// Végső tartalék, ha a testvér-szalag egy hosszú whitespace-futamban állt meg, és a következő
+    /// gyereknek nincs pontos checkpointja (a C-szabály checkpointja egy véglegesítés kitöltése
+    /// után elveszhet): a whitespace — és ha a futam egy érték után állt, a vessző és az utána
+    /// jövő whitespace — lineáris átlépése a következő érték elejéig. Lassabb, de mindig helyes.
+    fn skip_gap(&self, tape: &Tape, limit: u64) -> Option<u64> {
+        if tape.stop != Stop::Budget {
+            return None;
+        }
+        const STEP: usize = 1 << 20;
+        let ws = |c: u8| matches!(c, b' ' | b'\t' | b'\r' | b'\n');
+        let (mut p, mut comma) = (tape.end, false);
+        let starts_in_ws = {
+            let w = self.src.window(p, 1);
+            w.bytes()
+                .get(usize::try_from(p).ok()?)
+                .is_some_and(|&c| ws(c))
+        };
+        if !starts_in_ws {
+            return None;
+        }
+        while p < limit {
+            let w = self.src.window(p, STEP);
+            let b = w.bytes();
+            let mut moved = false;
+            while let Some(&c) = b.get(usize::try_from(p).ok()?) {
+                moved = true;
+                if ws(c) {
+                    p += 1;
+                } else if c == b',' && !comma {
+                    comma = true;
+                    p += 1;
+                } else {
+                    return Some(p);
+                }
+                if p >= limit {
+                    return None;
+                }
+            }
+            if !moved {
+                return None;
+            }
+        }
+        None
+    }
+
     /// Testvérek parse-a egy ablakon; ha az ablak (pread) a fájl vége előtt elfogyott, és nem volt
     /// előrehaladás vagy az utolsó elem csonka, négyszeres ablakkal újrapróbálja (max. 64 MiB).
     /// mmap-en az ablak a teljes fájl, így ez sosem ismétel.
@@ -212,7 +257,10 @@ impl<'a, S: ByteSource + ?Sized> Doc<'a, S> {
                         // a következő ordinal checkpointjára ugrunk (F4/F5) — a C-szabály szerint van.
                         _ => match self.ix.ck_exactly(idx, ord, pos) {
                             Some(o) => pos = o,
-                            None => break,
+                            None => match self.skip_gap(&tape, c.end) {
+                                Some(o) if o > pos => pos = o,
+                                _ => break,
+                            },
                         },
                     }
                 }
@@ -293,7 +341,13 @@ impl<'a, S: ByteSource + ?Sized> Doc<'a, S> {
                         return best.filter(|b| self.contains(b, offset, Some(o)));
                     }
                     Some(o) => pos = o,
-                    None => return best.filter(|b| self.contains(b, offset, end)),
+                    None => match self.skip_gap(&tape, c.end) {
+                        Some(o) if o > offset => {
+                            return best.filter(|b| self.contains(b, offset, Some(o)));
+                        }
+                        Some(o) if o > pos => pos = o,
+                        _ => return best.filter(|b| self.contains(b, offset, end)),
+                    },
                 },
             }
         }

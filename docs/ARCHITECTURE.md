@@ -876,8 +876,9 @@ fél blokknyi írás után 0., 1., 2. blokknál „összeomolva”).
 
 **A logikai nézet a commit után (újraindexelés nélkül).** A beírt régió eredeti darabbá olvad vissza (a
 kitöltéssel együtt: a logikai nézet bájtra a lemez), a régi Skeleton viszont még a régi tartalmat írja le:
-- `StructPatch.stale`: a felülírt eredeti tartományok — az ottani Skeleton-konténerek / -checkpointok
-  érvénytelenek (az `IndexView` halottnak veszi őket);
+- `StructPatch.epochs` (E2-ben még `stale`): véglegesítésenként a felülírt eredeti tartományok — az ottani
+  Skeleton-konténerek / -checkpointok érvénytelenek (az `IndexView` halottnak veszi őket); E3 óta egy
+  korszak a B osztályú régió-relokációkat is tartalmazza (17. fejezet);
 - a beírt szakaszok tényei a `committed_*` vektorokba, overlay-jeik a `frozen`-be kerülnek (csak a
   munkamenetben élnek); a Skeleton checkpointjaira `D_összes`, a függő extrákra / overlay-kre `D_függő`
   hat. Átkerüléskor a bázisokat normalizáljuk, hogy a logikai ordinálisok ne változzanak;
@@ -923,7 +924,8 @@ beírtakat nem érinti.
   §13–15 szintjén. Szerkesztés nélkül az E2 nem lassít.
 
 **Ismert korlátok / nincs benne (E3-ra és később):**
-- B és C osztály (hosszabb lett érték a fájl közepén): a sidecarban marad, a jelentés megnevezi.
+- B és C osztály (hosszabb lett érték a fájl közepén): E2-ben a sidecarban maradt — E3 óta lásd a
+  17. fejezetet.
 - Az opcionális NDJSON „törlés + új verzió a fájl végére” mód nincs megvalósítva (sorrendet változtat;
   csak fájlonkénti explicit opt-inként lenne értelmes).
 - Egy véglegesítés után a megmaradt függő módosítások egyenként már nem vonhatók vissza (pillanatkép).
@@ -931,3 +933,153 @@ beírtakat nem érinti.
   sorral eltérhet (LF-et blankoló NDJSON-törlés), a következő újranyitásig.
 - A NDJSON-törlésnél a következő sor elejére tapadó szóközök a sorra szigorúan szűrő eszközöknek
   (`^{` regex) szokatlanok lehetnek; a JSON-parserek (Python, Node, serde) elfogadják.
+
+## 17. E3: hosszabb lett értékek a .json-ba — whitespace-kölcsönzés (B), reflink és farok-eltolás (C)
+
+Kód: `jv-core/src/edit/inplace.rs` (`steal`, B a commitban), `patch.rs` (`Epoch`, `Reloc`),
+`map.rs::materialize` (relokáció), `shift.rs` (farok-eltolás, napló, meghajtó-becslés), `reflink.rs`
+(próba, splice, beiktatás, helyreállítás), `sidecar.rs` (`Shift`, `Step`, `Replace` rekord),
+`jv-app/src/finalize.rs` (megerősítő és haladás-ablak, háttérszál), `app.rs::finalize`.
+
+**Mi történik a „Véglegesítés a .json-ba” gombra:**
+1. E2 + B osztály helyben (a **Ctrl+S** csak ezt az egy lépést végzi, sosem indít farok-eltolást).
+2. Ha maradt hosszabb lett szakasz: **reflink-próba** a fájl könyvtárában (két ideiglenes fájl, egy
+   klaszter `FSCTL_DUPLICATE_EXTENTS_TO_FILE`, bájtra ellenőrizve — a fájlrendszer nevét nem nézzük).
+   Siker → reflink-splice, kérdés nélkül (nincs nagy írás).
+3. Különben a **megerősítő ablak**; farok-eltolás csak az „Indítás” után.
+
+### 17.1 B osztály: whitespace-kölcsönzés helyben
+
+Ha egy szakasz `need = len(L) − (b − a)` bájttal hosszabb lett, a mögötte álló whitespace-ből lopunk:
+- feltétel: `need ≤ 64 KiB`, a régió `[a, r1) ≤ 4 MiB`, és nem nyúlik a következő szakaszba;
+- lopási sorrend (osztály): korábbi kitöltés (≥ 2 szóköz) → sorvégi szóköz → `\r` a CRLF-ből → `:` utáni
+  szóköz → behúzás. **LF és tokenen belüli bájt soha**; két érték-token között 1 bájt mindig marad;
+  egy futamon belül a végéről (a következő token elől) lopunk;
+- **csak a szakasz saját konténeréből vagy egy őséből** (relatív zárójel-mélység = az eddigi minimum).
+  Egy testvér konténer belsejéből lopva az zsugorodna, és a friss indexben „kicsivé” válhatna — a
+  hozzá kulcsolt függő tények (sidecar) újranyitáskor gazdátlanok lennének (proptest-regresszió).
+
+A régió egy blokkban íródik, ugyanazzal az E2-protokollal (pre-image-ek `Intent` rekordban, flush,
+írás, commit-pont). A fájl hossza nem változik.
+
+**Relokáció a munkameneten belül.** A régi Skeleton a régióban elcsúszott bájtokra mutat. Minden
+véglegesítés egy `Epoch { stale, relocs }` korszakot tesz a `StructPatch`-be; `Reloc { a, b, r1, stolen }`:
+`[b, r1)`-ben `fwd(o) = o + Δ − |{s ∈ stolen : s < o}|`, ellopott bájt → nincs megfelelője. A
+`skel_fwd` / `skel_fwd_floor` / `skel_inv` a korszakokon át fordít a Skeleton-koordináta és a mai
+fizikai offset között. Az alap-konténer kulcsa a **mai** fizikai kezdete (`skel_fwd_floor`); a
+`materialize` a régi `Base` kulcsú tényeket a relokáción átkulcsolja — a most befagyó overlay-ekét nem
+(azok már az új koordinátában vannak; regresszió).
+
+### 17.2 C osztály, gyorsút: reflink-splice (Windows: ReFS / Dev Drive)
+
+Új fájl ugyanabban a könyvtárban (`.jvnew`): a változatlan, klaszterhatáros szakaszok **klónok**
+(metaadat), a szakaszok köré klaszterre igazított **híd** fizikailag íródik; a híd végére (a szakasz
+`L`-je után, tokenhatáron) annyi szóköz kerül, hogy a következő klón célja is klaszterhatárra essen
+(hidanként < 1 klaszter; 4 KiB-os klaszternél ≤ 4 095 B). A farok utolsó, nem teljes klasztere
+fizikailag másolódik. Utána: `.jvnew` flush → **commit-pont: `Replace(új hossz)` rekord a sidecarba +
+flush** → atomi átnevezés a régire → a sidecar törlése → újranyitás (a nézet megmarad).
+
+Összeomlás: a commit-pont előtt az eredeti érintetlen, az ottmaradt `.jvnew` a következő megnyitáskor
+törlődik; utána a megnyitás **előregörget** (átnevezés + sidecar-törlés).
+
+Korlátok: csak Windows; a valódi blokk-klón ezen a gépen nem futott (a C: és a D: NTFS) — a tesztek
+egy szimulált, klaszter-igazítást ellenőrző klónozóval futnak. Az átnevezés új fájlt tesz a régi helyére:
+az eredeti egyedi ACL-je, alternatív adatfolyamai és hard linkjei nem öröklődnek. Linux (XFS / Btrfs
+`FICLONERANGE`) és macOS: a próba `None`, ott a farok-eltolás fut.
+
+### 17.3 C osztály, végső út: farok-eltolás megerősítés után
+
+**Terv (`ShiftPlan`).** `p` = az első piszkos eredeti offset, `N` = a régi hossz, `Δ` = növekedés. A
+`[p, N)` farok hátulról előre, 64 MiB-os blokkokban íródik a végleges helyére (a cél mindig a forrás
+mögött van, a forrás még érintetlen). Mmap nélkül, kizárólagos megnyitással (megosztás nélkül).
+
+**Napló és crash-védelem.** Indulás előtt a terv (darablistával) `Shift` rekordként a sidecarba kerül.
+Minden blokk előtt `Step { t0, t1, slot }` rekord + flush. Ha `Δ < blokk`, egy blokk forrása átfed a
+céljával (írás közben felülírnánk, amit még olvasni kell): ilyenkor a blokk **előbb a gyűrű-naplóba**
+(`.jvshift`, két slot, CRC-s fejléc) íródik flush-sel, és csak utána a helyére — ezért az írási forgalom
+**≈ 2 × (N − p)**. `Δ ≥ blokk` esetén nincs átfedés, nincs napló, a megszakadt lépés a forrásából
+újraírható (≈ 1 × (N − p)). Megszakadás után a megnyitás **nem** nyitja meg a fájlt (belül
+inkonzisztens), hanem a folytatást ajánlja; a CLI-export is elutasítja. Siker után a sidecar és a napló
+törlődik, a fájl **újraindexelődik** (eltérés a tervtől: a Skeleton relokálása helyett — az egész farok
+elmozdult, a friss index egyszerűbb és 1 GiB-on ~0,6 s).
+
+**Megerősítő ablak** (semmi nem történik, amíg nem választasz):
+
+| Sor | Tartalom |
+|---|---|
+| Eltolandó farok (N − p) | méret és a fájl hány %-a |
+| Fájlméret | régi → új (+Δ) |
+| Többlet lemezhely | ≤ Δ + 2 × 64 MiB napló (a végén törlődik), szabad hely; **nincs teljes fájlmásolat** |
+| Írási forgalom | `≈ 2 × (N − p) = X (adat + napló)`, ha `Δ < blokk` — külön magyarázattal, miért kétszeres; különben `≈ 1 × (N − p)` |
+| Olvasás, becsült idő | meghajtó-típus (`IOCTL_STORAGE_QUERY_PROPERTY`: NVMe / SSD / HDD) × óvatos MB/s, sáv: 40–100 % |
+
+Figyelmeztetések: áramszünet / akku (a naplóból folytatható), a fájl kizárólagosan zárolt és közben
+érvénytelen JSON, bezárás-védelem. Gombok: **[Indítás] [Maradjon a Sidecarban] [Mentés új fájlba…]**
+(utóbbi az export: a teljes logikai tartalom új fájlba, az eredeti érintetlen). Az „Indítás” letiltva,
+ha a szabad hely kevesebb a szükségesnél.
+
+**Futás:** a dokumentum (leképezés, zár, sidecar-író, index) elenged, `jv-shift` háttérszál
+(`catch_unwind`; ha egy épp leálló saját szál — `jv-unmap`, keresés — még tartja a fájlt, a
+kizárólagos megnyitás `retry_busy`-vel legfeljebb 5 s-ig vár; előtte semmi nem íródik). Modális
+haladás-ablak: %, MB/s, hátralévő idő, kész / összes. **Bezárás-védelem:** az ablak bezárása
+(`close_requested`) visszavonva (`CancelClose`), helyette „Megvárom / Bezárás mégis” — utóbbinál a
+következő megnyitás folytat. Befejezéskor újranyitás a nézet (kinyitott ágak, kijelölés, pozíció)
+megtartásával; a változásfigyelő a saját írást nem jelzi.
+
+### 17.4 Navigációs tartalék
+
+Egy véglegesítés kitöltése hosszú whitespace-futamot hagyhat két testvér között; a C-szabály szerint
+ott checkpointnak kell állnia. Ha egy újraindexelt (overlay) konténer befagyásakor egy ilyen régi
+checkpoint elveszik, a testvér-bejárás eddig megállt. Most a `Doc::skip_gap` lineárisan átlépi a
+whitespace-t (és egy vesszőt) a következő értékig: lassabb, de helyes; a következő újranyitás friss
+indexe újra checkpointot tesz oda (proptest-regresszió).
+
+### 17.5 Tesztek (E3)
+
+- **Orákulum-proptestek:** a fő E2-proptest (véletlen szerkesztések közben véletlen véglegesítésekkel,
+  JSON tömör / pretty, NDJSON, mmap / pread) most a B osztályt is végigjárja (relokáció munkameneten
+  belül és újranyitva); farok-eltolás JSON-on és NDJSON-on, blokk ∈ {3, 7, 64, 4096} B (napló / napló
+  nélkül), **véletlen „összeomlással”** egy lépés közepén (fél blokk írva) és folytatással — a lemez
+  bájtra a logikai dokumentum, a friss index ugyanazt a fát adja; reflink-splice szimulált klónnal,
+  klaszter ∈ {1, 4, 16, 64, 4096}, E2 előtte / nélküle, **összeomlással a commit-pont után** és
+  előregörgetéssel. Futtatás 3000 esettel is (`PROPTEST_CASES=3000`).
+- **Célzott:** pretty fájlban a hosszabb e-mail helyben (hossz változatlan, újranyitva is helyes);
+  összeomlás a B-régió írása közben → visszagörgetés; napló csak `Δ < blokk` esetén; megszakadt naplózott
+  lépés folytatása a gyűrűből; reflink: szinte minden klón, csak a hidak íródnak.
+- **App:** pretty fájlban B osztály (nincs sidecar, hossz változatlan); minifikált fájlban a növekedés
+  JSON Path-szal jelentve; az ajánlat számai (`N − p`, `≈ 2 × (N − p)`, többlethely, becslés);
+  összeomlás → a megnyitás folytatást kér, az export elutasít → háttérszálas befejezés → újranyitás;
+  megszakítás nélküli háttérfutás.
+
+### 17.6 Mérés (release, Windows 11)
+
+- **Farok-eltolás, UI-próba** (1 GiB-os NDJSON-másolat a D: kötetén — Seagate HDD, a felismerés
+  helyesen „HDD”; minifikált, nincs ellopható whitespace; egy rekord +395 B): az ablak 1024 MiB
+  farkat, `≈ 2 × (N − p) = 2,0 GiB` írást és 21–54 s becslést mutatott. A valós futás kb. 8–9 s volt
+  (a képernyőképek időzítéséből; a frissen másolt fájl a lapgyorsítótárban volt, ezért gyorsabb a
+  becslésnél). A fájl +395 B, 5 060 024 sor, a mintavételezett sorok érvényes JSON-ok, sidecar és
+  napló törölve, a nézet (kijelölés) visszaállt. A bezárás-védelem a futás közben a „Megvárom /
+  Bezárás mégis” kérdést hozta; a „Maradjon a Sidecarban” ág a .json-t érintetlenül hagyta.
+- **`measure.ps1`** (két futás, szerkesztés nélkül): első sorok 3–4 / 13 / 10–11 / 12 ms, görgetés
+  p95 0,14–0,74 ms, index 537–541 / 442–453 / 2 282–2 319 ms, WS-csúcs 121–127 MiB — az E2 szintjén.
+- **`benches/editmap.rs`**, `children(…, 50)` mmap-en: 89 / 191 / 199 µs (1 / 1 001 / 10 001 darab).
+  Ugyanazon a napon a HEAD (E2) egy külön worktree-ben 91 / 208 / 164 µs-ot mért: az E2-fejezet
+  85 / 142 / 146 µs-a ma nem jön ki, az eltérés gépállapot / zaj, nem az E3 kódja. Az 1 ms-os
+  kritérium bőven teljesül.
+- Proptestek **3000 esettel** (`PROPTEST_CASES=3000`, 35 edit-teszt, ~9 perc): zöld. A korábbi
+  3000-es körök négy hibát találtak, mind javítva, a magok a `proptest-regressions`-ben:
+  befagyó overlay tényeinek téves relokációja; testvér konténerből lopott whitespace (újranyitáskor
+  gazdátlan tények); elveszett C-szabály-checkpoint egy kitöltés után (`skip_gap`); és egy verseny:
+  a háttérbeli `jv-unmap` még tartotta a fájlt, amikor a farok-eltolás kizárólagosan nyitott —
+  `retry_busy` (megosztási hibánál max. 5 s várakozás, csak író művelet előtt).
+
+### 17.7 Ismert korlátok
+
+- Reflink csak Windowson, valódi ReFS / Dev Drive köteten nem kipróbálva (lásd 17.2).
+- A farok-eltolás futás közben nem szakítható meg „szépen” — csak bezárással, ilyenkor a következő
+  megnyitás folytatja. A fájl közben kizárólagosan zárolt.
+- A becslés durva modell (meghajtó-típus × óvatos MB/s); meleg lapgyorsítótárral a valós idő jóval
+  kisebb lehet.
+- A B osztály legfeljebb 64 KiB-ot lop egy ≤ 4 MiB-os régióban, csak a saját konténerből / ősből.
+- Nincs külön billentyű a teljes véglegesítésre: a Ctrl+Shift+S-t a fejlesztői gépen egy rendszerszintű
+  gyorsbillentyű elnyelte (a lenyomás el sem jutott az ablakig), ezért a gomb az egyetlen út.

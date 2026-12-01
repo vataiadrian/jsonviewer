@@ -158,12 +158,113 @@ pub struct StructPatch {
     pub committed_deltas: Vec<ChildDelta>,
     pub committed_extras: Vec<ExtraCheckpoint>,
     pub frozen: Vec<OverlayContainer>,
-    /// Eredeti tartományok, amelyeket helyben felülírtunk: a memóriabeli Skeleton ottani
-    /// konténerei / checkpointjai érvénytelenek (rendezett, diszjunkt).
-    pub stale: Vec<(u64, u64)>,
+    /// Véglegesítési „korszakok” (E2/E3): mely eredeti tartományokat írtuk felül (ott a
+    /// memóriabeli Skeleton érvénytelen), és mely bájtok csúsztak el (B osztály). A Skeleton
+    /// offsetjei korszakonként, sorrendben fordítódnak a mai fizikai helyre.
+    pub epochs: Vec<Epoch>,
     per: HashMap<ContainerId, Res>,
     /// Élő overlay-k logikai kezdet szerint.
     overlay_starts: Vec<(u64, ContainerId)>,
+}
+
+/// Egy B osztályú régió-újraírás (E3): a régi `[b, r1)` bájtjai közül a `stolen` (whitespace)
+/// kiesett, a többi `delta − (előttük ellopottak)`-tal jobbra csúszott; a `[a, b + delta)` új
+/// tartalom (a beszúrt érték).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Reloc {
+    pub a: u64,
+    pub b: u64,
+    pub r1: u64,
+    /// Ellopott régi offsetek, rendezve.
+    pub stolen: Vec<u64>,
+}
+
+impl Reloc {
+    fn delta(&self) -> u64 {
+        self.stolen.len() as u64
+    }
+
+    fn contains(&self, o: u64) -> bool {
+        o >= self.b && o < self.r1
+    }
+
+    fn shifted(&self, o: u64) -> u64 {
+        let s = self.stolen.partition_point(|&x| x < o) as u64;
+        o + self.delta() - s
+    }
+
+    pub fn fwd(&self, o: u64) -> Option<u64> {
+        if !self.contains(o) {
+            return Some(o);
+        }
+        if self.stolen.binary_search(&o).is_ok() {
+            return None;
+        }
+        Some(self.shifted(o))
+    }
+
+    pub fn fwd_floor(&self, o: u64) -> u64 {
+        if self.contains(o) { self.shifted(o) } else { o }
+    }
+
+    pub fn inv(&self, p: u64) -> Option<u64> {
+        if p < self.a || p >= self.r1 {
+            return Some(p);
+        }
+        if p < self.b + self.delta() {
+            return None; // az új tartalom (nem Skeleton-bájt)
+        }
+        // A `shifted` szigorúan monoton a nem ellopott bájtokon: bináris keresés.
+        let (mut lo, mut hi) = (self.b, self.r1);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.shifted(mid) < p {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        // Egy ellopott bájt ugyanoda képeződne, mint az utána következő megmaradt.
+        while lo < self.r1 && self.stolen.binary_search(&lo).is_ok() {
+            lo += 1;
+        }
+        (lo < self.r1 && self.shifted(lo) == p).then_some(lo)
+    }
+}
+
+/// Egy véglegesítés: a felülírt tartományok (a korszak ELŐTTI koordinátákban) és a régiók.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Epoch {
+    pub stale: Vec<(u64, u64)>,
+    pub relocs: Vec<Reloc>,
+}
+
+impl Epoch {
+    fn is_stale(&self, o: u64) -> bool {
+        let i = self.stale.partition_point(|r| r.1 <= o);
+        self.stale.get(i).is_some_and(|r| r.0 <= o)
+    }
+
+    fn fwd(&self, o: u64) -> Option<u64> {
+        match self.relocs.iter().find(|r| r.contains(o)) {
+            Some(r) => r.fwd(o),
+            None => Some(o),
+        }
+    }
+
+    fn fwd_floor(&self, o: u64) -> u64 {
+        self.relocs
+            .iter()
+            .find(|r| r.contains(o))
+            .map_or(o, |r| r.fwd_floor(o))
+    }
+
+    fn inv(&self, p: u64) -> Option<u64> {
+        match self.relocs.iter().find(|r| p >= r.a && p < r.r1) {
+            Some(r) => r.inv(p),
+            None => Some(p),
+        }
+    }
 }
 
 fn pos_of(pieces: &PieceTable, a: Anchor) -> u64 {
@@ -183,7 +284,7 @@ impl StructPatch {
             && self.committed_deltas.is_empty()
             && self.committed_extras.is_empty()
             && self.frozen.is_empty()
-            && self.stale.is_empty()
+            && self.epochs.is_empty()
     }
 
     /// Van-e függő (a sidecarba tartozó) tény.
@@ -208,27 +309,46 @@ impl StructPatch {
         self.overlay_starts.get(i).map(|e| e.1)
     }
 
-    /// Helyben felülírt (a memóriabeli Skeleton szerint érvénytelen) eredeti offset-e.
-    pub fn is_stale(&self, o: u64) -> bool {
-        let i = self.stale.partition_point(|r| r.1 <= o);
-        self.stale.get(i).is_some_and(|r| r.0 <= o)
-    }
-
-    /// Egy felülírt tartomány felvétele (összefésülve).
-    pub fn add_stale(&mut self, a: u64, b: u64) {
-        if a >= b {
+    /// Egy véglegesítés korszaka (felülírt tartományok + elcsúszott régiók).
+    pub fn push_epoch(&mut self, mut stale: Vec<(u64, u64)>, relocs: Vec<Reloc>) {
+        stale.retain(|r| r.0 < r.1);
+        stale.sort_unstable();
+        if stale.is_empty() && relocs.is_empty() {
             return;
         }
-        self.stale.push((a, b));
-        self.stale.sort_unstable();
-        let mut out: Vec<(u64, u64)> = Vec::with_capacity(self.stale.len());
-        for r in self.stale.drain(..) {
-            match out.last_mut() {
-                Some(l) if r.0 <= l.1 => l.1 = l.1.max(r.1),
-                _ => out.push(r),
+        self.epochs.push(Epoch { stale, relocs });
+    }
+
+    /// Skeleton-offset → mai fizikai offset; `None`, ha a Skeleton bejegyzése ott érvénytelen
+    /// (a tartalmát felülírtuk, vagy ellopott whitespace-re mutatna).
+    pub fn skel_fwd(&self, mut o: u64) -> Option<u64> {
+        for e in &self.epochs {
+            if e.is_stale(o) {
+                return None;
+            }
+            o = e.fwd(o)?;
+        }
+        Some(o)
+    }
+
+    /// Mint a [`Self::skel_fwd`], de érvénytelenségtől függetlenül (monoton kulcs halott
+    /// checkpointokhoz).
+    pub fn skel_fwd_floor(&self, mut o: u64) -> u64 {
+        for e in &self.epochs {
+            o = e.fwd_floor(o);
+        }
+        o
+    }
+
+    /// Mai fizikai offset → Skeleton-offset (ha ott a Skeleton egy érvényes bájtja áll).
+    pub fn skel_inv(&self, mut p: u64) -> Option<u64> {
+        for e in self.epochs.iter().rev() {
+            p = e.inv(p)?;
+            if e.is_stale(p) {
+                return None;
             }
         }
-        self.stale = out;
+        Some(p)
     }
 
     /// A feloldott nézet újraszámolása (minden szerkesztés / undo / redo után; O(E log P)).
@@ -390,12 +510,39 @@ mod tests {
     }
 
     #[test]
-    fn stale_ranges_merge() {
+    fn epochs_translate_skeleton_offsets() {
         let mut p = StructPatch::default();
-        p.add_stale(10, 20);
-        p.add_stale(30, 40);
-        p.add_stale(18, 31);
-        assert_eq!(p.stale, vec![(10, 40)]);
-        assert!(p.is_stale(10) && p.is_stale(39) && !p.is_stale(40) && !p.is_stale(9));
+        // 1. korszak: [10, 20) felülírva.
+        p.push_epoch(vec![(10, 20)], Vec::new());
+        // 2. korszak: [30, 32) helyére 4 bájt, a [32, 40) régióból a 34 és 36 ellopva.
+        p.push_epoch(
+            vec![(30, 32)],
+            vec![Reloc {
+                a: 30,
+                b: 32,
+                r1: 40,
+                stolen: vec![34, 36],
+            }],
+        );
+        assert_eq!(p.skel_fwd(15), None);
+        assert_eq!(p.skel_fwd(25), Some(25));
+        assert_eq!(p.skel_fwd(31), None);
+        assert_eq!(p.skel_fwd(32), Some(34));
+        assert_eq!(p.skel_fwd(34), None, "ellopott");
+        assert_eq!(p.skel_fwd(35), Some(36));
+        assert_eq!(p.skel_fwd(37), Some(37));
+        assert_eq!(p.skel_fwd(40), Some(40));
+        for o in [25u64, 32, 33, 35, 37, 38, 39, 45] {
+            let f = p.skel_fwd(o).unwrap();
+            assert_eq!(p.skel_inv(f), Some(o), "{o}");
+        }
+        assert_eq!(p.skel_inv(31), None, "új tartalom");
+        assert_eq!(p.skel_inv(15), None, "felülírt");
+        let mut prev = 0;
+        for o in 0..50 {
+            let f = p.skel_fwd_floor(o);
+            assert!(f >= prev);
+            prev = f;
+        }
     }
 }

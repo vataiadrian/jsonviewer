@@ -829,3 +829,457 @@ null
     assert_eq!(v[1].as_array().map(Vec::len), Some(2));
     let _ = std::fs::remove_file(&side);
 }
+
+// ---------------- E3: B osztály (whitespace-kölcsönzés) ----------------
+
+fn pretty_users(n: usize) -> String {
+    let v = Value::Array(
+        (0..n)
+            .map(|i| serde_json::json!({"id": i, "email": format!("u{i}@x.hu"), "tags": [i, {"k": i}]}))
+            .collect(),
+    );
+    serde_json::to_string_pretty(&serde_json::json!({ "users": v })).unwrap()
+}
+
+/// Hosszabb érték pretty JSON-ban: a közeli behúzásból / szóközökből lopva helyben íródik
+/// (a fájl hossza nem változik), a régi Skeleton nagy konténerei / checkpointjai a relokációval
+/// munkameneten belül is helyesek, és újranyitva is.
+#[test]
+fn growth_borrows_whitespace_and_relocates_skeleton() {
+    let doc = pretty_users(40);
+    for mode in [Mode::Mmap, Mode::Pread] {
+        let mut c = open(doc.as_bytes(), Format::Json, mode);
+        assert!(c.skel.containers.len() > 3, "legyenek nagy konténerek");
+        let side = tmp("slack.jvedit", b"");
+        let header = header_for(&c.path, Format::Json);
+        let mut writer = Some(SidecarWriter::create(&side, &header).unwrap());
+        c.apply(&Op::Replace {
+            path: vec![0, 0, 3, 0], // a kulcsok ábécérendben: email, id, tags
+            value: "\"sokkal-hosszabb-email@pelda.hu\"".into(),
+        })
+        .unwrap();
+        c.apply(&Op::Insert {
+            parent: vec![0, 0, 10],
+            at: 1,
+            key: Some("uj".into()),
+            value: "[1, 2]".into(),
+        })
+        .unwrap();
+        let logical = c.bytes();
+        let rep =
+            inplace::commit(&mut c.src, &c.path, &mut writer, &header, &mut NoLock, None).unwrap();
+        assert_eq!((rep.written, rep.remaining.len()), (2, 0), "{rep:?}");
+        let disk = std::fs::read(&c.path).unwrap();
+        assert_eq!(disk.len(), doc.len(), "a fájl hossza nem változik");
+        assert_eq!(disk, c.bytes(), "a logikai nézet = a lemez");
+        assert_eq!(serde_values(&disk, false), serde_values(&logical, false));
+        assert!(!c.src.map.patch.epochs.is_empty());
+        let v = c.check();
+        assert_eq!(v[0]["users"][3]["email"], "sokkal-hosszabb-email@pelda.hu");
+        assert_eq!(v[0]["users"][10]["uj"], serde_json::json!([1, 2]));
+        let r = reopen(&c, &side, mode);
+        assert_eq!(r.check(), v);
+        let _ = std::fs::remove_file(&side);
+    }
+}
+
+/// Összeomlás egy B osztályú (többblokkos) régió írása közben: visszagörgetés, semmi nem vész el.
+#[test]
+fn crash_during_slack_write_is_rolled_back() {
+    let doc = pretty_users(400);
+    for fail_at in [0usize, 1] {
+        let mut c = open(doc.as_bytes(), Format::Json, Mode::Pread);
+        let side = tmp("slackcrash.jvedit", b"");
+        let header = header_for(&c.path, Format::Json);
+        let mut writer = Some(SidecarWriter::create(&side, &header).unwrap());
+        for i in [5u64, 200, 390] {
+            c.apply(&Op::Replace {
+                path: vec![0, 0, i, 0],
+                value: format!("\"egy-jóval-hosszabb-cím-{i}@pelda.hu\""),
+            })
+            .unwrap();
+            let t = c.src.map.applied().last().unwrap().clone();
+            writer
+                .as_mut()
+                .unwrap()
+                .log_txn(&c.src.map.add, &t)
+                .unwrap();
+        }
+        let logical = c.bytes();
+        let r = inplace::commit(
+            &mut c.src,
+            &c.path,
+            &mut writer,
+            &header,
+            &mut NoLock,
+            Some(fail_at),
+        );
+        assert!(matches!(r, Err(CommitError::Interrupted(_))));
+        drop(c.src);
+        drop(writer);
+        assert!(
+            inplace::recover_interrupted(&c.path, &side)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(std::fs::read(&c.path).unwrap(), doc.as_bytes());
+        let skel = index_slice(doc.as_bytes(), &c.cfg).unwrap();
+        let mut f = Case {
+            src: EditedSource::new(Source::open(&c.path, Mode::Pread).unwrap()),
+            skel,
+            cfg: c.cfg.clone(),
+            path: c.path.clone(),
+        };
+        let l = sidecar::read(&side).unwrap().unwrap();
+        assert_eq!(sidecar::replay(&mut f.src.map, &l.records).1, None);
+        assert_eq!(f.bytes(), logical);
+        f.check();
+        let _ = std::fs::remove_file(&side);
+    }
+}
+
+// ---------------- E3: C osztály (farok-eltolás) ----------------
+
+use super::shift::{self, ShiftPlan};
+
+/// Növekvő szerkesztések → E2-véglegesítés (A/D/B) → farok-eltolás a maradékra, opcionálisan
+/// „összeomlással” az n. lépésnél és folytatással. A végén a lemez bájtra a logikai dokumentum,
+/// nincs sidecar, és a friss index navigációja ugyanazt adja.
+fn run_shift_case(
+    bytes: &[u8],
+    format: Format,
+    mode: Mode,
+    ops: &[(usize, usize, usize)],
+    chunk: u64,
+    crash: Option<usize>,
+) {
+    let ndjson = format == Format::Ndjson;
+    let mut c = open(bytes, format, mode);
+    let side = tmp("shift.jvedit", b"");
+    let _ = std::fs::remove_file(&side);
+    let header = header_for(&c.path, format);
+    let mut writer = Some(SidecarWriter::create(&side, &header).unwrap());
+    for &(pick, kind, snip) in ops {
+        let v = c.check();
+        // Inkább növekedés: csere nagyobb értékre / beszúrás.
+        let op = random_op(&v, ndjson, pick, if kind % 2 == 0 { 0 } else { 2 }, snip);
+        if c.apply(&op).is_ok() {
+            let t = c.src.map.applied().last().unwrap().clone();
+            writer
+                .as_mut()
+                .unwrap()
+                .log_txn(&c.src.map.add, &t)
+                .unwrap();
+        }
+    }
+    if c.src.map.pending() == 0 {
+        return;
+    }
+    let want = c.bytes();
+    let want_v = c.check();
+    let rep =
+        inplace::commit(&mut c.src, &c.path, &mut writer, &header, &mut NoLock, None).unwrap();
+    if !rep.pending_left {
+        assert_eq!(std::fs::read(&c.path).unwrap(), c.bytes());
+        return;
+    }
+    let plan = ShiftPlan::new(&c.src, chunk).unwrap();
+    let logical = c.bytes();
+    assert_eq!(serde_values(&logical, ndjson), serde_values(&want, ndjson));
+    assert_eq!(
+        shift::logical_bytes(&plan, &c.path, &c.src.map.add).unwrap(),
+        logical
+    );
+    let add = c.src.map.add.clone();
+    drop(writer);
+    drop(c.src); // a leképezés és minden handle el (az eltolás kizárólagosan nyit)
+    let done = std::sync::atomic::AtomicU64::new(0);
+    match shift::run(&c.path, &side, &plan, &add, None, &done, crash) {
+        Ok(()) => assert!(crash.is_none_or(|k| k >= plan.steps().len())),
+        Err(_) => {
+            // „Összeomlás”: a következő indítás a naplóból folytatja.
+            let r = shift::pending_at(&side).expect("a sidecar a megszakadt eltolást jelzi");
+            assert_eq!(r.plan, plan);
+            shift::run(
+                &c.path,
+                &r.sidecar,
+                &r.plan,
+                &r.add,
+                Some(r.last),
+                &done,
+                None,
+            )
+            .unwrap();
+        }
+    }
+    shift::finish(&c.path, &side).unwrap();
+    assert!(shift::pending_at(&side).is_none());
+    let disk = std::fs::read(&c.path).unwrap();
+    assert_eq!(disk, logical, "a lemez bájtra a logikai dokumentum");
+    // Újranyitás (friss index, nincs sidecar): ugyanaz a fa.
+    let skel = index_slice(&disk, &c.cfg).unwrap();
+    let r = Case {
+        src: EditedSource::new(Source::open(&c.path, mode).unwrap()),
+        skel,
+        cfg: c.cfg.clone(),
+        path: c.path.clone(),
+    };
+    assert_eq!(r.check(), want_v);
+    let _ = std::fs::remove_file(&c.path);
+}
+
+fn shift_ops() -> impl Strategy<Value = Vec<(usize, usize, usize)>> {
+    prop::collection::vec((any::<usize>(), any::<usize>(), any::<usize>()), 1..6)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    #[test]
+    fn json_tail_shift_writes_the_logical_document(
+        v in json_value(),
+        pretty in any::<bool>(),
+        mmap in any::<bool>(),
+        ops in shift_ops(),
+        chunk in prop::sample::select(vec![3u64, 7, 64, 4096]),
+        crash in prop::option::of(0usize..6),
+    ) {
+        let v = match v { Value::Object(_) | Value::Array(_) => v, other => Value::Array(vec![other]) };
+        let bytes = if pretty { serde_json::to_vec_pretty(&v) } else { serde_json::to_vec(&v) }.unwrap();
+        run_shift_case(&bytes, Format::Json, if mmap { Mode::Mmap } else { Mode::Pread }, &ops, chunk, crash);
+    }
+
+    #[test]
+    fn ndjson_tail_shift_writes_the_logical_document(
+        recs in prop::collection::vec(json_value(), 1..8),
+        ops in shift_ops(),
+        chunk in prop::sample::select(vec![3u64, 7, 64, 4096]),
+        crash in prop::option::of(0usize..6),
+    ) {
+        let mut bytes = Vec::new();
+        for r in &recs {
+            bytes.extend(serde_json::to_vec(r).unwrap());
+            bytes.push(b'\n');
+        }
+        run_shift_case(&bytes, Format::Ndjson, Mode::Pread, &ops, chunk, crash);
+    }
+}
+
+/// Kis eltolás (Δ < chunk): a lépések naplózottak (≈ 2× írás); nagy eltolás (Δ ≥ chunk): nem.
+#[test]
+fn journal_only_when_source_overlaps_target() {
+    let doc = format!(
+        "[{}]",
+        (0..200)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let mut c = open(doc.as_bytes(), Format::Json, Mode::Pread);
+    c.apply(&Op::Replace {
+        path: vec![0, 1],
+        value: "\"tizenhat-bajtos!\"".into(),
+    })
+    .unwrap();
+    let small = ShiftPlan::new(&c.src, 64).unwrap().volume();
+    assert!(small.journal > 0 && small.journal <= small.data);
+    let big = ShiftPlan::new(&c.src, 8).unwrap().volume();
+    assert_eq!(big.journal, 0, "Δ ≥ chunk: nincs átfedés, nincs napló");
+    let (lo, hi) = shift::estimate_secs(&small, shift::Drive::Hdd);
+    assert!(lo > 0.0 && hi > lo);
+    // A meghajtó-felismerés nem pánikol (az eredmény gépfüggő).
+    let _ = shift::drive_of(&c.path);
+}
+
+/// Folytatás egy naplózott lépés közepén megszakadt írás után (Δ < chunk), több helyről.
+#[test]
+fn interrupted_journaled_step_resumes_from_the_ring() {
+    let doc = format!(
+        "[{}]",
+        (0..3000)
+            .map(|i| format!("\"e{i}\""))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    for crash in [0usize, 1, 5] {
+        run_shift_case(
+            doc.as_bytes(),
+            Format::Json,
+            Mode::Mmap,
+            &[(7, 0, 4), (2900, 0, 7), (1500, 1, 6)],
+            4096,
+            Some(crash),
+        );
+    }
+}
+
+// ---------------- E3: C osztály gyorsút (reflink-splice, szimulált klónnal) ----------------
+
+use super::reflink::{self, CopyCloner};
+
+/// Növekvő szerkesztések → (opcionálisan E2-véglegesítés) → splice szimulált klónnal (ellenőrzi a
+/// klaszter-igazítást) → beiktatás, opcionális összeomlással a commit-pont után → helyreállítás.
+/// A végén nincs sidecar, nincs `.jvnew`, a fájl értékre a logikai dokumentum, és a friss index
+/// navigációja ugyanazt adja.
+fn run_reflink_case(
+    bytes: &[u8],
+    format: Format,
+    mode: Mode,
+    ops: &[(usize, usize, usize)],
+    cluster: u64,
+    commit_first: bool,
+    crash: bool,
+) {
+    let ndjson = format == Format::Ndjson;
+    let mut c = open(bytes, format, mode);
+    let side = tmp("reflink.jvedit", b"");
+    let _ = std::fs::remove_file(&side);
+    let header = header_for(&c.path, format);
+    let mut writer = Some(SidecarWriter::create(&side, &header).unwrap());
+    for &(pick, kind, snip) in ops {
+        let v = c.check();
+        let op = random_op(&v, ndjson, pick, kind % 5, snip);
+        if c.apply(&op).is_ok() {
+            let t = c.src.map.applied().last().unwrap().clone();
+            writer
+                .as_mut()
+                .unwrap()
+                .log_txn(&c.src.map.add, &t)
+                .unwrap();
+        }
+    }
+    if c.src.map.pending() == 0 {
+        return;
+    }
+    let want = c.bytes();
+    let want_v = c.check();
+    if commit_first {
+        let rep =
+            inplace::commit(&mut c.src, &c.path, &mut writer, &header, &mut NoLock, None).unwrap();
+        if !rep.pending_left {
+            return;
+        }
+    }
+    let st = reflink::splice(
+        &c.src,
+        &c.path,
+        &reflink::new_path(&c.path),
+        cluster,
+        &CopyCloner { cluster },
+    )
+    .unwrap();
+    assert!(st.padding < cluster.max(1) * (c.src.map.pieces.pieces().len() as u64 + 1));
+    drop(writer);
+    drop(c.src);
+    let r = reflink::install(&c.path, &side, st.new_len, crash);
+    assert_eq!(r.is_err(), crash);
+    if crash {
+        assert!(side.is_file(), "a commit-pont után a sidecar még megvan");
+        assert!(reflink::recover(&c.path, &side).unwrap(), "előregörgetés");
+    }
+    assert!(!side.is_file() && !reflink::new_path(&c.path).exists());
+    assert!(!reflink::recover(&c.path, &side).unwrap());
+    let disk = std::fs::read(&c.path).unwrap();
+    assert_eq!(disk.len() as u64, st.new_len);
+    assert_eq!(serde_values(&disk, ndjson), serde_values(&want, ndjson));
+    let skel = index_slice(&disk, &c.cfg).unwrap();
+    let r = Case {
+        src: EditedSource::new(Source::open(&c.path, mode).unwrap()),
+        skel,
+        cfg: c.cfg.clone(),
+        path: c.path.clone(),
+    };
+    assert_eq!(r.check(), want_v);
+    let _ = std::fs::remove_file(&c.path);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    #[test]
+    fn json_reflink_splice_writes_the_document(
+        v in json_value(),
+        pretty in any::<bool>(),
+        mmap in any::<bool>(),
+        ops in shift_ops(),
+        cluster in prop::sample::select(vec![1u64, 4, 16, 64, 4096]),
+        commit_first in any::<bool>(),
+        crash in any::<bool>(),
+    ) {
+        let v = match v { Value::Object(_) | Value::Array(_) => v, other => Value::Array(vec![other]) };
+        let bytes = if pretty { serde_json::to_vec_pretty(&v) } else { serde_json::to_vec(&v) }.unwrap();
+        run_reflink_case(&bytes, Format::Json, if mmap { Mode::Mmap } else { Mode::Pread }, &ops, cluster, commit_first, crash);
+    }
+
+    #[test]
+    fn ndjson_reflink_splice_writes_the_document(
+        recs in prop::collection::vec(json_value(), 1..8),
+        ops in shift_ops(),
+        cluster in prop::sample::select(vec![1u64, 4, 16, 64, 4096]),
+        commit_first in any::<bool>(),
+        crash in any::<bool>(),
+    ) {
+        let mut bytes = Vec::new();
+        for r in &recs {
+            bytes.extend(serde_json::to_vec(r).unwrap());
+            bytes.push(b'\n');
+        }
+        run_reflink_case(&bytes, Format::Ndjson, Mode::Pread, &ops, cluster, commit_first, crash);
+    }
+}
+
+/// Nagy fájl, kevés szerkesztés: szinte minden klón (metaadat), csak a hidak íródnak.
+#[test]
+fn reflink_clones_almost_everything() {
+    let doc = format!(
+        "[{}]",
+        (0..20000)
+            .map(|i| format!("\"e{i}\""))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let mut c = open(doc.as_bytes(), Format::Json, Mode::Mmap);
+    for (i, v) in [
+        (10u64, "\"egy-hosszabb-érték\""),
+        (15000, "{\"a\": [1, 2, 3]}"),
+    ] {
+        c.apply(&Op::Replace {
+            path: vec![0, i],
+            value: v.into(),
+        })
+        .unwrap();
+    }
+    let out = reflink::new_path(&c.path);
+    let st = reflink::splice(&c.src, &c.path, &out, 4096, &CopyCloner { cluster: 4096 }).unwrap();
+    // Hidanként ≤ 2 klaszter + kitöltés (< 1 klaszter), plusz a farok nem teljes klasztere.
+    assert!(st.written <= 7 * 4096, "{st:?}");
+    assert!(st.padding < 2 * 4096, "{st:?}");
+    assert!(st.cloned >= doc.len() as u64 - 5 * 4096, "{st:?}");
+    let disk = std::fs::read(&out).unwrap();
+    assert_eq!(serde_values(&disk, false), serde_values(&c.bytes(), false));
+    // Valódi képesség-próba: a teszt-gép köteténél az eredmény gépfüggő, de nem pánikol.
+    let _ = reflink::probe(c.path.parent().unwrap());
+    let _ = std::fs::remove_file(out);
+}
+
+/// Egy épp leálló saját szál (pl. a háttérbeli unmap) még tartja a fájlt: a farok-eltolás
+/// kizárólagos megnyitása kivárja, ahelyett hogy „összeomlásnak” venné (3000-es proptest-lelet).
+#[cfg(windows)]
+#[test]
+fn exclusive_open_waits_for_a_closing_handle() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let p = tmp("busy.json", b"[1,2,3]");
+    let held = std::fs::File::open(&p).unwrap();
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        drop(held);
+    });
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true).write(true).share_mode(0);
+    assert_eq!(o.open(&p).err().and_then(|e| e.raw_os_error()), Some(32));
+    let f = shift::retry_busy(|| o.open(&p));
+    assert!(f.is_ok(), "{f:?}");
+    t.join().unwrap();
+    drop(f);
+    let _ = std::fs::remove_file(&p);
+}

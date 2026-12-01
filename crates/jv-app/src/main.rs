@@ -14,6 +14,7 @@ mod app;
 mod doc;
 mod edit_ui;
 mod editing;
+mod finalize;
 mod measure;
 mod restore;
 mod tree;

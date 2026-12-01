@@ -50,8 +50,14 @@ pub struct Intent {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Class {
-    /// Helyben (A / D-csere / D-törlés): `bytes` a `[a, a + bytes.len())` régióra.
-    InPlace { bytes: Vec<u8>, tail_len: u64 },
+    /// Helyben (A / D-csere / D-törlés, B: whitespace-kölcsönzés): `bytes` a
+    /// `[a, a + bytes.len())` régióra. `stolen`: B osztálynál a `[b, b + tail_len)` régióból
+    /// ellopott whitespace régi offsetjei (A osztálynál üres).
+    InPlace {
+        bytes: Vec<u8>,
+        tail_len: u64,
+        stolen: Vec<u64>,
+    },
     /// Fájlvég: `bytes` az `a`-ra, utána csonkolás / bővítés `a + bytes.len()`-re.
     Tail { bytes: Vec<u8> },
     /// Marad a sidecarban; az ok emberi nyelven.
@@ -75,9 +81,13 @@ impl SpanPlan {
 
     /// A materializáláshoz (`EditMap::materialize`).
     pub fn written(&self) -> Option<Written> {
-        let (region_len, tail_len) = match &self.class {
-            Class::InPlace { bytes, tail_len } => (bytes.len() as u64, *tail_len),
-            Class::Tail { bytes } => (bytes.len() as u64, 0),
+        let (region_len, tail_len, stolen) = match &self.class {
+            Class::InPlace {
+                bytes,
+                tail_len,
+                stolen,
+            } => (bytes.len() as u64, *tail_len, stolen.clone()),
+            Class::Tail { bytes } => (bytes.len() as u64, 0, Vec::new()),
             Class::Remains(_) => return None,
         };
         Some(Written {
@@ -87,6 +97,7 @@ impl SpanPlan {
             a: self.a,
             b: self.b,
             region_len,
+            stolen,
         })
     }
 
@@ -153,6 +164,124 @@ fn is_ws(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\r' | b'\n')
 }
 
+/// B osztály: a régió legfeljebb ekkora (a napló pre-image-e is ennyi).
+pub const MAX_SLACK_REGION: u64 = 4 * 1024 * 1024;
+/// B osztály: egy szakaszhoz legfeljebb ennyi whitespace lopható.
+pub const MAX_STOLEN: u64 = 64 * 1024;
+
+/// Egy whitespace-futam (LF nélkül) a régióban, a lopási osztályával (kisebb = előbb).
+struct Run {
+    start: u64,
+    len: u64,
+    class: u8,
+}
+
+/// Lopható whitespace keresése a `b`-től előre (a `b` stringen kívül esik — érték-határ),
+/// legfeljebb `end`-ig, amíg `need` bájt össze nem gyűlik. Lopási sorrend (EDITING-RESEARCH
+/// 3. irány): (1) korábbi kitöltés, (2) sorvégi szóköz / CR, (3) `:` utáni szóköz, (4)
+/// behúzás, (5) egyéb tokenközi szóköz. LF és stringen belüli bájt soha; két érték-token közti
+/// utolsó whitespace-bájt sem (pl. `1 2` a gyökérben). Visszaad: (régió vége, ellopott offsetek).
+fn steal(src: &EditedSource, b: u64, end: u64, need: u64) -> Option<(u64, Vec<u64>)> {
+    const STEP: u64 = 64 * 1024;
+    let word = |c: u8| !(is_ws(c) || matches!(c, b',' | b':' | b'{' | b'}' | b'[' | b']'));
+    let mut runs: Vec<Run> = Vec::new();
+    let mut have = 0u64;
+    let (mut in_str, mut esc) = (false, false);
+    let (mut prev, mut run_start): (u8, Option<u64>) = (b',', None);
+    // Relatív mélység a szakasz szülőjéhez képest. Csak a szakasz saját konténeréből vagy egy
+    // őséből lopunk (mélység = az eddigi minimum): egy testvér konténer belsejéből lopva az
+    // zsugorodna, és a friss indexben „kicsivé” válhatna — a hozzá kulcsolt tények gazdátlanok.
+    let (mut depth, mut min_depth) = (0i64, 0i64);
+    let mut pos = b;
+    'scan: while pos < end {
+        let chunk = src.base.read_range(pos, (pos + STEP).min(end));
+        if chunk.is_empty() {
+            break;
+        }
+        for (i, &c) in chunk.iter().enumerate() {
+            let at = pos + i as u64;
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if c == b'\\' {
+                    esc = true;
+                } else if c == b'"' {
+                    in_str = false;
+                }
+                prev = c;
+                continue;
+            }
+            if matches!(c, b' ' | b'\t' | b'\r') {
+                run_start.get_or_insert(at);
+                continue;
+            }
+            if let Some(s) = run_start.take() {
+                let len = at - s;
+                let before = if s == b { b',' } else { prev };
+                let class = if c == b'\n' {
+                    1
+                } else if before == b'\n' {
+                    3
+                } else if before == b':' {
+                    2
+                } else if len >= 2 {
+                    0
+                } else {
+                    4
+                };
+                // Két érték-token között egy bájtnak maradnia kell.
+                let len = if word(before) && word(c) {
+                    len - 1
+                } else {
+                    len
+                };
+                if len > 0 && depth == min_depth {
+                    runs.push(Run {
+                        start: s,
+                        len,
+                        class,
+                    });
+                    have += len;
+                    if have >= need {
+                        break 'scan;
+                    }
+                }
+            }
+            match c {
+                b'"' => in_str = true,
+                b'{' | b'[' => depth += 1,
+                b'}' | b']' => {
+                    depth -= 1;
+                    min_depth = min_depth.min(depth);
+                }
+                _ => {}
+            }
+            prev = c;
+        }
+        pos += chunk.len() as u64;
+    }
+    if have < need {
+        return None;
+    }
+    // A legjobb osztályúakból lopunk; egy futamon belül a végéről (a következő token elől).
+    let mut order: Vec<usize> = (0..runs.len()).collect();
+    order.sort_by_key(|&i| runs.get(i).map_or(u8::MAX, |r| r.class));
+    let mut stolen = Vec::with_capacity(usize::try_from(need).unwrap_or(0));
+    let mut left = need;
+    for i in order {
+        let Some(r) = runs.get(i) else { continue };
+        let take = r.len.min(left);
+        stolen.extend(r.start + r.len - take..r.start + r.len);
+        left -= take;
+        if left == 0 {
+            break;
+        }
+    }
+    stolen.sort_unstable();
+    let r1 = stolen.last().map_or(b, |&x| x + 1);
+    Some((r1, stolen))
+}
+
 /// Osztályozás: mi írható helyben, és hogyan.
 pub fn plan(src: &EditedSource, format: Format) -> Plan {
     let base_len = src.map.pieces.base_len();
@@ -184,10 +313,46 @@ pub fn plan(src: &EditedSource, format: Format) -> Plan {
                 }
             }
         } else if l > gap {
-            Class::Remains(format!(
-                "{} B-tal hosszabb lett — helyben nem fér el (E3: whitespace-kölcsönzés / farok-eltolás)",
-                l - gap
-            ))
+            let need = l - gap;
+            let end = next_a.min(b + MAX_SLACK_REGION).min(base_len);
+            match (need <= MAX_STOLEN)
+                .then(|| steal(src, b, end, need))
+                .flatten()
+            {
+                Some((r1, stolen)) => {
+                    let cost = r1.div_ceil(BLOCK) * BLOCK - aligned;
+                    if journal + cost > MAX_JOURNAL {
+                        Class::Remains(format!(
+                            "a napló-plafon ({} MiB) betelt — a következő véglegesítéssel",
+                            MAX_JOURNAL >> 20
+                        ))
+                    } else {
+                        journal += cost;
+                        // L, majd a régi [b, r1) az ellopott whitespace nélkül: azonos hossz.
+                        let mut bytes = src.read_range(ls, le).into_owned();
+                        let old = src.base.read_range(b, r1);
+                        let mut k = 0usize;
+                        for (i, &c) in old.iter().enumerate() {
+                            if stolen.get(k) == Some(&(b + i as u64)) {
+                                k += 1;
+                            } else {
+                                bytes.push(c);
+                            }
+                        }
+                        Class::InPlace {
+                            bytes,
+                            tail_len: r1 - b,
+                            stolen,
+                        }
+                    }
+                }
+                None => Class::Remains(format!(
+                    "{need} B-tal hosszabb lett, és a közelben nincs elég ellopható whitespace \
+                     (≤ {} MiB régió, ≤ {} KiB) — farok-eltolás kell",
+                    MAX_SLACK_REGION >> 20,
+                    MAX_STOLEN >> 10
+                )),
+            }
         } else {
             let tail = src.base.read_range(b, (b + 64).min(base_len));
             let nl = tail.iter().position(|&c| c == b'\n');
@@ -229,7 +394,11 @@ pub fn plan(src: &EditedSource, format: Format) -> Plan {
                     bytes.push(b',');
                 }
                 bytes.resize(usize::try_from(region).unwrap_or(0), b' ');
-                Class::InPlace { bytes, tail_len }
+                Class::InPlace {
+                    bytes,
+                    tail_len,
+                    stolen: Vec::new(),
+                }
             }
         };
         out.push(SpanPlan {

@@ -9,6 +9,7 @@ use super::inplace::{Block, Intent};
 use super::map::{EditMap, RowSplice, Snapshot, Txn};
 use super::patch::{ChildDelta, ContainerId, ExtraCheckpoint, OverlayContainer};
 use super::pieces::{Anchor, Buf, Piece};
+use super::shift::{ShiftPlan, Step};
 use crate::config::Format;
 use crate::index::ContainerKind;
 use std::fs::{File, OpenOptions};
@@ -33,6 +34,9 @@ const K_UNDO: u8 = 3;
 const K_REDO: u8 = 4;
 const K_SNAPSHOT: u8 = 5;
 const K_INTENT: u8 = 10;
+const K_SHIFT: u8 = 20;
+const K_STEP: u8 = 21;
+const K_REPLACE: u8 = 22;
 
 /// Az alapfájl azonosítója: méret + mtime + kötet/fájl-azonosító + 64 tartalmi minta CRC-je.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -320,6 +324,18 @@ impl W {
         }
         self.u64(s.baseline);
     }
+    fn shift(&mut self, s: &ShiftPlan) {
+        self.u64(s.p);
+        self.u64(s.old_len);
+        self.u64(s.new_len);
+        self.u64(s.chunk);
+        self.pieces(&s.pieces);
+    }
+    fn step(&mut self, s: &Step) {
+        self.u64(s.t0);
+        self.u64(s.t1);
+        self.u8(s.slot.unwrap_or(u8::MAX));
+    }
     fn intent(&mut self, i: &Intent) {
         self.u64(i.id);
         self.u64(i.len_before);
@@ -490,6 +506,25 @@ impl R<'_> {
             baseline: self.u64()?,
         })
     }
+    fn shift(&mut self) -> Option<ShiftPlan> {
+        Some(ShiftPlan {
+            p: self.u64()?,
+            old_len: self.u64()?,
+            new_len: self.u64()?,
+            chunk: self.u64()?,
+            pieces: self.vec(|r| r.piece())?,
+        })
+    }
+    fn step(&mut self) -> Option<Step> {
+        let t0 = self.u64()?;
+        let t1 = self.u64()?;
+        let slot = self.u8()?;
+        Some(Step {
+            t0,
+            t1,
+            slot: (slot != u8::MAX).then_some(slot),
+        })
+    }
     fn intent(&mut self) -> Option<Intent> {
         Some(Intent {
             id: self.u64()?,
@@ -579,6 +614,12 @@ pub enum Record {
     Snapshot(Box<Snapshot>),
     /// Helyben írás szándéka a pre-image-ekkel (E2). Csak félbeszakadt írás után marad itt.
     Intent(Box<Intent>),
+    /// Farok-eltolás terve (E3, C osztály) — befejezéskor a sidecar törlődik.
+    Shift(Box<ShiftPlan>),
+    /// Egy farok-eltolási lépés (a .json írása előtt naplózva).
+    Step(Step),
+    /// Reflink-csere commit-pontja (E3): a kész `.jvnew` (ennyi bájt) felváltja a .json-t.
+    Replace(u64),
 }
 
 fn encode_record(kind: u8, payload: &[u8]) -> Vec<u8> {
@@ -609,6 +650,9 @@ fn decode_record(kind: u8, p: &[u8]) -> Option<Record> {
         K_REDO => Record::Redo(r.u64()?),
         K_SNAPSHOT => Record::Snapshot(Box::new(r.snapshot()?)),
         K_INTENT => Record::Intent(Box::new(r.intent()?)),
+        K_SHIFT => Record::Shift(Box::new(r.shift()?)),
+        K_STEP => Record::Step(r.step()?),
+        K_REPLACE => Record::Replace(r.u64()?),
         _ => return None,
     };
     (r.i == p.len()).then_some(rec)
@@ -720,6 +764,10 @@ pub fn replay(map: &mut EditMap, records: &[Record]) -> (usize, Option<String>) 
             Record::Intent(_) => {
                 Err("félbeszakadt helyben írás — előbb helyre kell állítani".into())
             }
+            Record::Shift(_) | Record::Step(_) => {
+                Err("megszakadt farok-eltolás — előbb be kell fejezni".into())
+            }
+            Record::Replace(_) => Err("félbeszakadt reflink-csere — előbb be kell fejezni".into()),
         };
         if let Err(e) = res {
             return (n, Some(e));
@@ -820,6 +868,28 @@ impl SidecarWriter {
         self.put(K_INTENT, &w.0)?;
         self.file.sync_data()?;
         Ok(at)
+    }
+
+    /// Farok-eltolás terve + flush (E3).
+    pub fn log_shift(&mut self, s: &ShiftPlan) -> io::Result<()> {
+        let mut w = W(Vec::new());
+        w.shift(s);
+        self.put(K_SHIFT, &w.0)?;
+        self.file.sync_data()
+    }
+
+    /// Egy farok-eltolási lépés + flush (a .json írása ELŐTT).
+    pub fn log_step(&mut self, s: &Step) -> io::Result<()> {
+        let mut w = W(Vec::new());
+        w.step(s);
+        self.put(K_STEP, &w.0)?;
+        self.file.sync_data()
+    }
+
+    /// Reflink-csere commit-pontja + flush (E3): ettől kezdve a `.jvnew` a dokumentum.
+    pub fn log_replace(&mut self, new_len: u64) -> io::Result<()> {
+        self.put(K_REPLACE, &new_len.to_le_bytes())?;
+        self.file.sync_data()
     }
 
     /// A napló csonkolása (egy visszavont szándék eltávolítása).
