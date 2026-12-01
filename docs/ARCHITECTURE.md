@@ -810,8 +810,11 @@ felső bittel kódol (`ContainerId`), mert az alap-Vec az indexelés alatt nő.
   - az **`e816abf`** (F5) build ugyanebben a munkamenetben 7 / 19 / 15 / 19 ms;
   - görgetés p95: 0,17–0,21 / 0,71–0,80 / 0,71–0,77 / 0,74–0,80 ms;
   - az index ideje és a WS (85–100 MiB index után, ~122–128 MiB csúcs) nem változott.
-- A §13-hoz képesti +4–7 ms a „megnyitás → első sorok”-ban az F5-ös commitból jön (akkor nem mértük
-  vissza); az okát még nem vizsgáltuk.
+- A §13-hoz képesti +4–7 ms a „megnyitás → első sorok”-ban az F5-ös commitból jött. Az oka (időbélyeges
+  nyomkövetéssel kimérve): az eszköztár „🔄” (majd az E1 „✏”) emojija az **első képkockán** rendszer-
+  emojifontot töltött be (`system_fonts`, hiányzó glif), ez 3–6 ms; a megnyitás maga (Source, formátum-
+  felismerés, sidecar-keresés, első index-delta) változatlan. Javítás: emoji nélküli eszköztár-feliratok.
+  Utána (két futás): **3–4 / 15 / 10–11 / 12–14 ms** — ismét a §13 szintjén.
 
 **Eltérések az E0-tervtől:**
 - 1 MiB fölötti vázlatot nem worker validál, hanem mentéskor szinkronban fut (16 MiB = 17 ms).

@@ -884,10 +884,12 @@ impl App {
             {
                 self.open(p);
             }
+            // Az eszköztárban nincs emoji: egy hiányzó glif az ELSŐ képkockán rendszer-emojifontot
+            // tölt be (system_fonts), ami 3–6 ms-mal késleltette az első sorokat (mérve, F5 óta).
             if ui
                 .add_enabled(
                     self.last_path.is_some(),
-                    egui::Button::new("🔄 Újratöltés"),
+                    egui::Button::new("Újratöltés"),
                 )
                 .on_hover_text("F5 — a fájl újraolvasása; a kinyitott ágak, a kijelölés és a pozíció megmarad")
                 .clicked()
@@ -924,7 +926,7 @@ impl App {
             }
             ui.separator();
             if ui
-                .add_enabled(has_doc, egui::Button::selectable(self.editing, "✏ Szerkesztés"))
+                .add_enabled(has_doc, egui::Button::selectable(self.editing, "Szerkesztés"))
                 .on_hover_text(
                     "Ctrl+E — szerkesztő mód. Enter / F2: szerkesztés, Insert: új elem utána, \
                      Shift+Insert: új elem a konténer elejére, Delete: törlés, Ctrl+Z / Ctrl+Y: \
