@@ -42,7 +42,7 @@ jsonviewer_rust/
 │  │  ├─ src/rows.rs          # virtualizált sor-modell (expand-fa), JSON Path
 │  │  ├─ src/search.rs        # párhuzamos memmem / aho-corasick
 │  │  ├─ src/source.rs        # Source: mmap (alap) + pread kis LRU lapcache-sel (12./13. F11)
-│  │  └─ src/edit/            # szerkesztés (15.): darablista, szerkezeti folt, sidecar, zár
+│  │  └─ src/edit/            # szerkesztés (15–16.): darablista, folt, sidecar, zár, helyben írás
 │  └─ jv-app/                 # eframe UI, bináris neve: jsonviewer
 ```
 
@@ -824,7 +824,110 @@ felső bittel kódol (`ContainerId`), mert az alap-Vec az indexelés alatt nő.
 - Overlay-checkpointokban lineáris a keresés (konténerenként ≤ span / C elem).
 
 **Ismert korlátok (E2-re):**
-- A Véglegesítés még nincs; a .json módosításához export kell.
+- A Véglegesítés még nincs; a .json módosításához export kell. *(E2-ben megoldva: 16. fejezet.)*
 - Az add buffer memóriában él (vázlatonként ≤ 16 MiB).
 - Undo-előzmény a sidecarban marad, amíg el nem vetik / vissza nem vonják. Tömörítés még nincs.
 - Unixon a zár csak tanácsadó jellegű lehetne; ott a jv-watch eltérés-jelzése és a sidecar-ujjlenyomat véd.
+
+
+## 16. E2: helyben írás a .json-ba (A és D osztály) undo-naplóval
+
+Kód: `jv-core/src/edit/inplace.rs` (terv, napló, írás, visszagörgetés, commit), `map.rs::materialize`,
+`sidecar.rs` (2-es formátum), `jv-app/src/editing.rs::commit_in_place`. A „Véglegesítés a .json-ba” gomb
+és a **Ctrl+S** (szerkesztő módban, kész indexnél) ugyanezt indítja.
+
+**Mi íródik helyben (osztályozás piszkos szakaszonként).** Szakasz = két egymást követő eredeti darab
+közti maximális nem-identitás futam: eredeti rés `[a, b)` → logikai tartalom `L`.
+
+| Eset | Feltétel | Fizikai írás |
+|---|---|---|
+| A / D-csere / D-törlés | `len(L) ≤ b − a` | `L` a rés elejére, a maradék `0x20`. Ha a rés után a sorban csak egy vessző és whitespace áll az LF-ig, a vessző `L` mögé költözik, a kitöltés az LF elé (`"x",␠␠␠\n`). Zárójel sosem mozdul. |
+| Fájlvég (D-append, utolsó NDJSON-sor törlése, fájlvégi csere) | `b` = fájlvég | `L` az `a`-ra, `set_len(a + len(L))` |
+| Marad a sidecarban | hosszabb lett középen | — (E3: whitespace-kölcsönzés / farok-eltolás); a jelentés JSON Path-szal mondja meg, mi maradt és miért |
+
+NDJSON-törlés középen: a rekord **és az LF-je** szóköz lesz (nincs üres sor), a szóközök a következő sor
+elejéhez tapadnak; egy későbbi törlés a sor eleji whitespace-t is viszi (különben csak-szóköz sor
+maradhatna). A szomszéd sor a kitöltéssel együtt legfeljebb 16 MiB. Egy véglegesítés pre-image-ei
+legfeljebb 64 MiB-ot tesznek ki; ami nem fér bele, a következő véglegesítéssel megy.
+
+**A commit lépései és a crash-védelem:**
+1. Terv; az érintett, 4 KiB-ra igazított blokkok pre-image-e és a post-image CRC-je **`Intent` rekordként a
+   sidecarba**, `FlushFileBuffers`. Csak ezután nyúlunk a .json-hoz.
+2. A leképezés leválasztása: a `Mmap` egy `jv-unmap` szálon szűnik meg (csökkenő fájlméretnél
+   megvárjuk — Windows leképezett fájlt nem csonkol, 1224). A saját írás alatt nincs élő mmap-szelet.
+3. **Írási jog rés nélkül:** a `BaseGuard` (csak olvasási jog, írási megosztás nélkül) saját magunkat is
+   kizárná, ezért elengedjük, és **azonnal** RW-handle-t nyitunk `FILE_SHARE_READ | FILE_SHARE_DELETE`
+   megosztással. Ha a résben idegen író nyitotta meg a fájlt, ez 32-vel elbukik; ha a résben valaki írt,
+   a hossz- és pre-image-ellenőrzés bukik. Mindkét esetben **nem írunk**, a szándék kikerül a naplóból,
+   a zár és a leképezés visszaáll (teszt: `foreign_writer_blocks_commit_without_writing`).
+4. Írás, hossz-igazítás, `FlushFileBuffers`; új ujjlenyomat.
+5. **Commit-pont:** a sidecar atomi cseréje (`.tmp` → flush → rename) a megmaradt függő állapot
+   pillanatképével (`Snapshot` rekord, új alapfájl-ujjlenyomattal) — vagy, ha nem maradt függő
+   módosítás, a sidecar törlése (a zár ekkor végleg elenged).
+6. Új leképezés a UI-szálon (a mód — mmap / pread — megmarad), a zár vissza (ha maradt függő).
+7. A változásfigyelő a commit idejére leválasztva, utána az új ujjlenyomattal figyel tovább: a saját
+   írás nem „külső változás” (teszt: `commit_writes_in_place_and_releases_the_lock`).
+
+Ha a folyamat a 4–5. lépés között hal meg, a sidecar a régi tranzakciókat és a szándékot tartalmazza.
+A következő megnyitás **a `Source` (és a leképezés) előtt** visszaírja a pre-image-eket (idempotens),
+levágja a szándékot, és — ha a tartalom (méret, azonosító, minták) a régi — frissíti a fejléc mtime-ját.
+A .json a régi, a módosítások a sidecarban: adat nem vész el (teszt: `crash_during_write_is_rolled_back_on_open`,
+fél blokknyi írás után 0., 1., 2. blokknál „összeomolva”).
+
+**A logikai nézet a commit után (újraindexelés nélkül).** A beírt régió eredeti darabbá olvad vissza (a
+kitöltéssel együtt: a logikai nézet bájtra a lemez), a régi Skeleton viszont még a régi tartalmat írja le:
+- `StructPatch.stale`: a felülírt eredeti tartományok — az ottani Skeleton-konténerek / -checkpointok
+  érvénytelenek (az `IndexView` halottnak veszi őket);
+- a beírt szakaszok tényei a `committed_*` vektorokba, overlay-jeik a `frozen`-be kerülnek (csak a
+  munkamenetben élnek); a Skeleton checkpointjaira `D_összes`, a függő extrákra / overlay-kre `D_függő`
+  hat. Átkerüléskor a bázisokat normalizáljuk, hogy a logikai ordinálisok ne változzanak;
+- a konténer-azonosító az alap-konténer **kezdőoffsetje** (`ContainerId::Base(u64)`, sidecar 2-es
+  formátum): a függő tények egy újranyitás (friss index) után is ugyanarra a konténerre mutatnak.
+  Befagyott overlay tény-kulcsa is a kezdőoffsetje — újranyitáskor ott lesz a natív nagy konténer;
+- egy befagyott overlay-en belüli újabb szerkesztés a konténert újraindexeli (függő overlay lesz,
+  a sidecarba is), különben újranyitáskor egy logikailag nagy konténer kicsinek látszana.
+
+**UI:** a narancs sávban aktív „Véglegesítés a .json-ba” (tooltipben az ok, ha épp nem lehet: indexelés,
+export, ütközés). Sikernél az állapotsor: „Mentve helyben: N szakasz, X B (Y ms, 0 GB másolás)”; ami a
+sidecarban maradt, azt a sáv második sora JSON Path-szal és okkal sorolja fel. Teljes véglegesítés után
+a sidecar törlődik, a zár feloldódik. A véglegesítés előtti lépések egyenként már nem vonhatók vissza (a
+napló pillanatképpé tömörül); a „Sidecar elvetése” a megmaradt függő módosításokat dobja el, a már
+beírtakat nem érinti.
+
+**Tesztek (E2):**
+- Fő orákulum-proptest kibővítve: véletlen szerkesztések **közben véletlen véglegesítésekkel**, JSON
+  (tömör / pretty) és NDJSON, mmap és pread. Minden véglegesítés után:
+  - a logikai tartalom értéke nem változott;
+  - a lemez érvényes JSON / NDJSON, teljes véglegesítésnél bájtra a logikai nézet;
+  - a munkamenetbeli navigáció (régi Skeleton + véglegesített tények) ≡ friss index;
+  - újranyitva (friss index + a sidecar pillanatképe) ugyanaz.
+- Célzott tesztek: vessző-áthelyezés az LF elé; NDJSON-törlés középen / az utolsó sor csonkolással /
+  fájlvégi hozzáfűzés; hosszabb érték a sidecarban marad, a többi beíródik; összeomlás írás közben →
+  visszagörgetés; idegen író → nem írunk; regressziók (két törlés ugyanott, halott overlay-checkpoint,
+  függő szerkesztés újranyitás után).
+- App: helyben írás mmap és pread módban, a fájlhossz változatlan, a zár feloldva, nincs külső-változás
+  jelzés, a mód megmarad, újra szerkeszthető; a növekedés JSON Path-szal jelentve, újranyitáskor a
+  sidecarból jön.
+
+**Mérés (release, Windows 11, meleg cache):**
+- Helyben mentés egy 1 GiB-os JSON-on (pread mód, egy rövidülő érték, a UI állapotsora szerint):
+  **8,3–10,8 ms**, a fájl hossza változatlan, 0 bájt másolás. Ez tartalmazza a napló flush-ét, az
+  írást, a `FlushFileBuffers`-t, az új ujjlenyomatot és a sidecar törlését. A kézi UI-próba (1 GiB-os
+  másolat) a sidecar eltűnését a `Ctrl+S` után ~2 ms-on belül látta.
+  - Mérési csapda: egy frissen másolt fájl lapjai még piszkosak a cache-ben, ilyenkor a commit
+    `FlushFileBuffers`-e az egész másolatot kiírja (másodpercek). Valódi használatban ez nem jellemző.
+- `benches/editmap.rs`, `children(…, 50)` mmap-en: 85 / 142 / 146 µs (identitás / 1 001 / 10 001 darab).
+  Az E1 értékei 82 / 122 / 131 µs voltak; a többletet a tartós konténer-azonosító és a felülírt-tartomány
+  ellenőrzés adja. Az 1 ms-os kritérium továbbra is bőven teljesül.
+- `measure.ps1` (két futás): első sorok 3–4 / 13–14 / 10–11 / 12–15 ms, görgetés p95 0,14–0,80 ms, WS a
+  §13–15 szintjén. Szerkesztés nélkül az E2 nem lassít.
+
+**Ismert korlátok / nincs benne (E3-ra és később):**
+- B és C osztály (hosszabb lett érték a fájl közepén): a sidecarban marad, a jelentés megnevezi.
+- Az opcionális NDJSON „törlés + új verzió a fájl végére” mód nincs megvalósítva (sorrendet változtat;
+  csak fájlonkénti explicit opt-inként lenne értelmes).
+- Egy véglegesítés után a megmaradt függő módosítások egyenként már nem vonhatók vissza (pillanatkép).
+- A memóriabeli Skeleton sorszám-táblája (`line_table`) a helyben írás után a hibák sorszámában egy-két
+  sorral eltérhet (LF-et blankoló NDJSON-törlés), a következő újranyitásig.
+- A NDJSON-törlésnél a következő sor elejére tapadó szóközök a sorra szigorúan szűrő eszközöknek
+  (`^{` regex) szokatlanok lehetnek; a JSON-parserek (Python, Node, serde) elfogadják.

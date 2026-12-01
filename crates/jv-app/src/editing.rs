@@ -8,12 +8,14 @@
 
 use crate::doc::OpenDoc;
 use jv_core::edit::guard::{BaseGuard, GuardError};
+use jv_core::edit::inplace::{self, Class, Lock};
 use jv_core::edit::map::RowSplice;
 use jv_core::edit::ops::{Op, Outcome};
 use jv_core::edit::sidecar::{self, Fingerprint, Header, SidecarWriter};
 use jv_core::nav::NodeRef;
 use std::fs::File;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 /// Megnyitáskor talált, de NEM alkalmazható sidecar (az alapfájl azóta megváltozott).
 #[derive(Clone, Debug)]
@@ -33,6 +35,56 @@ pub struct EditState {
     pub guard_error: Option<String>,
     /// Megnyitáskor a sidecarból visszaállított módosítások száma (és a csonkolt farok).
     pub loaded: Option<(usize, bool)>,
+    /// Az aktív sidecar fejléce (az alapfájl ujjlenyomatával) — a véglegesítéshez.
+    header: Option<Header>,
+    /// Megnyitáskor egy megszakadt véglegesítés visszagörgetése történt (üzenet).
+    pub recovered: Option<String>,
+}
+
+/// Egy helyben véglegesítés összefoglalója (E2).
+#[derive(Clone, Debug, Default)]
+pub struct CommitSummary {
+    pub written: usize,
+    pub bytes: u64,
+    pub ms: f64,
+    /// A sidecarban maradt szakaszok: (JSON Path, ok).
+    pub remaining: Vec<(String, String)>,
+}
+
+/// Megnyitáskor, MÉG a `Source` (és a leképezés) előtt: ha a sidecar egy félbeszakadt helyben
+/// írás szándékával végződik, a .json visszagörgetése a pre-image-ekből (E2).
+pub(crate) fn recover_before_open(path: &Path) -> Option<String> {
+    let quick = File::open(path).and_then(|f| Fingerprint::quick(&f)).ok()?;
+    let side = sidecar::find(path, &quick)?;
+    match inplace::recover_interrupted(path, &side) {
+        Ok(m) => m,
+        Err(e) => Some(format!(
+            "Egy megszakadt véglegesítés helyreállítása nem sikerült ({e}) — a sidecar a helyén maradt."
+        )),
+    }
+}
+
+/// A `BaseGuard` a véglegesítés idejére: elengedés közvetlenül az írási megnyitás előtt,
+/// visszavétel utána (ha maradt függő módosítás).
+struct GuardLock<'a> {
+    guard: &'a mut Option<BaseGuard>,
+    error: &'a mut Option<String>,
+    path: &'a Path,
+}
+
+impl Lock for GuardLock<'_> {
+    fn release(&mut self) {
+        *self.guard = None;
+    }
+    fn acquire(&mut self) {
+        match BaseGuard::acquire(self.path) {
+            Ok(g) => {
+                *self.guard = Some(g);
+                *self.error = None;
+            }
+            Err(e) => *self.error = Some(e.to_string()),
+        }
+    }
 }
 
 impl Drop for EditState {
@@ -128,6 +180,7 @@ impl OpenDoc {
             return;
         }
         let add_logged = self.src.map.add.len() as u64;
+        self.edit.header = Some(loaded.header.clone());
         match SidecarWriter::resume(&path, sidecar::end_of(&loaded, n), add_logged) {
             Ok(w) => self.edit.writer = Some(w),
             Err(e) => {
@@ -161,6 +214,7 @@ impl OpenDoc {
         let w = sidecar::create_for(&self.path, &header)
             .map_err(|e| format!("a sidecar nem hozható létre: {e}"))?;
         self.edit.writer = Some(w);
+        self.edit.header = Some(header);
         self.acquire_guard();
         Ok(())
     }
@@ -170,6 +224,7 @@ impl OpenDoc {
         if let Some(w) = self.edit.writer.take() {
             let _ = w.delete();
         }
+        self.edit.header = None;
         self.edit.guard = None;
         self.edit.guard_error = None;
     }
@@ -293,6 +348,103 @@ impl OpenDoc {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub fn mode_for_test(&self) -> jv_core::source::Mode {
+        self.src.mode()
+    }
+
+    /// Miért nem véglegesíthető most helyben (`None`: mehet).
+    pub fn commit_blocker(&self) -> Option<&'static str> {
+        if let Some(b) = self.edit_blocker() {
+            return Some(b);
+        }
+        if self.src.map.pending() == 0 {
+            return Some("nincs nem véglegesített módosítás");
+        }
+        if self.indexing() || !self.skel.complete {
+            return Some("az indexelés még fut — utána lehet a .json-ba írni");
+        }
+        if self.edit.header.is_none() {
+            return Some("nincs aktív sidecar");
+        }
+        None
+    }
+
+    /// E2: a helyben írható (A / D osztályú) szakaszok beírása a .json-ba, undo-naplóval.
+    /// A hosszabb lett szakaszok a sidecarban maradnak (E3); ezeket JSON Path-szal jelentjük.
+    pub fn commit_in_place(&mut self) -> Result<CommitSummary, String> {
+        if let Some(b) = self.commit_blocker() {
+            return Err(b.into());
+        }
+        let header = self.edit.header.clone().ok_or("nincs aktív sidecar")?;
+        // A maradó szakaszok helye emberi nyelven (még a véglegesítés előtti koordinátákban).
+        let plan = inplace::plan(&self.src, self.cfg.format);
+        let doc = self.doc();
+        let labels: Vec<(u64, String)> = plan
+            .spans
+            .iter()
+            .filter(|s| matches!(s.class, Class::Remains(_)))
+            .map(|s| {
+                let at = doc.locate(s.ls);
+                let path = if at.is_empty() {
+                    "$".to_owned()
+                } else {
+                    doc.json_path(&at)
+                };
+                (s.ls, path)
+            })
+            .collect();
+        let t = Instant::now();
+        let mut lock = GuardLock {
+            guard: &mut self.edit.guard,
+            error: &mut self.edit.guard_error,
+            path: &self.path,
+        };
+        let rep = inplace::commit(
+            &mut self.src,
+            &self.path,
+            &mut self.edit.writer,
+            &header,
+            &mut lock,
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+        let ms = t.elapsed().as_secs_f64() * 1000.0;
+        // A saját írás új ujjlenyomata: a változásfigyelő ehhez hasonlít (nincs „külső változás”).
+        if let Ok(s) = crate::watch::FileStamp::of(&self.path) {
+            self.stamp = s;
+        }
+        self.edit.base = None;
+        self.edit.header = self
+            .edit
+            .writer
+            .as_ref()
+            .and_then(|w| sidecar::read(w.path()).ok().flatten())
+            .map(|l| l.header);
+        if !rep.pending_left {
+            self.edit.guard = None;
+            self.edit.guard_error = None;
+            self.edit.loaded = None;
+        }
+        self.after_edit(None);
+        Ok(CommitSummary {
+            written: rep.written,
+            bytes: rep.bytes,
+            ms,
+            remaining: rep
+                .remaining
+                .iter()
+                .map(|(ls, why)| {
+                    let path = labels
+                        .iter()
+                        .find(|(l, _)| l == ls)
+                        .map_or_else(|| "$".to_owned(), |(_, p)| p.clone());
+                    (path, why.clone())
+                })
+                .collect(),
+        })
+    }
+
     /// Szerkeszthető-e most egy érték (az indexelés nem fogja, nincs feloldatlan ütközés).
     pub fn edit_blocker(&self) -> Option<&'static str> {
         if self.edit.conflict.is_some() {
@@ -310,6 +462,10 @@ impl OpenDoc {
 pub fn export_cli(file: &std::path::Path, out: &std::ffi::OsStr) -> Result<u64, String> {
     use jv_core::edit::EditedSource;
     use jv_core::source::{Mode, Source};
+    // Egy megszakadt véglegesítés helyreállítása, mint a GUI-megnyitásnál.
+    if let Some(msg) = recover_before_open(file) {
+        eprintln!("{msg}");
+    }
     let base = Source::open(file, Mode::Pread).map_err(|e| e.to_string())?;
     let mut src = EditedSource::new(base);
     let fp = Fingerprint::of(&File::open(file).map_err(|e| e.to_string())?)
@@ -556,6 +712,140 @@ mod tests {
         d.discard_sidecar().unwrap();
         drop(d);
         let _ = std::fs::remove_file(&out);
+        let _ = std::fs::remove_file(&p);
+    }
+}
+
+#[cfg(test)]
+mod e2_tests {
+    use super::*;
+    use crate::watch::{FileState, compare};
+    use jv_core::edit::ops::Op;
+    use jv_core::source::Mode;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    fn dir() -> PathBuf {
+        let d = std::env::temp_dir().join(format!("jv-app-e2-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn open(p: &Path, mode: Mode) -> OpenDoc {
+        let mut d = OpenDoc::open(p, mode, Arc::new(|| {})).unwrap();
+        let t = Instant::now();
+        while d.indexing() && t.elapsed() < Duration::from_secs(10) {
+            d.pump();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        d
+    }
+
+    fn users(n: usize) -> String {
+        let mut s = String::from("{\n  \"meta\": {\"v\": 1},\n  \"users\": [\n");
+        for i in 0..n {
+            if i > 0 {
+                s.push_str(",\n");
+            }
+            s.push_str(&format!(
+                "    {{\"id\": {i}, \"email\": \"u{i}@pelda.hu\"}}"
+            ));
+        }
+        s.push_str("\n  ]\n}\n");
+        s
+    }
+
+    fn text_at(d: &OpenDoc, path: &[u64]) -> String {
+        let info = d.info_at(path).unwrap();
+        d.value_text(&info, 1 << 20).unwrap()
+    }
+
+    #[test]
+    fn commit_writes_in_place_and_releases_the_lock() {
+        for mode in [Mode::Mmap, Mode::Pread] {
+            let p = dir().join(format!("commit-{mode:?}.json"));
+            let original = users(20_000);
+            std::fs::write(&p, &original).unwrap();
+            let _ = std::fs::remove_file(sidecar::beside(&p));
+            let mut d = open(&p, mode);
+            d.commit(&Op::Replace {
+                path: vec![0, 1, 7, 1],
+                value: "\"r@x.hu\"".into(),
+            })
+            .unwrap();
+            d.commit(&Op::Delete {
+                path: vec![0, 1, 100],
+            })
+            .unwrap();
+            assert!(d.commit_blocker().is_none());
+            let s = d.commit_in_place().unwrap();
+            assert_eq!((s.written, s.remaining.len()), (2, 0));
+            // A lemezen: érvényes JSON, a fájl hossza nem változott, a tartalom a logikai nézet.
+            let disk = std::fs::read(&p).unwrap();
+            assert_eq!(disk.len(), original.len());
+            let v: serde_json::Value = serde_json::from_slice(&disk).unwrap();
+            assert_eq!(v["users"][7]["email"], "r@x.hu");
+            assert_eq!(v["users"][100]["id"], 101);
+            assert_eq!(v["users"].as_array().map(Vec::len), Some(19_999));
+            // Nincs több függő módosítás: sidecar törölve, zár feloldva, nincs „külső változás”.
+            assert!(!sidecar::beside(&p).exists());
+            assert!(!d.edit.locked() && d.src.map.pending() == 0);
+            assert_eq!(compare(&p, &d.stamp), FileState::Unchanged);
+            assert!(std::fs::OpenOptions::new().write(true).open(&p).is_ok());
+            // Munkameneten belül a navigáció a régi Skeletonnal is helyes.
+            assert_eq!(text_at(&d, &[0, 1, 7, 1]), "r@x.hu");
+            assert_eq!(text_at(&d, &[0, 1, 100, 0]), "101");
+            assert_eq!(d.mode_for_test(), mode, "a mód megmarad (remap / pread)");
+            // Újra szerkeszthető és véglegesíthető.
+            d.commit(&Op::Replace {
+                path: vec![0, 1, 0, 1],
+                value: "\"z\"".into(),
+            })
+            .unwrap();
+            d.commit_in_place().unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+            assert_eq!(v["users"][0]["email"], "z");
+            drop(d);
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+
+    #[test]
+    fn growth_stays_in_sidecar_and_is_reported_by_path() {
+        let p = dir().join("grow.json");
+        std::fs::write(&p, users(50)).unwrap();
+        let _ = std::fs::remove_file(sidecar::beside(&p));
+        let mut d = open(&p, Mode::Pread);
+        d.commit(&Op::Replace {
+            path: vec![0, 1, 3, 1],
+            value: "\"sokkal-hosszabb-cim@pelda.hu\"".into(),
+        })
+        .unwrap();
+        d.commit(&Op::Replace {
+            path: vec![0, 1, 9, 1],
+            value: "\"r\"".into(),
+        })
+        .unwrap();
+        let s = d.commit_in_place().unwrap();
+        assert_eq!(s.written, 1);
+        assert_eq!(s.remaining.len(), 1);
+        assert_eq!(s.remaining[0].0, "$.users[3].email");
+        assert!(sidecar::beside(&p).is_file() && d.edit.locked());
+        assert_eq!(d.src.map.pending(), 1);
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        assert_eq!(v["users"][9]["email"], "r");
+        assert_eq!(
+            v["users"][3]["email"], "u3@pelda.hu",
+            "a hosszabb még nincs a .json-ban"
+        );
+        drop(d);
+        // Újranyitva: a maradék a sidecarból jön, a beírt rész a .json-ból.
+        let d = open(&p, Mode::Mmap);
+        assert_eq!(d.edit.loaded.map(|l| l.0), Some(1));
+        assert_eq!(text_at(&d, &[0, 1, 3, 1]), "sokkal-hosszabb-cim@pelda.hu");
+        assert_eq!(text_at(&d, &[0, 1, 9, 1]), "r");
+        drop(d);
+        let _ = std::fs::remove_file(sidecar::beside(&p));
         let _ = std::fs::remove_file(&p);
     }
 }

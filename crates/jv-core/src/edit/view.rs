@@ -86,6 +86,28 @@ impl<'a> IndexView<'a> {
         }
     }
 
+    /// `NodeRef::Big` kód → tartós konténer-azonosító (az alap-konténer a kezdőoffsetjével).
+    pub fn id_of(&self, idx: u32) -> Option<ContainerId> {
+        if let Some(id) = ContainerId::overlay_of(idx) {
+            return Some(match (id, self.map) {
+                (ContainerId::Frozen(k), Some(m)) => m.patch.frozen_key(k),
+                _ => id,
+            });
+        }
+        if idx == 0 {
+            return Some(ContainerId::Root);
+        }
+        self.skel.container(idx).map(|c| ContainerId::Base(c.start))
+    }
+
+    /// Él-e (a memóriabeli Skeleton szerint érvényes-e) egy eredeti offseten kezdődő bejegyzés.
+    fn skel_live(m: &EditMap, o: u64) -> Option<u64> {
+        if m.patch.is_stale(o) {
+            return None;
+        }
+        m.pieces.logical(Anchor::Orig(o))
+    }
+
     pub fn container(&self, idx: u32) -> Option<CView> {
         let Some(m) = self.map else {
             let c = self.skel.container(idx)?;
@@ -96,13 +118,12 @@ impl<'a> IndexView<'a> {
                 kind: c.kind,
             });
         };
-        let id = ContainerId::decode(idx);
-        let total = m.patch.total(id);
-        match id {
-            ContainerId::Base(i) => {
-                let c = self.skel.container(i)?;
-                let child_count = add_count(c.child_count, total);
-                if i == 0 {
+        let id = self.id_of(idx)?;
+        match ContainerId::overlay_of(idx).unwrap_or(id) {
+            ContainerId::Root | ContainerId::Base(_) => {
+                let c = self.skel.container(idx)?;
+                let child_count = add_count(c.child_count, m.patch.total_all(id));
+                if id == ContainerId::Root {
                     let end = if c.is_open() { OPEN_END } else { m.len() };
                     return Some(CView {
                         start: 0,
@@ -111,7 +132,7 @@ impl<'a> IndexView<'a> {
                         kind: c.kind,
                     });
                 }
-                let start = m.pieces.logical(Anchor::Orig(c.start))?;
+                let start = Self::skel_live(m, c.start)?;
                 let end = if c.is_open() {
                     OPEN_END
                 } else {
@@ -124,12 +145,14 @@ impl<'a> IndexView<'a> {
                     kind: c.kind,
                 })
             }
-            ContainerId::Overlay(k) => {
-                let o = m.patch.overlays.get(k as usize)?;
+            _ => {
+                let obj = ContainerId::overlay_of(idx)?;
+                let frozen = matches!(obj, ContainerId::Frozen(_));
+                let o = m.patch.overlay(obj)?;
                 Some(CView {
                     start: m.pieces.logical(o.start)?,
                     end: m.pieces.logical(o.last)? + 1,
-                    child_count: add_count(o.child_count, total),
+                    child_count: add_count(o.child_count, m.patch.total_overlay(id, frozen)),
                     kind: o.kind,
                 })
             }
@@ -141,11 +164,11 @@ impl<'a> IndexView<'a> {
         let Some(m) = self.map else {
             return self.skel.big_at(l);
         };
-        if let Some(k) = m.patch.overlay_at(l) {
-            return Some(ContainerId::Overlay(k).encode());
+        if let Some(id) = m.patch.overlay_at(l) {
+            return id.overlay_code();
         }
         match m.pieces.anchor(l) {
-            Anchor::Orig(o) => self.skel.big_at(o),
+            Anchor::Orig(o) if !m.patch.is_stale(o) => self.skel.big_at(o),
             _ => None,
         }
     }
@@ -172,11 +195,11 @@ impl<'a> IndexView<'a> {
         // (több törlés ugyanott ne tegye a halott kulcsát az előző élőé alá — monotonitás).
         let key = |ck: &Checkpoint| {
             let b = i64::try_from(ck.ordinal).unwrap_or(i64::MAX);
-            match m.pieces.logical(Anchor::Orig(ck.offset)) {
-                Some(p) => (p, b + m.patch.d(id, p)),
+            match Self::skel_live(m, ck.offset) {
+                Some(p) => (p, b + m.patch.d_all(id, p)),
                 None => {
                     let p = m.pieces.logical_floor_orig(ck.offset);
-                    (p, b + m.patch.d_strict(id, p))
+                    (p, b + m.patch.d_all_strict(id, p))
                 }
             }
         };
@@ -187,27 +210,29 @@ impl<'a> IndexView<'a> {
         let lo = j.saturating_sub(MAX_DEAD_STEPS);
         (lo..j).rev().find_map(|i| {
             let ck = cks.get(i)?;
-            let p = m.pieces.logical(Anchor::Orig(ck.offset))?;
+            let p = Self::skel_live(m, ck.offset)?;
             Some((p, u64::try_from(key(ck).1).unwrap_or(0)))
         })
     }
 
     fn lookup(&self, idx: u32, below: impl Fn(u64, i64) -> bool + Copy) -> Option<(u64, u64)> {
         let m = self.map?;
-        let id = ContainerId::decode(idx);
+        let id = self.id_of(idx)?;
         let c = self.container(idx)?;
-        let base = match id {
-            ContainerId::Base(i) => {
-                let bc: &BigContainer = self.skel.container(i)?;
+        let base = match ContainerId::overlay_of(idx) {
+            None => {
+                let bc: &BigContainer = self.skel.container(idx)?;
                 self.base_search(m, id, &bc.checkpoints, below)
             }
-            ContainerId::Overlay(k) => {
-                let o = m.patch.overlays.get(k as usize)?;
+            Some(obj) => {
+                let frozen = matches!(obj, ContainerId::Frozen(_));
+                let o = m.patch.overlay(obj)?;
                 o.checkpoints
                     .iter()
                     .filter_map(|&(a, ord)| {
                         let p = m.pieces.logical(a)?;
-                        let lo = i64::try_from(ord).unwrap_or(i64::MAX) + m.patch.d(id, p);
+                        let lo = i64::try_from(ord).unwrap_or(i64::MAX)
+                            + m.patch.d_overlay(id, frozen, p);
                         below(p, lo).then_some((p, u64::try_from(lo).unwrap_or(0)))
                     })
                     .last()
@@ -291,6 +316,16 @@ impl EditedSource {
             base,
             map: EditMap::new(n),
         }
+    }
+
+    /// A fizikai forrás leválasztása (helyére üres kerül) — E2: a saját írás idejére.
+    pub fn detach_base(&mut self) -> Source {
+        std::mem::replace(&mut self.base, Source::empty())
+    }
+
+    /// Új fizikai forrás (újranyitás / remap a saját írás után).
+    pub fn set_base(&mut self, base: Source) {
+        self.base = base;
     }
 
     pub fn index<'a>(&'a self, skel: &'a Skeleton) -> IndexView<'a> {

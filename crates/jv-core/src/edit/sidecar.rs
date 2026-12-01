@@ -5,7 +5,8 @@
 //! Elrendezés: két 4 KiB-os fejléc-slot (A/B; a nagyobb `seq`-ű érvényes számít), a rekordok a
 //! 8192. bájttól: `[u32 len][u8 kind][payload][u32 crc32(kind ‖ payload)]`.
 
-use super::map::{EditMap, RowSplice, Txn};
+use super::inplace::{Block, Intent};
+use super::map::{EditMap, RowSplice, Snapshot, Txn};
 use super::patch::{ChildDelta, ContainerId, ExtraCheckpoint, OverlayContainer};
 use super::pieces::{Anchor, Buf, Piece};
 use crate::config::Format;
@@ -16,7 +17,9 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 pub const MAGIC: [u8; 8] = *b"JVEDIT\0\x1A";
-pub const VERSION: u16 = 1;
+/// 2: a konténer-azonosító az alap-konténer kezdőoffsetje (E2) — az 1-es (E1) sidecar indexet
+/// tárolt, ami egy helyben írás utáni újraindexelést nem élne túl.
+pub const VERSION: u16 = 2;
 const SLOT: usize = 4096;
 const RECORDS_AT: u64 = 2 * SLOT as u64;
 pub const SAMPLES: usize = 64;
@@ -28,6 +31,8 @@ const K_ADD: u8 = 1;
 const K_TXN: u8 = 2;
 const K_UNDO: u8 = 3;
 const K_REDO: u8 = 4;
+const K_SNAPSHOT: u8 = 5;
+const K_INTENT: u8 = 10;
 
 /// Az alapfájl azonosítója: méret + mtime + kötet/fájl-azonosító + 64 tartalmi minta CRC-je.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -273,7 +278,58 @@ impl W {
         }
     }
     fn cid(&mut self, c: ContainerId) {
-        self.u32(c.encode());
+        let (t, v) = match c {
+            ContainerId::Root => (0, 0),
+            ContainerId::Base(o) => (1, o),
+            ContainerId::Overlay(k) => (2, u64::from(k)),
+            // Véglegesített overlay sosem kerül a sidecarba (csak a munkamenetben él).
+            ContainerId::Frozen(k) => (3, u64::from(k)),
+        };
+        self.u8(t);
+        self.u64(v);
+    }
+    fn overlay(&mut self, o: &OverlayContainer) {
+        self.anchor(o.start);
+        self.anchor(o.last);
+        self.u8(match o.kind {
+            ContainerKind::Object => 0,
+            ContainerKind::Array => 1,
+            ContainerKind::Root => 2,
+        });
+        self.u64(o.child_count);
+        self.u64(o.checkpoints.len() as u64);
+        for (a, ord) in &o.checkpoints {
+            self.anchor(*a);
+            self.u64(*ord);
+        }
+    }
+    fn snapshot(&mut self, s: &Snapshot) {
+        self.u64(s.base_len);
+        self.pieces(&s.pieces);
+        self.u64(s.deltas.len() as u64);
+        for d in &s.deltas {
+            self.delta(d);
+        }
+        self.u64(s.extras.len() as u64);
+        for e in &s.extras {
+            self.extra(e);
+        }
+        self.u64(s.overlays.len() as u64);
+        for o in &s.overlays {
+            self.overlay(o);
+        }
+        self.u64(s.baseline);
+    }
+    fn intent(&mut self, i: &Intent) {
+        self.u64(i.id);
+        self.u64(i.len_before);
+        self.u64(i.len_after);
+        self.u64(i.blocks.len() as u64);
+        for b in &i.blocks {
+            self.u64(b.off);
+            self.bytes(&b.pre);
+            self.u32(b.post_crc);
+        }
     }
     fn delta(&mut self, d: &ChildDelta) {
         self.cid(d.container);
@@ -318,19 +374,7 @@ impl W {
         }
         self.u64(t.overlays.len() as u64);
         for o in &t.overlays {
-            self.anchor(o.start);
-            self.anchor(o.last);
-            self.u8(match o.kind {
-                ContainerKind::Object => 0,
-                ContainerKind::Array => 1,
-                ContainerKind::Root => 2,
-            });
-            self.u64(o.child_count);
-            self.u64(o.checkpoints.len() as u64);
-            for (a, ord) in &o.checkpoints {
-                self.anchor(*a);
-                self.u64(*ord);
-            }
+            self.overlay(o);
         }
         self.path(&t.rows.parent);
         self.u64(t.rows.at);
@@ -409,7 +453,56 @@ impl R<'_> {
         Some(v)
     }
     fn cid(&mut self) -> Option<ContainerId> {
-        Some(ContainerId::decode(self.u32()?))
+        let t = self.u8()?;
+        let v = self.u64()?;
+        match t {
+            0 => Some(ContainerId::Root),
+            1 => Some(ContainerId::Base(v)),
+            2 => Some(ContainerId::Overlay(u32::try_from(v).ok()?)),
+            _ => None,
+        }
+    }
+    fn overlay(&mut self) -> Option<OverlayContainer> {
+        let start = self.anchor()?;
+        let last = self.anchor()?;
+        let kind = match self.u8()? {
+            0 => ContainerKind::Object,
+            1 => ContainerKind::Array,
+            _ => ContainerKind::Root,
+        };
+        let child_count = self.u64()?;
+        let checkpoints = self.vec(|r| Some((r.anchor()?, r.u64()?)))?;
+        Some(OverlayContainer {
+            start,
+            last,
+            kind,
+            child_count,
+            checkpoints,
+        })
+    }
+    fn snapshot(&mut self) -> Option<Snapshot> {
+        Some(Snapshot {
+            base_len: self.u64()?,
+            pieces: self.vec(|r| r.piece())?,
+            deltas: self.vec(|r| r.delta())?,
+            extras: self.vec(|r| r.extra())?,
+            overlays: self.vec(|r| r.overlay())?,
+            baseline: self.u64()?,
+        })
+    }
+    fn intent(&mut self) -> Option<Intent> {
+        Some(Intent {
+            id: self.u64()?,
+            len_before: self.u64()?,
+            len_after: self.u64()?,
+            blocks: self.vec(|r| {
+                Some(Block {
+                    off: r.u64()?,
+                    pre: r.bytes()?,
+                    post_crc: r.u32()?,
+                })
+            })?,
+        })
     }
     fn delta(&mut self) -> Option<ChildDelta> {
         Some(ChildDelta {
@@ -438,24 +531,7 @@ impl R<'_> {
         let extras_removed = self.vec(|r| Some((r.u32()?, r.extra()?)))?;
         let deltas = self.vec(|r| r.delta())?;
         let extras = self.vec(|r| r.extra())?;
-        let overlays = self.vec(|r| {
-            let start = r.anchor()?;
-            let last = r.anchor()?;
-            let kind = match r.u8()? {
-                0 => ContainerKind::Object,
-                1 => ContainerKind::Array,
-                _ => ContainerKind::Root,
-            };
-            let child_count = r.u64()?;
-            let checkpoints = r.vec(|r| Some((r.anchor()?, r.u64()?)))?;
-            Some(OverlayContainer {
-                start,
-                last,
-                kind,
-                child_count,
-                checkpoints,
-            })
-        })?;
+        let overlays = self.vec(|r| r.overlay())?;
         let parent = self.path()?;
         let rat = self.u64()?;
         let rremoved = self.u64()?;
@@ -472,6 +548,9 @@ impl R<'_> {
             inserted,
             reanchored,
             extras_removed,
+            // A véglegesített tények csak a munkamenetben élnek: újrajátszáskor nincsenek.
+            committed_reanchored: Vec::new(),
+            committed_extras_removed: Vec::new(),
             deltas,
             extras,
             overlays,
@@ -489,10 +568,17 @@ impl R<'_> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Record {
-    Add { off: u64, bytes: Vec<u8> },
+    Add {
+        off: u64,
+        bytes: Vec<u8>,
+    },
     Txn(Box<Txn>),
     Undo(u64),
     Redo(u64),
+    /// Véglegesítés után megmaradt függő állapot (E2).
+    Snapshot(Box<Snapshot>),
+    /// Helyben írás szándéka a pre-image-ekkel (E2). Csak félbeszakadt írás után marad itt.
+    Intent(Box<Intent>),
 }
 
 fn encode_record(kind: u8, payload: &[u8]) -> Vec<u8> {
@@ -521,6 +607,8 @@ fn decode_record(kind: u8, p: &[u8]) -> Option<Record> {
         K_TXN => Record::Txn(Box::new(r.txn()?)),
         K_UNDO => Record::Undo(r.u64()?),
         K_REDO => Record::Redo(r.u64()?),
+        K_SNAPSHOT => Record::Snapshot(Box::new(r.snapshot()?)),
+        K_INTENT => Record::Intent(Box::new(r.intent()?)),
         _ => return None,
     };
     (r.i == p.len()).then_some(rec)
@@ -628,6 +716,10 @@ pub fn replay(map: &mut EditMap, records: &[Record]) -> (usize, Option<String>) 
                 Some(t) if t.seq == *seq => Ok(()),
                 _ => Err(format!("a redo ({seq}) nem illeszkedik")),
             },
+            Record::Snapshot(s) => map.load_snapshot(s),
+            Record::Intent(_) => {
+                Err("félbeszakadt helyben írás — előbb helyre kell állítani".into())
+            }
         };
         if let Err(e) = res {
             return (n, Some(e));
@@ -718,6 +810,61 @@ impl SidecarWriter {
 
     pub fn log_redo(&mut self, seq: u64) -> io::Result<()> {
         self.put(K_REDO, &seq.to_le_bytes())
+    }
+
+    /// Helyben írás szándéka + flush. Visszaadja a rekord ELEJÉT (megszakításkor itt csonkolunk).
+    pub fn log_intent(&mut self, i: &Intent) -> io::Result<u64> {
+        let at = self.file.stream_position()?;
+        let mut w = W(Vec::new());
+        w.intent(i);
+        self.put(K_INTENT, &w.0)?;
+        self.file.sync_data()?;
+        Ok(at)
+    }
+
+    /// A napló csonkolása (egy visszavont szándék eltávolítása).
+    pub fn truncate_to(&mut self, end: u64) -> io::Result<()> {
+        self.file.set_len(end)?;
+        self.file.seek(SeekFrom::Start(end))?;
+        self.file.sync_data()
+    }
+
+    /// Új fejléc a MÁSIK slotba (a régi épen marad, amíg az új nem tartós).
+    pub fn update_header(&mut self, header: &Header) -> io::Result<()> {
+        let end = self.file.stream_position()?;
+        let slot = (header.seq % 2) * SLOT as u64;
+        self.file.seek(SeekFrom::Start(slot))?;
+        self.file.write_all(&header.encode())?;
+        self.file.sync_data()?;
+        self.file.seek(SeekFrom::Start(end))?;
+        Ok(())
+    }
+
+    /// Atomi csere: új sidecar (fejléc + teljes add buffer + pillanatkép) `.tmp`-be, flush,
+    /// majd átnevezés a régire. Ez a helyben írás commit-pontja: előtte összeomlás esetén a
+    /// régi napló (benne a szándékkal) marad érvényben.
+    pub fn replace(path: &Path, header: &Header, add: &[u8], snap: &Snapshot) -> io::Result<Self> {
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
+        let mut w = Self::create(&tmp, header)?;
+        if !add.is_empty() {
+            let mut a = W(Vec::with_capacity(add.len() + 16));
+            a.u64(0);
+            a.bytes(add);
+            w.put(K_ADD, &a.0)?;
+        }
+        let mut s = W(Vec::new());
+        s.snapshot(snap);
+        w.put(K_SNAPSHOT, &s.0)?;
+        w.file.sync_all()?;
+        let end = w.file.stream_position()?;
+        drop(w);
+        std::fs::rename(&tmp, path)?;
+        sync_dir(path);
+        let mut w = Self::resume(path, end, add.len() as u64)?;
+        w.path = path.to_path_buf();
+        Ok(w)
     }
 
     /// Tartóssági pont (`FlushFileBuffers` / `fsync`).

@@ -119,6 +119,24 @@ impl PieceTable {
         self.base_len
     }
 
+    /// Darablistából (sidecar-pillanatkép); a hívó ellenőrzi a határokat.
+    pub fn from_pieces(base_len: u64, pieces: &[Piece]) -> Self {
+        let mut t = Self {
+            pieces: merged(pieces.iter().copied()),
+            lstart: Vec::new(),
+            orig_ix: Vec::new(),
+            add_ix: Vec::new(),
+            base_len,
+        };
+        t.rebuild();
+        t
+    }
+
+    /// Az alapfájl új hossza (E2: helyben hozzáfűzés / csonkolás a fájl végén).
+    pub fn set_base_len(&mut self, n: u64) {
+        self.base_len = n;
+    }
+
     /// Nincs szerkesztés: a logikai dokumentum bájtra azonos az eredetivel.
     pub fn is_identity(&self) -> bool {
         match self.pieces.as_slice() {

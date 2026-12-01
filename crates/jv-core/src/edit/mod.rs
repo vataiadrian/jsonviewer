@@ -3,6 +3,7 @@
 //! Lásd `docs/EDITING-PLAN.md` és `docs/ARCHITECTURE.md` 15. fejezet.
 
 pub mod guard;
+pub mod inplace;
 pub mod map;
 pub mod ops;
 pub mod patch;
@@ -12,8 +13,8 @@ pub mod sidecar;
 pub mod validate;
 pub mod view;
 
-pub use map::{EditMap, Facts, RowSplice, Txn};
-pub use patch::{ContainerId, OVERLAY_BIT, OverlayContainer, StructPatch};
+pub use map::{EditMap, Facts, RowSplice, Snapshot, SpanRange, Txn, Written};
+pub use patch::{ContainerId, FROZEN_BIT, OVERLAY_BIT, OverlayContainer, StructPatch};
 pub use pieces::{Anchor, Buf, Piece, PieceTable};
 pub use view::{CView, EditedSource, IndexView};
 

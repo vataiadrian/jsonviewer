@@ -131,6 +131,37 @@ fn ws_before(doc: &D<'_>, start: u64) -> Vec<u8> {
     }
 }
 
+/// Az NDJSON-sor eleje: a `start` előtti szóköz / tab / CR futam kezdete, ha egy `\n` (vagy a
+/// fájl eleje) előzi meg; különben maga a `start`. Legfeljebb `NDJSON_LINE_CAP`-ig néz vissza.
+fn line_start(doc: &D<'_>, start: u64) -> u64 {
+    const STEP: u64 = 64 * 1024;
+    let mut pos = start;
+    loop {
+        let from = pos.saturating_sub(STEP);
+        let raw = doc.src.read_range(from, pos);
+        let n = raw
+            .iter()
+            .rev()
+            .take_while(|b| matches!(b, b' ' | b'\t' | b'\r'))
+            .count() as u64;
+        pos -= n;
+        let all_ws = n == raw.len() as u64;
+        if !all_ws || from == 0 {
+            break;
+        }
+        if start - pos > crate::edit::inplace::NDJSON_LINE_CAP {
+            return start;
+        }
+    }
+    let before = pos
+        .checked_sub(1)
+        .map(|i| doc.src.read_range(i, pos).first().copied());
+    match before {
+        None | Some(Some(b'\n')) => pos,
+        _ => start,
+    }
+}
+
 /// Egy tag kulcsa és értéke közti elválasztó (`:`, `: ` …) — a meglévő stílus másolása.
 fn key_sep(doc: &D<'_>, c: &ChildInfo) -> Vec<u8> {
     let Some(k) = c.key else { return b":".to_vec() };
@@ -161,7 +192,14 @@ fn parent_of(doc: &D<'_>, path: &[u64]) -> Result<Parent, String> {
     let chain = doc.resolve(path).ok_or("a cél nem található")?;
     let mut smalls = Vec::new();
     for c in chain.iter().rev() {
-        if c.big.is_some() {
+        // Egy véglegesítéskor befagyott overlay csak a munkamenetben él (a sidecarba nem kerül):
+        // a benne történő új szerkesztésnél kicsiként kezeljük, így újraindexelődik és függő
+        // overlay lesz — különben újranyitáskor a logikailag nagy konténer kicsinek látszana.
+        let frozen = c
+            .big
+            .and_then(ContainerId::overlay_of)
+            .is_some_and(|id| matches!(id, ContainerId::Frozen(_)));
+        if c.big.is_some() && !frozen {
             break;
         }
         smalls.push((c.value, doc.value_end(c).saturating_sub(c.value)));
@@ -174,7 +212,7 @@ fn parent_of(doc: &D<'_>, path: &[u64]) -> Result<Parent, String> {
         }
     };
     let id = match node {
-        NodeRef::Big(i) => Some(ContainerId::decode(i)),
+        NodeRef::Big(i) => doc.ix.id_of(i),
         NodeRef::Small(_) => None,
     };
     Ok(Parent {
@@ -236,7 +274,12 @@ fn plan(doc: &D<'_>, op: &Op, t: u64) -> Result<Plan, String> {
             let delta = text.len() as i64 - (end - c.value) as i64;
             let mut facts = Facts::default();
             if let Some(id) = p.id {
-                facts.extras.push((id, c.start, k));
+                // Objektumtagnál a kulcs (és vele a gyerek checkpointja) megmarad; extra csak
+                // tömbelemre / NDJSON-sorra kell, ahol a gyerek eleje maga a cserélt érték. Így
+                // minden tény a saját szakaszán belül vagy közvetlenül utána áll (E2 szétválogatás).
+                if c.key.is_none() {
+                    facts.extras.push((id, c.start, k));
+                }
                 if let Some(n) = doc.child(p.node, k + 1) {
                     facts.extras.push((id, shift(n.start, delta), k + 1));
                 }
@@ -433,7 +476,9 @@ fn plan(doc: &D<'_>, op: &Op, t: u64) -> Result<Plan, String> {
                     .position(|&x| !matches!(x, b' ' | b'\t' | b'\r'))
                     .unwrap_or(tail.len());
                 let nl = (tail.get(skip) == Some(&b'\n')).then_some(skip as u64 + 1);
-                (c.start, e + nl.unwrap_or(0))
+                // A sor eleji whitespace (pl. egy korábbi helyben törlés kitöltése) is a sorral
+                // megy: különben egy későbbi törlés / hozzáfűzés csak-szóköz sort hagyna.
+                (line_start(doc, c.start), e + nl.unwrap_or(0))
             } else if p.count == 1 {
                 (c.start, doc.value_end(&c))
             } else if k + 1 < p.count {

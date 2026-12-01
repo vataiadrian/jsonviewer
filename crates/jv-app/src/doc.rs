@@ -90,6 +90,8 @@ impl OpenDoc {
         notify: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self, CoreError> {
         let opened_at = Instant::now();
+        // E2: egy félbeszakadt helyben írás visszagörgetése MÉG a leképezés előtt.
+        let recovered = crate::editing::recover_before_open(path);
         let stamp = FileStamp::of(path)?;
         let src = Source::open(path, mode)?;
         // F2: csak az első 8 KiB-ot nézzük (UTF-16 BOM, NUL-bájtok) — a nyitási idő nem nő.
@@ -127,6 +129,7 @@ impl OpenDoc {
             restore: None,
             edit: crate::editing::EditState::default(),
         };
+        doc.edit.recovered = recovered;
         // Meglévő sidecar: újrajátszás az indexelés előtt (nem kell hozzá kész index).
         doc.load_sidecar();
         if content == Content::Text {

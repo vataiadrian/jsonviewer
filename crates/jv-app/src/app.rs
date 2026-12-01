@@ -129,6 +129,9 @@ pub struct App {
     /// A nem alkalmazható sidecar sávja elrejtve („Megnyitás nélküle”).
     conflict_hidden: bool,
     export: Option<ExportJob>,
+    /// Az utolsó véglegesítés (vagy helyreállítás) megjegyzése a narancs sávban: mi maradt a
+    /// sidecarban és miért.
+    commit_note: Option<String>,
 }
 
 impl App {
@@ -179,6 +182,7 @@ impl App {
             confirm_discard: false,
             conflict_hidden: false,
             export: None,
+            commit_note: None,
         };
         if let Some(f) = args.file {
             app.open(f);
@@ -222,6 +226,7 @@ impl App {
                 self.watch.watch(d.path.clone(), d.stamp);
                 let loaded = d.edit.loaded;
                 let conflict = d.edit.conflict.is_some();
+                self.commit_note = d.edit.recovered.clone();
                 self.doc = Some(d);
                 self.error = None;
                 self.pending_snapshot = None;
@@ -577,6 +582,11 @@ impl App {
                 };
                 format!("Visszavonva: {l}{tail}")
             }
+            None if d.src.map.pending() > 0 => {
+                "A legutóbbi véglegesítés előtti módosítások egyenként már nem vonhatók vissza \
+                 (a „Sidecar elvetése” mind eldobja)"
+                    .to_owned()
+            }
             None => "Nincs mit visszavonni".to_owned(),
         };
         self.mark_search_stale();
@@ -593,19 +603,82 @@ impl App {
         self.flash(msg);
     }
 
-    /// Ctrl+S: a sidecar tartóssá tétele (az E1-ben a .json-hoz nem nyúlunk).
+    /// Ctrl+S: a sidecar tartóssá tétele, majd (szerkesztő módban, kész indexnél) a helyben
+    /// írható módosítások beírása a .json-ba (E2).
     fn save_sidecar(&mut self) {
         let Some(d) = &self.doc else { return };
         let t = Instant::now();
-        let msg = match d.flush_sidecar() {
+        let flushed = d.flush_sidecar();
+        if self.editing && d.commit_blocker().is_none() && self.export.is_none() {
+            self.commit_in_place();
+            return;
+        }
+        let msg = match flushed {
             Ok(true) => format!(
-                "Sidecar lemezre írva ({:.1} ms) — a .json változatlan",
-                t.elapsed().as_secs_f64() * 1000.0
+                "Sidecar lemezre írva ({:.1} ms) — a .json változatlan{}",
+                t.elapsed().as_secs_f64() * 1000.0,
+                d.commit_blocker()
+                    .map_or(String::new(), |b| format!(" ({b})"))
             ),
             Ok(false) => "Nincs nem véglegesített módosítás".to_owned(),
             Err(e) => format!("A sidecar nem írható: {e}"),
         };
         self.flash(msg);
+    }
+
+    /// „Véglegesítés a .json-ba” (E2): A / D osztály helyben, undo-naplóval. A változásfigyelő
+    /// a saját írást nem jelzi külső változásként (előtte leválasztjuk, utána az új
+    /// ujjlenyomattal figyelünk tovább).
+    fn commit_in_place(&mut self) {
+        if self.export.is_some() {
+            self.flash("Export közben nem írunk a .json-ba — várd meg a végét");
+            return;
+        }
+        // A futó keresés a régi bájtokat olvasná: leállítjuk, a találatok elavultak.
+        self.search.handle = None;
+        self.mark_search_stale();
+        let Some(d) = &mut self.doc else { return };
+        self.watch.unwatch();
+        let r = d.commit_in_place();
+        self.watch.watch(d.path.clone(), d.stamp);
+        let pending = d.src.map.pending();
+        match r {
+            Ok(s) => {
+                let head = if s.written == 0 {
+                    "Helyben nem írható módosítás nincs".to_owned()
+                } else {
+                    format!(
+                        "Mentve helyben ({:.1} ms, 0 GB másolás): {} szakasz, {}",
+                        s.ms,
+                        s.written,
+                        human_bytes(s.bytes)
+                    )
+                };
+                self.commit_note = (!s.remaining.is_empty()).then(|| {
+                    let mut lines: Vec<String> = s
+                        .remaining
+                        .iter()
+                        .take(5)
+                        .map(|(p, why)| format!("{p}: {why}"))
+                        .collect();
+                    if s.remaining.len() > 5 {
+                        lines.push(format!("… és még {}", s.remaining.len() - 5));
+                    }
+                    format!(
+                        "A sidecarban maradt {} szakasz (a .json-ba még nem került): {}",
+                        s.remaining.len(),
+                        lines.join(" · ")
+                    )
+                });
+                let tail = if pending == 0 {
+                    " — minden a .json-ban, a sidecar törölve, a zár feloldva".to_owned()
+                } else {
+                    format!(" — {pending} szakasz a sidecarban maradt")
+                };
+                self.flash(format!("{head}{tail}"));
+            }
+            Err(e) => self.flash(format!("A véglegesítés nem sikerült: {e}")),
+        }
     }
 
     /// Exportálás / Mentés másként: a logikai tartalom kiírása háttérszálon (`.tmp` → rename).
@@ -715,10 +788,17 @@ impl App {
         let conflict = d.edit.conflict.clone().filter(|_| !self.conflict_hidden);
         let guard_error = d.edit.guard_error.clone();
         let sidecar = d.edit.sidecar_path().map(|p| p.display().to_string());
+        let can_commit = match (d.commit_blocker(), self.export.is_some()) {
+            (Some(b), _) => Some(b.to_owned()),
+            (None, true) => Some("export folyamatban".to_owned()),
+            (None, false) => None,
+        };
+        let note = self.commit_note.clone();
         if pending == 0 && conflict.is_none() && self.export.is_none() {
             return;
         }
         let mut export = false;
+        let mut commit = false;
         let mut discard = false;
         let mut set_aside = false;
         let mut cancel_export = false;
@@ -758,10 +838,15 @@ impl App {
                         .strong(),
                     )
                     .on_hover_text(sidecar.unwrap_or_default());
-                    ui.add_enabled(false, egui::Button::new("Véglegesítés a .json-ba"))
-                        .on_disabled_hover_text(
-                            "Az E2-ben érkezik: helyben írás undo-naplóval. Addig: Exportálás új fájlba.",
-                        );
+                    commit = ui
+                        .add_enabled(can_commit.is_none(), egui::Button::new("Véglegesítés a .json-ba"))
+                        .on_hover_text(
+                            "Ctrl+S — az azonos hosszú / rövidülő értékek, a törlések és az NDJSON-sorok \
+                             fájlvégi hozzáfűzése helyben, undo-naplóval íródik a .json-ba (a fájl nem \
+                             másolódik). A hosszabb lett értékek a sidecarban maradnak (E3).",
+                        )
+                        .on_disabled_hover_text(can_commit.unwrap_or_default())
+                        .clicked();
                     export = ui
                         .add_enabled(self.export.is_none(), egui::Button::new("Exportálás…"))
                         .on_hover_text("A módosított tartalom kiírása új fájlba (Mentés másként)")
@@ -773,6 +858,9 @@ impl App {
                 });
                 if let Some(g) = &guard_error {
                     ui.colored_label(ui.visuals().warn_fg_color, format!("⚠ {g}"));
+                }
+                if let Some(n) = &note {
+                    ui.label(RichText::new(n).color(PENDING));
                 }
             }
             if let Some(job) = &self.export {
@@ -799,6 +887,9 @@ impl App {
         }
         if export {
             self.start_export();
+        }
+        if commit {
+            self.commit_in_place();
         }
         if discard {
             self.confirm_discard = true;
@@ -840,7 +931,8 @@ impl App {
                         group(n as u64)
                     ));
                     ui.label(
-                        "A sidecar törlődik, a .json változatlan marad, a zárolás feloldódik.",
+                        "A sidecar törlődik, a zárolás feloldódik. A .json-ba már beírt (véglegesített) \
+                         módosításokat ez nem érinti.",
                     );
                     ui.label(RichText::new("Ez nem vonható vissza.").strong());
                     ui.horizontal(|ui| {
@@ -1151,13 +1243,27 @@ impl App {
                 };
                 ui.label(elems);
                 ui.separator();
+                let flash = self
+                    .status
+                    .as_ref()
+                    .filter(|(_, at)| at.elapsed() < Duration::from_secs(4))
+                    .map(|(m, _)| m.clone());
                 if d.indexing() {
                     let pct = d.skel.indexed_until as f64 * 100.0 / d.src.len().max(1) as f64;
                     ui.add(egui::ProgressBar::new((pct / 100.0) as f32).desired_width(120.0).text(format!("index {pct:.0} %")));
+                } else if let Some(m) = &flash {
+                    // A friss visszajelzés (pl. „Mentve helyben …”) a statikus mérőszámok helyére
+                    // kerül; a jobb oldali RAM / UI címkéknek helyet hagyunk.
+                    let max = (ui.available_width() - 560.0).max(120.0);
+                    ui.add_sized(
+                        [max, ui.spacing().interact_size.y],
+                        egui::Label::new(RichText::new(m).italics()).truncate(),
+                    )
+                    .on_hover_text(m);
                 } else if let Some(t) = d.indexed_after {
                     ui.label(format!("index kész: {:.2} s", t.as_secs_f64()));
                 }
-                if let Some(t) = d.first_rows_after {
+                if flash.is_none() && let Some(t) = d.first_rows_after {
                     ui.label(format!("első sorok: {} ms", t.as_millis()));
                 }
                 if let Some(e) = &d.index_error {
@@ -1187,11 +1293,12 @@ impl App {
                 if let Some(t) = self.first_frame_after {
                     ui.label(format!("indulás: {} ms", t.as_millis())).on_hover_text("Folyamatindítástól az első képkockáig");
                 }
-                if let Some((m, at)) = &self.status
-                    && at.elapsed() < Duration::from_secs(4) {
-                        // Levágva, hogy ne csússzon rá a bal oldali címkékre.
-                        ui.add(egui::Label::new(RichText::new(m).italics()).truncate());
-                    }
+                if self.doc.is_none()
+                    && let Some((m, at)) = &self.status
+                    && at.elapsed() < Duration::from_secs(4)
+                {
+                    ui.add(egui::Label::new(RichText::new(m).italics()).truncate());
+                }
             });
         });
         if let (Some(off), Some(d)) = (jump_error, &mut self.doc)

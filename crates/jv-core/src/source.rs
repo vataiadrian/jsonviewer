@@ -180,6 +180,25 @@ impl Source {
         }
     }
 
+    /// Üres forrás (helyőrző, amíg a valódit E2-ben a saját írás idejére leválasztjuk).
+    pub fn empty() -> Self {
+        Self {
+            inner: Inner::Empty,
+            len: 0,
+            fallback_reason: None,
+        }
+    }
+
+    /// A forrás felbontása: a leképezés (ha van) `Send`-ként visszaadva, hogy egy másik szálon
+    /// lehessen eldobni — az unmap nagy rezidens lapszámnál több tíz ms is lehet (E2: a saját
+    /// írás előtt KÖTELEZŐ, mert élő mmap-szelet alatt a fájl módosítása Rust-szinten UB).
+    pub fn into_unmap(self) -> Option<Box<dyn Send>> {
+        match self.inner {
+            Inner::Mapped(m) => Some(Box::new(m)),
+            _ => None,
+        }
+    }
+
     pub fn len(&self) -> u64 {
         self.len
     }
