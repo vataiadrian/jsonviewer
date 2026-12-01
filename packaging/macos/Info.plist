@@ -7,7 +7,7 @@
     <key>CFBundleDisplayName</key>
     <string>jsonviewer</string>
     <key>CFBundleIdentifier</key>
-    <string>local.jsonviewer</string>
+    <string>io.github.jsonviewer.app</string>
     <key>CFBundleExecutable</key>
     <string>jsonviewer</string>
     <key>CFBundlePackageType</key>

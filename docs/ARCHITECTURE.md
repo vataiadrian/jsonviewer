@@ -1161,12 +1161,14 @@ CI végzi. Amit ellenőriztem:
   `ldd`-t és a legmagasabb igényelt `GLIBC_` szimbólumot) + **AppImage** (`packaging/linux`,
   `packaging/jsonviewer.png`, `appimagetool` continuous);
 - **macOS:** `aarch64` + `x86_64` → `lipo` **Universal** bináris és `.app` (zip), ad-hoc aláírással
-  (`MACOSX_DEPLOYMENT_TARGET=11.0`);
+  (`MACOSX_DEPLOYMENT_TARGET=11.0`, bundle ID `io.github.jsonviewer.app`);
 - tagnél GitHub Release a fájlokkal.
 
-A workflow-t még nem futtattam (nincs remote); az action-verziók (`checkout@v4`,
-`upload-artifact@v4`, `download-artifact@v4`, `action-gh-release@v2`) és a runner-címkék
-(`ubuntu-22.04`, `macos-14`) az első futás előtt ellenőrizendők.
+A workflow-t még nem futtattam. Az action-verziók a GitHub API `releases/latest` szerint (2026-12-01):
+`checkout@v7` (v7.0.1), `upload-artifact@v7` (v7.0.2), `download-artifact@v8` (v8.0.2; a hash-eltérés
+már hibát ad), `action-gh-release@v3` (v3.0.5, Node 24). Runnerek az `actions/runner-images` README
+szerint: `macos-14` már nincs; `macos-15` = arm64 (az x86_64 szelet keresztfordítással), `ubuntu-22.04`
+még elérhető, de a GA-képek száma legfeljebb kettő, így a kivezetése várható.
 
 **A hordozhatóság valós korlátai:**
 
