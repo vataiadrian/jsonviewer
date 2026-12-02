@@ -590,7 +590,10 @@ pub fn drive_of(path: &Path) -> Drive {
         .unwrap_or(Drive::Unknown)
 }
 
-#[cfg(target_os = "linux")]
+// Pure sysfs / mountinfo path logic: also compiled for tests on other platforms, so the fake
+// sysfs trees below are exercised everywhere.
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod linux {
     use super::Drive;
     use std::path::{Path, PathBuf};
@@ -607,13 +610,17 @@ mod linux {
     pub fn classify(sys: &Path) -> Option<Drive> {
         let dir = std::fs::canonicalize(sys).ok()?;
         let name = dir.file_name()?.to_string_lossy().into_owned();
-        let queue = [
-            dir.join("queue/rotational"),
-            dir.join("../queue/rotational"),
-        ]
-        .into_iter()
-        .find(|p| p.is_file())?;
-        let rot = std::fs::read_to_string(&queue).ok()?.trim() == "1";
+        // A whole disk has its own `queue/`; a partition (`…/sda/sda5`) uses its parent's. `dir`
+        // is canonical, so its parent is the real disk directory — no `..` components, whose
+        // `file_name()` would be `None` (that made every partition "unknown").
+        let dev = [Some(dir.as_path()), dir.parent()]
+            .into_iter()
+            .flatten()
+            .find(|d| d.join("queue/rotational").is_file())?;
+        let rot = std::fs::read_to_string(dev.join("queue/rotational"))
+            .ok()?
+            .trim()
+            == "1";
         // dm-crypt / LVM / md often report 0 on their own: trust the underlying device.
         if let Ok(mut slaves) = std::fs::read_dir(dir.join("slaves"))
             && let Some(Ok(s)) = slaves.next()
@@ -621,13 +628,8 @@ mod linux {
         {
             return Some(d);
         }
-        let real = queue
-            .parent()?
-            .parent()?
-            .file_name()?
-            .to_string_lossy()
-            .into_owned();
-        if name.starts_with("nvme") || real.starts_with("nvme") {
+        let disk = dev.file_name()?.to_string_lossy().into_owned();
+        if name.starts_with("nvme") || disk.starts_with("nvme") {
             return Some(Drive::Nvme);
         }
         Some(if rot { Drive::Hdd } else { Drive::Ssd })
@@ -693,6 +695,65 @@ mod linux {
             for (ma, mi) in [(259, 65537), (4099, 7), (0, 42)] {
                 assert_eq!(super::dev_split(makedev(ma, mi)), (ma, mi));
             }
+        }
+
+        /// A fake `/sys/class/block`-like tree: disks with `queue/rotational`, partitions as
+        /// subdirectories without their own `queue/`.
+        fn fake_sysfs(tag: &str) -> std::path::PathBuf {
+            let root = std::env::temp_dir()
+                .join(format!("jv-sysfs-{tag}-{}", std::process::id()))
+                .join("block");
+            let _ = std::fs::remove_dir_all(&root);
+            for (disk, rot, part) in [
+                ("sda", "1", "sda5"),
+                ("sdb", "0", "sdb1"),
+                ("nvme0n1", "0", "nvme0n1p2"),
+            ] {
+                std::fs::create_dir_all(root.join(disk).join("queue")).unwrap();
+                std::fs::write(root.join(disk).join("queue/rotational"), format!("{rot}\n"))
+                    .unwrap();
+                std::fs::create_dir_all(root.join(disk).join(part)).unwrap();
+            }
+            root
+        }
+
+        #[test]
+        fn partitions_use_the_parent_disk_queue() {
+            use super::super::Drive;
+            let b = fake_sysfs("part");
+            // Partitions (the field-test case: /dev/sda5 on an HDD, btrfs and ext4).
+            assert_eq!(super::classify(&b.join("sda/sda5")), Some(Drive::Hdd));
+            assert_eq!(super::classify(&b.join("sdb/sdb1")), Some(Drive::Ssd));
+            assert_eq!(
+                super::classify(&b.join("nvme0n1/nvme0n1p2")),
+                Some(Drive::Nvme)
+            );
+            // The same partition reached through a `..` path, like `/sys/dev/block/8:5/..`.
+            assert_eq!(
+                super::classify(&b.join("sda/sda5/../sda5")),
+                Some(Drive::Hdd)
+            );
+            // Whole disks.
+            assert_eq!(super::classify(&b.join("sda")), Some(Drive::Hdd));
+            assert_eq!(super::classify(&b.join("nvme0n1")), Some(Drive::Nvme));
+            // Not a block device directory at all.
+            assert_eq!(super::classify(&b), None);
+            let _ = std::fs::remove_dir_all(b.parent().unwrap());
+        }
+
+        /// device-mapper (LUKS / LVM) reports its own `rotational` 0: the first slave decides.
+        #[cfg(unix)]
+        #[test]
+        fn device_mapper_follows_its_slave() {
+            use super::super::Drive;
+            let b = fake_sysfs("dm");
+            let dm = b.join("dm-0");
+            std::fs::create_dir_all(dm.join("queue")).unwrap();
+            std::fs::write(dm.join("queue/rotational"), "0\n").unwrap();
+            std::fs::create_dir_all(dm.join("slaves")).unwrap();
+            std::os::unix::fs::symlink(b.join("sda/sda5"), dm.join("slaves/sda5")).unwrap();
+            assert_eq!(super::classify(&dm), Some(Drive::Hdd));
+            let _ = std::fs::remove_dir_all(b.parent().unwrap());
         }
 
         #[test]

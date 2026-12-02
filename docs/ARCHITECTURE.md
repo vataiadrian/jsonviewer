@@ -1190,7 +1190,7 @@ through the XDG portal (no GTK), `--export -` into a pipe, and editing classes A
 
 | # | Finding | Fix |
 |---|---|---|
-| 4.1 | With mmap, another process truncating the open file killed the app with SIGBUS (exit 135). With `--no-mmap` it survived, at practically the same speed (open 102 ms, scroll frame 7.78 ms). | **pread is the default on Unix**; mmap only by explicit request (`--mmap`, or unticking "No mmap", which warns about SIGBUS). Windows keeps mmap: it refuses to truncate a mapped file (ERROR_USER_MAPPED_FILE), so the risk doesn't exist there. If mmap is in use on Unix and the change watcher sees the file shrink, the mapping is released at once and the file reopened in pread for the rest of the session. The Unix preference uses a new storage key (`pread_unix`), so an older stored `false` doesn't keep mmap. |
+| 4.1 | With mmap, another process truncating the open file killed the app with SIGBUS (exit 135). With `--no-mmap` it survived, at practically the same speed (open 102 ms, scroll frame 7.78 ms). | **pread is the default on Unix**; mmap only by explicit request (`--mmap`, or unticking "No mmap", which warns about SIGBUS). Windows keeps mmap: it refuses to truncate a mapped file (ERROR_USER_MAPPED_FILE), so the risk doesn't exist there. If mmap is in use on Unix and the change watcher sees the file shrink, the mapping is released and the file reopened in pread for the rest of the session. This is only a mitigation: `FileWatch` polls every 1.5 s and only while the window is focused, so a truncation that the app touches before the next poll (e.g. within the same second, or while unfocused) still raises SIGBUS under `--mmap`. Catching SIGBUS is deliberately not attempted — the only way out of the handler is `siglongjmp`, which skips destructors (UB in Rust) — and that is why pread is the Unix default. The Unix preference uses a new storage key (`pread_unix`), so an older stored `false` doesn't keep mmap. |
 | 4.2 | "private" in the status bar showed 1–2 GiB: `memory_stats().virtual_mem` (VmSize) counts the whole file mapping; the real anonymous memory was ~23–52 MiB. | Linux reads `Anonymous` from `/proc/self/smaps_rollup` (fallback: `RssAnon` from `/proc/self/status`, then the old value). `Private_Clean` is deliberately not used: it also counts mapped file pages touched only by this process. |
 | 4.3 | Tail-shift dialog on Linux: drive type always "unknown", free space missing, and the "nobody else can read or write it" lock claim was Windows-only. | `drive_of`: `st_dev` → `/sys/dev/block/<major>:<minor>`; if that isn't a block device (btrfs — Fedora's default — reports major 0), the mount source from `/proc/self/mountinfo` → `/sys/class/block/<name>`; partitions are resolved to the parent's `queue/`, device-mapper / md devices to their first slave; `rotational` 1 = HDD, `nvme*` = NVMe, otherwise SSD. `free_space`: `statvfs` (`f_bavail × f_frsize`). Lock: `flock(LOCK_EX \| LOCK_NB)` after opening; the dialog and progress window say it is advisory on Unix. `retry_busy` now uses per-platform error codes (on Unix the old Windows codes 5 / 32 / 33 meant EIO / EPIPE / EDOM). |
 | 4.4 | The search hit context (`context_at`, offset ± N bytes) could cut a multi-byte character (`"日本…"` rendered with U+FFFD). | `util::utf8_bounds` trims the cut slice to whole characters (skips leading continuation bytes, drops a trailing incomplete sequence; at most 3 bytes per side). Tests: every sub-slice of a mixed CJK / accented / emoji string; `context_at` with every window size around a hit inside CJK text (fails without the fix). |
@@ -1202,6 +1202,19 @@ under XWayland, unset the Wayland display: `env -u WAYLAND_DISPLAY jsonviewer fi
 **Verification of these fixes.** Unit and integration tests above; `cargo clippy --workspace
 --all-targets -D warnings` for `x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu` and
 `aarch64-apple-darwin`; the Linux-only unit tests (`dev_split`, mountinfo unescaping,
-`smaps_rollup` parsing) run in the CI's ubuntu-22.04 job. Not yet re-run on the laptop: the
-SIGBUS scenario with the new default, `drive_of` on its btrfs-on-HDD setup, `statvfs` and
-`flock` in the tail-shift dialog.
+`smaps_rollup` parsing) run in the CI's ubuntu-22.04 job.
+
+**Re-test on the laptop (build `5150eea`).** Green: pread by default, real private memory
+(~31 MiB), `statvfs` free space, the advisory-lock wording, the UTF-8 context cut (28 / 28
+cases) and the quiet broken pipe. Under `--mmap`, a truncation within the watcher's 1.5 s window
+still ends in SIGBUS — expected, see 4.1.
+
+One bug left, fixed afterwards: `drive_of` returned "unknown" for every **partition** (`/dev/sda5`,
+btrfs and ext4 alike). `classify` found the disk's `queue/` as `<partition>/../queue/rotational`
+and then took `file_name()` of `<partition>/..`, which is `None` for a path ending in `..`. Now the
+disk directory is the canonical partition directory's parent, with no `..` in the path. Test: a
+fake sysfs tree with HDD / SSD / NVMe disks and partitions (also reached through a `..` path),
+plus a device-mapper device that follows its slave symlink (Unix). The `linux` module is compiled
+for tests on every platform; note that on Windows the original bug does not reproduce, because
+`canonicalize` returns a verbatim `\\?\` path in which `..` is an ordinary component — the
+regression is guarded by the CI's Linux job.
