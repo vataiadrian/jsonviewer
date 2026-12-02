@@ -121,11 +121,12 @@ lazy window parser, navigation, search, editing engine) and `jv-app` (egui UI).
 
 ## Documentation
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — design, data structures, measurements and the
-  history of every phase, including the Windows ReFS and Linux field tests.
-- [docs/EDITING-PLAN.md](docs/EDITING-PLAN.md), [docs/EDITING-RESEARCH.md](docs/EDITING-RESEARCH.md)
-  — how in-place editing of multi-GB files is made safe.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — design, data structures, editing and commit
+  protocols, platform notes and measurements.
+- [docs/EDITING-RESEARCH.md](docs/EDITING-RESEARCH.md) — background study: how edits can be saved
+  into multi-GB files safely (file system limits, whitespace borrowing, crash safety).
 
 ## License
 
-MIT OR Apache-2.0.
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT), at your option.

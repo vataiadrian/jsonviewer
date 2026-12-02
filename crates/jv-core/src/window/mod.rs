@@ -237,7 +237,7 @@ struct Open {
     state: St,
 }
 
-/// Upper bound for scanning a string / key, measured from the string's OWN start (F4): longer
+/// Upper bound for scanning a string / key, measured from the string's OWN start: longer
 /// strings become `partial`, but shorter strings starting or extending past the window
 /// boundary are complete. The `u32` offset is unaffected: a node can only start within `limit`.
 pub const STRING_SCAN_CAP: usize = 16 * 1024 * 1024;
@@ -366,7 +366,7 @@ impl<'a, L: BigLookup> Parser<'a, L> {
 
     /// String at `self.pos` (opening quote). Ok(true): complete; Ok(false): exceeds the scan
     /// limit or the view (partial). Err: the file ended before it closed.
-    /// Tolerant (F3): accepts control characters and unknown escapes; in NDJSON, however, a raw
+    /// Tolerant: accepts control characters and unknown escapes; in NDJSON, however, a raw
     /// line end terminates it (the builder does the same).
     fn scan_string(&mut self) -> Result<bool, (usize, ErrorKind)> {
         let start = self.pos;
@@ -478,7 +478,7 @@ impl<'a, L: BigLookup> Parser<'a, L> {
         stack: &mut Vec<Open>,
     ) -> Step {
         if depth0 {
-            // A level-0 value gets its own budget from its start (F4).
+            // A level-0 value gets its own budget from its start.
             self.limit = self
                 .limit
                 .max(self.pos.saturating_add(self.budget).min(self.src.end()));
@@ -566,7 +566,7 @@ impl<'a, L: BigLookup> Parser<'a, L> {
             None => self.scan_number(),
         };
         if let Err((at, k)) = r {
-            // Tolerant (F3): Invalid node, skip the run, and carry on.
+            // Tolerant: Invalid node, skip the run, and carry on.
             self.note(at, k);
             self.skip_scalar_run();
             return self.push_sized(elem_start, Kind::Invalid, has_key, value_start);
@@ -712,7 +712,7 @@ impl<'a, L: BigLookup> Parser<'a, L> {
         if depth0 && ctx == Context::Single && stack.first().is_some_and(|f| f.state == St::After) {
             return Step::Stop(Stop::Complete);
         }
-        // At level 0 (between siblings) whitespace skipping is bounded (F5): a huge whitespace
+        // At level 0 (between siblings) whitespace skipping is bounded (ARCHITECTURE.md §6.3): a huge whitespace
         // run is not read through on every frame — the caller jumps to the next checkpoint.
         // The bound applies to the whitespace RUN length: if it exceeds `budget/2` (≥ C), the
         // next child is guaranteed to be a checkpoint by the checkpoint rule.

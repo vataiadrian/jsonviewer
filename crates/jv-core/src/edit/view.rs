@@ -1,4 +1,4 @@
-//! Logical views over the Skeleton and the physical `Source` (EDITING-PLAN §3):
+//! Logical views over the Skeleton and the physical `Source` (ARCHITECTURE.md §10.1):
 //! - [`IndexView`]: containers, checkpoints, `big_at` in logical coordinates (+ [`BigLookup`]);
 //! - [`EditedSource`]: `Source` + `EditMap` together, a logical [`ByteSource`].
 //!
@@ -182,7 +182,7 @@ impl<'a> IndexView<'a> {
         }
     }
 
-    /// Fallback checkpoint: child 0 right after the opening bracket (E0 test) / start of the root.
+    /// Fallback checkpoint: child 0 right after the opening bracket (checked in window::tests) / start of the root.
     fn first(&self, idx: u32, c: &CView) -> (u64, u64) {
         if idx == 0 || c.kind == ContainerKind::Root {
             (0, 0)

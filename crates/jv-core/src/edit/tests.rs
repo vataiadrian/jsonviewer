@@ -1,4 +1,4 @@
-//! Main oracle (EDITING-PLAN §6/3): after random value-level edits, navigation over
+//! Main oracle (ARCHITECTURE.md §14): after random value-level edits, navigation over
 //! `EditedSource + IndexView` ≡ the same on the materialized bytes freshly indexed, and the
 //! materialized bytes are valid JSON. Plus undo/redo and sidecar replay.
 

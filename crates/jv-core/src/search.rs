@@ -84,7 +84,7 @@ pub fn patterns_for(text: &str) -> Vec<Vec<u8>> {
 }
 
 /// Length of the longest pattern matching at the hit (start of `bytes`) — for highlighting the
-/// hit's context (F10). 0 if none matches.
+/// hit's context (ARCHITECTURE.md §8). 0 if none matches.
 pub fn match_len_at(bytes: &[u8], query: &SearchQuery) -> usize {
     patterns_for(&query.text)
         .iter()

@@ -1,7 +1,7 @@
 //! Structural patch: everything in which the logical structure differs from the Skeleton:
 //! child-count deltas, extra checkpoints, overlay containers, and (E2) ranges committed in place
-//! whose content is still the old one per the in-memory Skeleton (EDITING-PLAN §3,
-//! ARCHITECTURE §15–16). Nothing is written into the Skeleton.
+//! whose content is still the old one per the in-memory Skeleton (ARCHITECTURE.md
+//! §10.2–10.3). Nothing is written into the Skeleton.
 //!
 //! Child-delta rule: a `delta` affects the container's children whose logical start is `> pos`
 //! (insert, non-inclusive) or `>= pos` (delete, inclusive). Thus for every live child `D(p)` is

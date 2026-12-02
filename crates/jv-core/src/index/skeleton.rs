@@ -23,7 +23,7 @@ pub struct Checkpoint {
 
 /// Line marker: there are `newlines_before` `\n`s before `offset`. An explicit (offset, count)
 /// pair — a stride key implicit in the array index would not survive rebasing after a
-/// length-changing save (EDITING-PLAN §3).
+/// length-changing save (ARCHITECTURE.md §10.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LineMark {
     pub offset: u64,

@@ -1,6 +1,6 @@
 //! Torture tests: structure- and content-based edge cases.
 //!
-//! Bugs F1–F11 (ARCHITECTURE.md ch. 12) are fixed; the once `#[ignore]`d tests are now active.
+//! All cases pass (none is `#[ignore]`d); see ARCHITECTURE.md §14.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

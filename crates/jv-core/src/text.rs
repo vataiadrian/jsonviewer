@@ -5,7 +5,7 @@ use crate::bytes::Bytes;
 /// Decodes a JSON string starting at the opening quote, producing at most `max_out` output
 /// bytes. Returns (text, truncated?). Bad escape / UTF-8 → U+FFFD, never panics.
 ///
-/// Bounded (F5): reads at most ~`max_out` bytes even if the string is 50 MB — previously it
+/// Bounded: reads at most ~`max_out` bytes even if the string is 50 MB — previously it
 /// searched the entire remainder of the string for the closing quote, on every frame.
 pub fn decode_string<'a>(
     src: impl Into<Bytes<'a>>,
@@ -123,7 +123,7 @@ pub fn value_after_key<'a>(src: impl Into<Bytes<'a>>, key_start: u64) -> Option<
     Some(i as u64)
 }
 
-/// JSON Path key segment: `.name` for ASCII identifiers, otherwise `['...']` escaped (F7).
+/// JSON Path key segment: `.name` for ASCII identifiers, otherwise `['...']` escaped.
 pub fn key_segment(key: &str) -> String {
     let mut chars = key.chars();
     let ident = chars

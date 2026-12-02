@@ -1,6 +1,6 @@
 //! File source for display, plus format / content detection.
 //!
-//! Two modes (F11):
+//! Two modes (ARCHITECTURE.md §4):
 //! - **mmap** (default): zero-copy; navigation works on a view of the whole file.
 //! - **pread**: positioned reads with a small LRU page cache (64 × 64 KiB = 4 MiB). Does not
 //!   keep the file mapped, so another process can truncate / delete it (on Windows mmap forbids
@@ -181,7 +181,7 @@ impl Source {
         }
     }
 
-    /// Empty source (placeholder while the real one is detached for our own write in E2).
+    /// Empty source (placeholder while the real one is detached for our own in-place write).
     pub fn empty() -> Self {
         Self {
             inner: Inner::Empty,
@@ -290,7 +290,7 @@ impl ByteSource for Source {
     }
 }
 
-/// File content kind based on the first bytes (F2). Only looks at the given prefix (≤ 8 KiB).
+/// File content kind based on the first bytes. Only looks at the given prefix (≤ 8 KiB).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Content {
     /// UTF-8 / ASCII text (with or without a UTF-8 BOM).
@@ -341,7 +341,7 @@ pub fn detect_format(prefix: &[u8], extension: Option<&str>) -> Format {
             return Format::Ndjson;
         }
     }
-    // Skip the UTF-8 BOM (F1).
+    // Skip the UTF-8 BOM.
     let prefix = prefix
         .strip_prefix(&crate::index::BOM[..])
         .unwrap_or(prefix);

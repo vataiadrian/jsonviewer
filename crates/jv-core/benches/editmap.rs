@@ -1,4 +1,4 @@
-//! EditMap microbenchmark (EDITING-PLAN §6, the mandatory E1 measurement):
+//! EditMap microbenchmark (results: ARCHITECTURE.md §12):
 //! - logical ↔ anchor translation with 1,000 and 10,000 pieces;
 //! - the core of one scroll frame (`children(…, 50)` in a large edited array), mmap and pread;
 //! - materializing a 704 KiB window that spans a piece boundary.

@@ -1,4 +1,4 @@
-//! Value-level edit productions (EDITING-PLAN §4). Every operation replaces a whole number of
+//! Value-level edit productions (ARCHITECTURE.md §10.1). Every operation replaces a whole number of
 //! complete values / members with a whole number of complete ones (with their separators), so
 //! the lexer state and bracket depth are unchanged after the edit and the Skeleton's
 //! checkpoints stay valid. Drafts go through the strict [`super::validate`]; numbers and strings
@@ -15,7 +15,7 @@ use crate::nav::{ChildInfo, Doc, NodeRef};
 use crate::text::decode_string;
 use crate::window::Kind;
 
-/// Upper limit for a draft (EDITING-PLAN §9/6).
+/// Upper limit for a draft (ARCHITECTURE.md §10.6).
 pub const MAX_DRAFT: usize = 16 * 1024 * 1024;
 /// Duplicate keys are checked synchronously up to this member count.
 pub const DUP_CHECK_LIMIT: u64 = 4096;
@@ -548,7 +548,7 @@ fn split(path: &[u64]) -> Result<(&[u64], u64), String> {
 }
 
 /// The region to promote (after the splice): the outermost small ancestor that became ≥ T, or
-/// the inserted big container value itself (EDITING-PLAN §4).
+/// the inserted big container value itself (ARCHITECTURE.md §10.2).
 fn promote_region(
     t: u64,
     p: &Parent,

@@ -63,11 +63,11 @@ pub struct OpenDoc {
     /// Incremented on every change that can affect the visible rows.
     pub version: u64,
     cache: Option<(u64, u64, u64, Vec<RowData>)>,
-    /// File content kind, from the first 8 KiB (F2). For non-text the indexer does not start on its
+    /// File content kind, from the first 8 KiB. For non-text the indexer does not start on its
     /// own.
     pub content: Content,
     notify: Arc<dyn Fn() + Send + Sync>,
-    /// Size + mtime taken BEFORE opening (F5) — the change watcher compares against this.
+    /// Size + mtime taken BEFORE opening — the change watcher compares against this.
     /// Taken beforehand so a concurrent write can cause at most a spurious alert, never a missed
     /// one.
     pub stamp: FileStamp,
@@ -84,7 +84,7 @@ const FIRST_DELTA_WAIT_MS: u64 = 25;
 pub const CLIPBOARD_LIMIT: u64 = 64 * 1024 * 1024;
 
 impl OpenDoc {
-    /// `mode`: mmap (default) or pread (F11). `notify`: called by the background indexer after
+    /// `mode`: mmap or pread (platform default: ARCHITECTURE.md §4). `notify`: called by the background indexer after
     /// every
     /// delta (wakes the UI, no polling).
     pub fn open(
@@ -97,7 +97,7 @@ impl OpenDoc {
         let recovered = crate::editing::recover_before_open(path);
         let stamp = FileStamp::of(path)?;
         let src = Source::open(path, mode)?;
-        // F2: look only at the first 8 KiB (UTF-16 BOM, NUL bytes) — open time does not grow.
+        // Look only at the first 8 KiB (UTF-16 BOM, NUL bytes) — open time does not grow.
         let head = src.window(0, 8192);
         let content = sniff_content(head.bytes().slice(0..8192));
         let prefix_win = src.window(0, 1 << 20);
@@ -519,7 +519,7 @@ impl OpenDoc {
         Some(String::from_utf8_lossy(&self.src.read_range(a, b)).into_owned())
     }
 
-    /// Text snippet around a byte offset (search hit context, F10): (before, hit, after).
+    /// Text snippet around a byte offset (search hit context): (before, hit, after).
     pub fn context_at(&self, offset: u64, len: u64, around: u64) -> (String, String, String) {
         let a = offset.saturating_sub(around);
         let b = (offset + len + around).min(self.src.len());

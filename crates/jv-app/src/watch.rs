@@ -1,4 +1,4 @@
-//! Cheap external change detection (F5): `metadata()` (size + mtime), only while focused.
+//! Cheap external change detection (ARCHITECTURE.md §9.4): `metadata()` (size + mtime), only while focused.
 //!
 //! Deliberately NO automatic reindexing and no filesystem notifications (inotify / RDCW):
 //! we never read a half-written save on our own, and a continuously written log does not spin

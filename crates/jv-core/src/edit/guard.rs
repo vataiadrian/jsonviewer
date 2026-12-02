@@ -1,5 +1,5 @@
 //! `BaseGuard`: a handle on the base file without `FILE_SHARE_WRITE`, held while the sidecar
-//! has pending changes (EDITING-PLAN §5). On Windows no other program can open the .json for
+//! has pending changes (ARCHITECTURE.md §10.5). On Windows no other program can open the .json for
 //! writing meanwhile (error 32); our own read handles (indexer, search, pread, mmap) remain
 //! compatible. Unix has no mandatory lock: there the jv-watch fingerprint mismatch reports it.
 

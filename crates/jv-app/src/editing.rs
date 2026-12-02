@@ -1,6 +1,6 @@
 //! Editing in the app (E1): sidecar session, operations, undo/redo, row-model adjustment.
 //!
-//! Lifecycle (EDITING-PLAN §5 + the amendments from its approval):
+//! Lifecycle (ARCHITECTURE.md §10.4–10.5):
 //! - the sidecar and the `BaseGuard` are created on the first valid commit;
 //! - every commit / undo / redo goes to the journal immediately (`write`; `Ctrl+S` flushes);
 //! - when no modifications remain (everything undone, or "Discard sidecar"), the sidecar is

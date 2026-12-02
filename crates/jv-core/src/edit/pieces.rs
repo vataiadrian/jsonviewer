@@ -1,6 +1,6 @@
 //! Piece table: the logical document is made of slices of the original file and the
 //! append-only add buffer. The physical `Source` and the Skeleton stay in original coordinates;
-//! translation is one binary search per query (EDITING-PLAN §3).
+//! translation is one binary search per query (ARCHITECTURE.md §10.1).
 
 /// Durable position: never moves; the logical offset is derived from it
 /// ([`PieceTable::logical`]).

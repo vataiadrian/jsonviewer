@@ -23,7 +23,7 @@ eframe = { version = "0.37.0", default-features = false, features = [
     "accesskit",
     "clipboard",
     "default_fonts",
-    # F8: system fonts ON DEMAND (only for missing glyphs) — Hebrew, Arabic, emoji, CJK.
+    # System fonts ON DEMAND (only for missing glyphs) — Hebrew, Arabic, emoji, CJK.
     "system_fonts",
     "persistence",
     "wayland",

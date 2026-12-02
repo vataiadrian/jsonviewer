@@ -1,4 +1,4 @@
-//! `.jvedit` sidecar: CRC-protected, append-only journal of uncommitted edits (EDITING-PLAN §5).
+//! `.jvedit` sidecar: CRC-protected, append-only journal of uncommitted edits (ARCHITECTURE.md §10.4).
 //! It never touches the original .json; on power loss at most the last, unflushed record is
 //! lost.
 //!

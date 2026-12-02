@@ -256,7 +256,7 @@ impl<'a, S: ByteSource + ?Sized> Doc<'a, S> {
                         (Stop::Count | Stop::Budget, Some(r)) if r > pos => pos = r,
                         (Stop::Complete, _) => break,
                         // Run cannot continue (element too long, bounded whitespace, window
-                        // end): jump to the next ordinal's checkpoint (F4/F5) — the C-rule
+                        // end): jump to the next ordinal's checkpoint (ARCHITECTURE.md §6.3) — the C-rule
                         // guarantees one exists.
                         _ => match self.ix.ck_exactly(idx, ord, pos) {
                             Some(o) => pos = o,

@@ -37,7 +37,7 @@ pub fn has_bom(bytes: &[u8]) -> bool {
     bytes.starts_with(&BOM)
 }
 
-/// The indexer sees a UTF-8 BOM at the start of the file as spaces (F1): a valid JSON saved
+/// The indexer sees a UTF-8 BOM at the start of the file as spaces: a valid JSON saved
 /// with a BOM still shows up, and positions do not shift. Only copies a chunk touching the
 /// first 3 bytes.
 fn mask_bom(start: usize, chunk: &[u8], file_bom: bool) -> std::borrow::Cow<'_, [u8]> {
@@ -212,7 +212,7 @@ fn reader_loop<R: Read>(
         };
         work.buf.truncate(n);
         if k == 0 && has_bom(&work.buf) {
-            // UTF-8 BOM → spaces (F1): positions don't shift; the tokenizer sees whitespace.
+            // UTF-8 BOM → spaces: positions don't shift; the tokenizer sees whitespace.
             if let Some(head) = work.buf.get_mut(..BOM.len()) {
                 head.fill(b' ');
             }

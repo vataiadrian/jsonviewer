@@ -54,7 +54,7 @@ pub struct Args {
     pub measure_out: Option<PathBuf>,
     pub measure_search: Option<String>,
     pub screenshot: Option<PathBuf>,
-    /// `--no-mmap`: pread mode (F11) for this run.
+    /// `--no-mmap`: pread mode (ARCHITECTURE.md §4) for this run.
     pub no_mmap: bool,
     /// `--mmap`: memory-mapped mode for this run (on Unix only by explicit request).
     pub mmap: bool,
@@ -83,13 +83,13 @@ pub struct SearchUi {
     pub focus: bool,
     pub has_focus: bool,
     pub message: Option<String>,
-    /// Context of the current hit (before, hit, after) — F10.
+    /// Context of the current hit (before, hit, after), ARCHITECTURE.md §8.
     pub context: Option<(String, String, String)>,
     /// After a reload: the previous hits (offsets) are stale, the search must be rerun.
     pub stale: bool,
 }
 
-/// Change-watcher notice (F5).
+/// Change-watcher notice (ARCHITECTURE.md §9.4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoticeKind {
     Changed,
@@ -508,7 +508,7 @@ impl App {
         self.search.current = Some(i);
         if let Some(d) = &mut self.doc {
             self.search.message = d.jump_to_offset(off).err();
-            // F10: hit context — shows what matched even inside a 50 MB string.
+            // Hit context — shows what matched even inside a 50 MB string.
             let len = self.search.query.as_ref().map_or(0, |q| {
                 let probe = d.src.read_range(off, off + 64 * 1024);
                 jv_core::search::match_len_at(&probe, q) as u64
@@ -971,7 +971,7 @@ impl App {
         };
         if same {
             self.flash(
-                "You cannot export onto the original file — in-place writing is coming in E2",
+                "You cannot export onto the original file — use \"Commit to .json\" to write it in place",
             );
             return;
         }
@@ -1243,7 +1243,7 @@ impl App {
                 self.open(p);
             }
             // No emoji in the toolbar: a missing glyph on the FIRST frame loads a system emoji font
-            // (system_fonts), which delayed the first rows by 3–6 ms (measured, since F5).
+            // (system_fonts), which delayed the first rows by 3–6 ms (measured).
             if ui
                 .add_enabled(self.last_path.is_some(), egui::Button::new("Reload"))
                 .on_hover_text(
@@ -1336,7 +1336,7 @@ impl App {
                         ThemePreference::Light
                     });
                 }
-                // F11: pread mode (no mmap) — takes effect from the next open.
+                // pread mode (no mmap) — takes effect from the next open.
                 let resp = ui
                     .add_enabled(
                         !self.force_pread && !self.force_mmap,
@@ -1442,7 +1442,7 @@ impl App {
                 }
             });
         });
-        // F10: hit context on its own line (so the hit is not cut off even in a narrow window).
+        // Hit context on its own line (so the hit is not cut off even in a narrow window).
         ui.horizontal(|ui| {
             if let Some((pre, hit, post)) = &self.search.context {
                 let mono = egui::FontId::monospace(12.0);
@@ -1745,7 +1745,7 @@ impl eframe::App for App {
                     }
                 }
                 match &mut self.doc {
-                    // F2: non-text (binary / UTF-16) file — a clear message instead of 200 000
+                    // Non-text (binary / UTF-16) file — a clear message instead of 200 000
                     // errors.
                     Some(d) if d.content != Content::Text && !d.indexing() && d.indexed_after.is_none() => {
                         let what = match d.content {

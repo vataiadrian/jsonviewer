@@ -97,7 +97,7 @@ mod sse2 {
 
 /// Length of the whitespace run from the start of the slice, and the relative position of the
 /// first `\n` in it. Uses [`classify`] (SSE2) in 64-byte blocks: ~10 GB/s, vs. a byte-by-byte
-/// loop (F5).
+/// loop (ARCHITECTURE.md §6.3).
 pub fn skip_whitespace(s: &[u8]) -> (usize, Option<usize>) {
     let mut i = 0usize;
     let mut newline = None;

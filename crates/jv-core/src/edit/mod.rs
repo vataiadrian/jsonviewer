@@ -1,6 +1,6 @@
 //! Editing (E1): piece table + structural patch over the unchanged Skeleton and physical
 //! `Source`, strict draft validation, value-level operations, durable sidecar journal.
-//! See `docs/EDITING-PLAN.md` and `docs/ARCHITECTURE.md` chapter 15.
+//! See `docs/ARCHITECTURE.md` §10–11.
 
 pub mod guard;
 pub mod inplace;

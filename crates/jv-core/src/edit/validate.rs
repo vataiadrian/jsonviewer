@@ -1,6 +1,6 @@
 //! Strict RFC 8259 validator for edit drafts. Deliberately separate from the tolerant window
 //! parser (which displays broken files): only exactly one valid JSON value may enter the piece
-//! table (EDITING-PLAN §4). Iterative, so deep nesting cannot overflow the stack.
+//! table (ARCHITECTURE.md §10.6). Iterative, so deep nesting cannot overflow the stack.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VKind {

@@ -40,7 +40,7 @@ impl IndexConfig {
         Self {
             format,
             // 512 KiB × (workers + 2): with the parallel Stage 2 this is faster AND uses less
-            // RAM than 4 MiB × 6 (measured: ARCHITECTURE.md 11.).
+            // RAM than 4 MiB × 6 (measured: ARCHITECTURE.md §5.2).
             chunk_size: 512 * KIB,
             first_chunk_size: MIB,
             big_threshold: 256 * KIB as u64,

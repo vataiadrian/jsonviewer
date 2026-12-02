@@ -295,7 +295,7 @@ impl RowModel {
         )
     }
 
-    /// Editing (EDITING-PLAN §4): the children `[at, at + removed)` of container `path` are
+    /// Editing (ARCHITECTURE.md §7.2): the children `[at, at + removed)` of container `path` are
     /// replaced by `inserted` new children. Expanded subtrees of the removed ones are dropped;
     /// ordinals of later expanded children shift by `inserted − removed`. `false` if the
     /// container is not expanded (the root `[]` always is) — then there is nothing to adjust.

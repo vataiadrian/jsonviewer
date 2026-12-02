@@ -74,7 +74,7 @@ fn huge_scalar_does_not_overflow_window() {
     assert!(tape.nodes[0].partial());
     assert!(tape.end <= tape.base + 1 + STRING_SCAN_CAP as u64);
     assert!(tape.nodes.iter().all(|n| n.off <= budget));
-    // A 5 MB string, however, is complete (F4), and parsing continues with the siblings.
+    // A 5 MB string, however, is complete, and parsing continues with the siblings.
     let mut doc5 = b"[\"".to_vec();
     doc5.extend(std::iter::repeat_n(b'x', 5 << 20));
     doc5.extend(b"\",1,2]");
@@ -139,7 +139,7 @@ fn big_children_become_stubs() {
 
 #[test]
 fn errors_have_offsets() {
-    // Tolerant parser (F3): the error is recorded, but parsing continues (only EOF is fatal).
+    // Tolerant parser: the error is recorded, but parsing continues (only EOF is fatal).
     let cases: [(&[u8], ErrorKind, u64, Stop, usize); 6] = [
         (b"[1,]", ErrorKind::TrailingComma, 3, Stop::Complete, 2),
         (b"[01]", ErrorKind::InvalidNumber, 1, Stop::Complete, 2),
@@ -219,7 +219,7 @@ proptest! {
     }
 }
 
-/// E0 open question: can a sibling parse start right after the opening bracket (instead of at
+/// Design check: can a sibling parse start right after the opening bracket (instead of at
 /// the deleted 0th child's checkpoint), and after elements / NDJSON lines "deleted" in place by
 /// overwriting with spaces?
 #[test]

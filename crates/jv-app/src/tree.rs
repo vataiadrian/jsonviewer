@@ -76,13 +76,13 @@ pub enum TreeAction {
 const ROW_H: f32 = 20.0;
 const INDENT: f32 = 16.0;
 const SCROLLBAR_W: f32 = 12.0;
-/// F9: a very long key must not fill the row — the value must stay visible too.
+/// A very long key must not fill the row — the value must stay visible too.
 const MAX_KEY_CHARS: usize = 60;
-/// F6: no further indentation beyond this depth; a depth marker is shown at the start of the row.
+/// No further indentation beyond this depth; a depth marker is shown at the start of the row.
 const MAX_INDENT_DEPTH: usize = 24;
 const MAX_VALUE_CHARS: usize = 400;
 
-/// Left edge of the row content (F6: indentation stops at MAX_INDENT_DEPTH levels).
+/// Left edge of the row content (indentation stops at MAX_INDENT_DEPTH levels).
 fn indent_x(left: f32, path_len: usize) -> f32 {
     left + 6.0 + path_len.saturating_sub(1).min(MAX_INDENT_DEPTH) as f32 * INDENT
 }
@@ -123,7 +123,7 @@ fn row_job(od: &OpenDoc, row: &RowData, pal: &Palette, font: &FontId) -> LayoutJ
         );
     };
     let info = &row.info;
-    // F6: beyond the indentation cap the depth is shown as a number.
+    // Beyond the indentation cap the depth is shown as a number.
     let depth = row.path.len().saturating_sub(1);
     if depth > MAX_INDENT_DEPTH {
         push(&mut job, &format!("»{depth} "), pal.dim);
@@ -200,7 +200,7 @@ fn row_job(od: &OpenDoc, row: &RowData, pal: &Palette, font: &FontId) -> LayoutJ
         Kind::Invalid => push(&mut job, "(!) invalid value", pal.error),
     }
     if info.partial {
-        // A too-long string is not an error, it just doesn't fit in the window (F4); a truncated
+        // A too-long string is not an error, it just doesn't fit in the window (ARCHITECTURE.md §6.2); a truncated
         // container is.
         if info.kind == Kind::String {
             push(&mut job, "  (long string)", pal.dim);
@@ -464,7 +464,7 @@ impl OpenDoc {
                 );
             }
             let galley = painter.layout_job(row_job(self, row, pal, &font));
-            // F8: clip per row — a pile of stacked combining marks (Zalgo) must not bleed into
+            // Clip per row — a pile of stacked combining marks (Zalgo) must not bleed into
             // neighboring rows.
             painter.with_clip_rect(r.intersect(list_rect)).galley(
                 Pos2::new(x + 16.0, y + (ROW_H - galley.size().y) / 2.0),
