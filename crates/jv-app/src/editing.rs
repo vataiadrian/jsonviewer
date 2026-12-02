@@ -767,6 +767,7 @@ mod tests {
             jv_core::search::SearchQuery {
                 text: "vég".into(),
                 case_insensitive: false,
+                ..Default::default()
             },
             10,
             || {},
@@ -784,6 +785,63 @@ mod tests {
         d.discard_sidecar().unwrap();
         drop(d);
         let _ = std::fs::remove_file(&out);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// Key=Value search on the logical content of an edited document: the hit jumps to the
+    /// member's row, and the context highlights the matched value.
+    #[test]
+    fn pair_search_jumps_and_previews_in_an_edited_document() {
+        use jv_core::search::{Scope, SearchEvent, SearchQuery, match_len_at, spawn_search_in};
+        let p = dir().join("pair.ndjson");
+        let mut s = String::new();
+        for i in 0..500 {
+            s.push_str(&format!(
+                "{{\"level\":\"info\",\"msg\":\"m{i} error\"}}
+"
+            ));
+        }
+        std::fs::write(&p, &s).unwrap();
+        let _ = std::fs::remove_file(sidecar::beside(&p));
+        let mut d = open(&p, Mode::Pread);
+        d.commit(&Op::Replace {
+            path: vec![321, 0],
+            value: "\"error\"".into(),
+        })
+        .unwrap();
+        d.commit(&Op::Insert {
+            parent: vec![],
+            at: 10,
+            key: None,
+            value: "{\"msg\": \"level error\", \"level\": \"warn\"}".into(),
+        })
+        .unwrap();
+        let q = SearchQuery {
+            text: "level".into(),
+            case_insensitive: false,
+            scope: Scope::Pair {
+                value: "error".into(),
+            },
+        };
+        let h = spawn_search_in(d.src.reader(&d.path).unwrap(), q.clone(), 10, || {}).unwrap();
+        let mut hits = Vec::new();
+        while let Ok(ev) = h.events.recv_timeout(Duration::from_secs(5)) {
+            match ev {
+                SearchEvent::Hits(v) => hits.extend(v),
+                SearchEvent::Done { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(hits.len(), 1, "only the edited record, not the messages");
+        let hit = hits[0];
+        d.jump_to_offset(hit).unwrap();
+        assert_eq!(d.view.selected, Some(vec![322, 0]));
+        let len = match_len_at(&d.src.read_range(hit, hit + 64), &q) as u64;
+        let (before, m, _) = d.context_at(hit, len, 40);
+        assert_eq!(m, "error");
+        assert!(before.ends_with("{\"level\":\""), "{before:?}");
+        d.discard_sidecar().unwrap();
+        drop(d);
         let _ = std::fs::remove_file(&p);
     }
 }

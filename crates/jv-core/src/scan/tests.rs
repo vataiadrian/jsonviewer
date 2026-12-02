@@ -133,6 +133,7 @@ proptest! {
     fn classify_simd_equals_portable(bytes in prop::collection::vec(any::<u8>(), 64)) {
         let block: [u8; 64] = bytes.try_into().unwrap();
         prop_assert_eq!(classify(&block), classify_portable(&block));
+        prop_assert_eq!(classify_strings(&block), classify_strings_portable(&block));
     }
 
     #[test]

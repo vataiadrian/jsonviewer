@@ -17,7 +17,7 @@ details in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)):
 | First rows on screen | 13–16 ms | 10–13 ms | 12–14 ms | — |
 | Full index (warm cache) | 0.54–0.63 s | 0.44–0.57 s | 2.3–2.7 s | — |
 | Full index, cold, from a 7200 rpm HDD | — | — | — | 360 s (142 MiB/s, disk-bound) |
-| Search (whole file) | ~0.25 s | ~0.25 s | ~1.2 s | — |
+| Search (whole file) | ~0.19 s | ~0.18 s | ~0.84 s | — |
 | Peak memory | ~121 MiB | ~122 MiB | ~127 MiB | 73 MiB peak RSS (indexer) |
 | Scroll frame CPU (p95) | < 1 ms | < 1 ms | < 1 ms | — |
 
@@ -36,8 +36,9 @@ details in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)):
 - **Viewer:** virtualized tree for 100M+ rows, lazy expansion, JSON Path of the selection;
   copy value, JSON Path or a whole subtree; save a subtree to a file; NDJSON shown as one row per
   record.
-- **Search:** background full-file search (also finds JSON-escaped text such as `é`), jump to
-  hit with context, F3 for the next hit.
+- **Search:** background full-file search (also finds JSON-escaped text such as `\u00e9`), in
+  everything or only in keys, only in values, or `key = value` members; jump to hit with context,
+  F3 for the next hit.
 - **Robust input:** tolerant parser for broken / truncated files, UTF-8 BOM, UTF-16 and binary
   detection, very long strings (50 MiB tested), megabytes of whitespace, deep nesting.
 - **Editing** (off by default — the app starts read-only):

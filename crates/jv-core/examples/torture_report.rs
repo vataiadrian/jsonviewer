@@ -170,6 +170,7 @@ fn main() {
             let q = SearchQuery {
                 text: needle.clone(),
                 case_insensitive: false,
+                ..Default::default()
             };
             let mut hits = Vec::new();
             let t = Instant::now();

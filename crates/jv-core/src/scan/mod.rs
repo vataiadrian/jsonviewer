@@ -57,9 +57,40 @@ pub fn classify_portable(block: &[u8; BLOCK]) -> Masks {
     m
 }
 
+/// Only the string-structure classes of a 64-byte block: `"`, `\\`, `\n` (the search's string
+/// tracking; three comparisons per lane instead of [`classify`]'s ten).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StringMasks {
+    pub quote: u64,
+    pub backslash: u64,
+    pub newline: u64,
+}
+
+#[inline]
+pub fn classify_strings(block: &[u8; BLOCK]) -> StringMasks {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: SSE2 is available on every x86_64 CPU (baseline ABI requirement).
+        unsafe { sse2::classify_strings(block) }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        classify_strings_portable(block)
+    }
+}
+
+pub fn classify_strings_portable(block: &[u8; BLOCK]) -> StringMasks {
+    let m = classify_portable(block);
+    StringMasks {
+        quote: m.quote,
+        backslash: m.backslash,
+        newline: m.newline,
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 mod sse2 {
-    use super::{BLOCK, Masks};
+    use super::{BLOCK, Masks, StringMasks};
     use std::arch::x86_64::{
         __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8,
     };
@@ -90,6 +121,21 @@ mod sse2 {
             m.structural |= structural << shift;
             m.ws |= ws << shift;
             m.newline |= newline << shift;
+        }
+        m
+    }
+
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    pub fn classify_strings(block: &[u8; BLOCK]) -> StringMasks {
+        let mut m = StringMasks::default();
+        for (j, lane) in block.as_chunks::<16>().0.iter().enumerate() {
+            // SAFETY: `lane` is a `[u8; 16]` array; loadu does not require alignment.
+            let v = unsafe { _mm_loadu_si128(lane.as_ptr().cast::<__m128i>()) };
+            let shift = 16 * j as u32;
+            m.quote |= eq(v, b'"') << shift;
+            m.backslash |= eq(v, b'\\') << shift;
+            m.newline |= eq(v, b'\n') << shift;
         }
         m
     }

@@ -84,7 +84,7 @@ default (smaller, faster start); `--features wgpu` is available. `serde_json` is
 | UI | Owns `OpenDoc`; applies deltas; renders ~50 visible rows; never waits on background work |
 | `jv-indexer` + scoped reader | Streaming index (§5), order-preserving stitch; cancelled via `Arc<AtomicBool>` when the `IndexHandle` drops |
 | `jv-worker-N` | Dedicated rayon pool of `available_parallelism − 1` threads, so one core stays with the UI (a saturated global pool measurably delayed first frames). Used by indexing and search |
-| `jv-search` | Sequential 16 MiB reads; 1 MiB sub-slices searched on the worker pool |
+| `jv-search` | Sequential 8 MiB reads; sub-slices searched (and scoped) on the worker pool |
 | `jv-watch` | Change detection (§9.4) |
 | `jv-unmap` | Drops the old `Mmap` during an in-place commit; joined only when the file shrinks (Windows cannot truncate a mapped file) |
 | `jv-export`, `jv-shift` | Export of the logical document; tail shift (§11.5) |
@@ -308,15 +308,38 @@ user expanded, not the file.
 ## 8. Search
 
 - Patterns: raw (also matches structure like `"email":`), JSON-escaped (`"` → `\"`) and
-  ASCII-escaped (`é` → `é`, Python's default), deduplicated into one aho-corasick automaton.
-  Case-insensitive mode folds ASCII only.
-- `jv-search` reads sequentially in 16 MiB blocks (bounded working set, HDD-friendly) and searches
-  1 MiB sub-slices in parallel, overlapping boundaries by `longest pattern − 1`.
+  ASCII-escaped (`é` → `\u00e9`, Python's default; either hex case), deduplicated into one
+  aho-corasick automaton. Case-insensitive mode folds ASCII only.
+- `jv-search` reads sequentially in 8 MiB blocks into a buffer allocated once (bounded working
+  set, HDD-friendly) and searches 1 MiB sub-slices in parallel, overlapping boundaries by
+  `longest pattern − 1`. 8 MiB measured faster than 16 MiB: the block stays in cache across the
+  passes below.
+- **Scope** (`search::Scope`, the bar's All | Key | Value | Key=Value) is applied in the worker,
+  before the hit cap and the count, so a value hit after 10,000 key hits is still found.
+  - String structure without parsing: simdjson stage 1 on 64-byte words
+    (`scan::classify_strings` + `EscapeScanner`). A `"` after an even backslash run is a
+    delimiter; the in-string state is the delimiter parity. 256 KiB chunks run in parallel, their
+    entry states come from a prefix over the chunks, and the state is carried across blocks. A raw
+    `\n` cannot occur inside a valid string, so it ends one: a truncated NDJSON line does not
+    invert the rest of the file.
+  - Key or value: a hit must lie inside one string; the first non-whitespace byte after the
+    closing quote is `:` for a key. Outside strings only a run of number / literal bytes is a
+    value. Hits in a string still open at the block end wait for the next block (`Pending`).
+  - Key=Value searches the value; each candidate's member key is checked backwards
+    (`"key" ws : ws`, the whole key, any of its escape forms), using 64 KiB of history kept
+    before each block; a value in flight at a block boundary carries its result. One hit per
+    member, at the first occurrence; scalar values only (string, number, literal: an array
+    element is not a member value). Empty value: every member with exactly that key; empty key: a
+    value search.
+  - Tests: an independent recursive tokenizer as oracle (`search/tests.rs`, random documents,
+    pretty / compact / ASCII-escaped, NDJSON, random block / sub-slice / history sizes), the word
+    layer against a byte-by-byte reference, and the edited view (`PieceReader`) with `locate`.
 - ≤ 10,000 hit offsets kept (80 KB); the total keeps counting. The UI drains hits with `try_recv`
   and jumps to the first. Jump = `locate` → `RowModel::reveal` → scroll; hits in punctuation are
   skipped; a hit in the unindexed part reports "not indexed yet".
 - Hit context: ±40 bytes under the search bar, trimmed to whole UTF-8 characters
-  (`util::utf8_bounds`), highlighted with the length of the variant that matched.
+  (`util::utf8_bounds`), highlighted with the length of the variant that matched (for
+  Key=Value: the value).
 - An edited document is searched through `PieceReader` (logical offsets). After a reload or edit
   hits are marked stale ("Search again"); no automatic re-search (on 50 GiB it would fight the
   indexer for the disk).
@@ -603,7 +626,8 @@ from `testdata/measure.ps1` (`--measure`), library numbers from `cargo bench` /
 | Index pipeline, `cargo bench` (64 MiB) | 1.66–1.69 GiB/s; Pass A 9.9 GiB/s, Pass B ~2 GiB/s per thread; stitch 6.9 / 5.8 GiB/s, 2.1 / 3.9 % of tokens replayed (JSON / NDJSON) |
 | Chunk tuning (`index_file`, 1 GiB) | 512 KiB × 17: 1904 MiB/s, 36 MiB peak RSS (4 MiB × 6: 1202 MiB/s, 80 MiB) |
 | Cold, HDD | 1–5 GiB: 183–187 MiB/s; **50 GiB** (> RAM): 360 s, 142 MiB/s, first delta 4.3 ms, peak RSS 73 MiB |
-| Search, first hit / full (JSON 1 GiB / NDJSON 1 GiB / JSON 5 GiB) | 133 / 254, 133 / 242, 16 / 1162 ms (3.58 M hits) |
+| Search, first hit / full (JSON 1 GiB / NDJSON 1 GiB / JSON 5 GiB) | 99 / 187, 100 / 184, 16 / 840 ms (3.58 M hits) |
+| Scoped search, 1 GiB warm (`examples/search_bench.rs`; All for comparison) | All 120–150 ms; Value / Key / Key=Value 145–250 ms, up to ~420 ms with millions of candidates (a key in every record) |
 | Jump to hit (`locate` + `reveal`) | 0.6–0.9 ms |
 | Scroll CPU per frame, p95 (mmap) | 0.14–0.74 ms of the 16.7 ms budget |
 | pread, 1 / 5 GiB | first rows 13 / 15 ms, scroll p95 1.21 / 1.09 ms, jump 0.9 / 1.2 ms, memory as mmap |
@@ -680,6 +704,8 @@ cache pages, and the first commit's flush writes out the whole copy (seconds).
 ## 15. Known limitations
 
 - Search: case folding is ASCII-only; a hit in the unindexed part waits for indexing.
+  Key=Value does not match array elements, nor a key whose text plus the whitespace before its
+  value exceeds 64 KiB.
 - Change detection misses a same-size rewrite within the timestamp resolution.
 - `--mmap` on Unix can still die with SIGBUS if the file is truncated before the next poll (or
   while unfocused).

@@ -349,6 +349,97 @@ fn deleting_first_child_of_big_container_keeps_navigation() {
 }
 
 #[test]
+fn scoped_search_over_the_edited_view() {
+    use crate::search::{Scope, SearchEvent, SearchQuery, search_impl};
+    let mut doc = String::from("[\n");
+    for i in 0..80 {
+        doc.push_str(&format!("  {{\"status\": \"ok\", \"id\": {i}}},\n"));
+    }
+    doc.push_str("  {\"status\": \"ok\", \"id\": 80}\n]\n");
+    for mode in [Mode::Mmap, Mode::Pread] {
+        let mut c = open(doc.as_bytes(), Format::Json, mode);
+        c.apply(&Op::Replace {
+            path: vec![0, 5, 0],
+            value: "\"fatal error \\\"x\\\"\"".into(),
+        })
+        .unwrap();
+        c.apply(&Op::Insert {
+            parent: vec![0, 40],
+            at: 2,
+            key: Some("név".into()),
+            value: "\"\\u00e9rt\\u00e9k\"".into(),
+        })
+        .unwrap();
+        c.apply(&Op::Replace {
+            path: vec![0, 70, 0],
+            value: "\"error\"".into(),
+        })
+        .unwrap();
+        c.apply(&Op::Rename {
+            path: vec![0, 70, 1],
+            key: "status code".into(),
+        })
+        .unwrap();
+        c.apply(&Op::Delete { path: vec![0, 10] }).unwrap();
+        let bytes = c.bytes();
+        let pair = |k: &str, v: &str| SearchQuery {
+            text: k.into(),
+            case_insensitive: false,
+            scope: Scope::Pair { value: v.into() },
+        };
+        let plain = |t: &str, scope: Scope| SearchQuery {
+            text: t.into(),
+            case_insensitive: false,
+            scope,
+        };
+        let cases = [
+            (pair("status", "error"), 2),
+            (pair("status", "\"x\""), 1),
+            (pair("név", "érték"), 1),
+            (pair("status code", ""), 1),
+            (pair("status", ""), 80),
+            (plain("status", Scope::Keys), 81),
+            (plain("error", Scope::Values), 2),
+            (plain("érték", Scope::Values), 1),
+            (plain("név", Scope::Keys), 1),
+        ];
+        let doc = Doc::with_index(&c.src, c.src.index(&c.skel), &c.cfg);
+        for (q, n) in &cases {
+            let mut hits = Vec::new();
+            let total = search_impl(
+                c.src.reader(&c.path).unwrap(),
+                q,
+                usize::MAX,
+                97,
+                13,
+                40,
+                &std::sync::atomic::AtomicBool::new(false),
+                |e| {
+                    if let SearchEvent::Hits(h) = e {
+                        hits.extend(h);
+                    }
+                },
+            )
+            .unwrap();
+            assert_eq!(total, *n, "{q:?}");
+            assert_eq!(hits, crate::search::tests::expected(&bytes, q), "{q:?}");
+            // Every pair hit locates into the member with that key.
+            if let Scope::Pair { .. } = q.scope {
+                for &h in &hits {
+                    let path = doc.locate(h);
+                    let jp = doc.json_path(&path);
+                    assert!(
+                        jp.ends_with(&format!(".{}", q.text))
+                            || jp.ends_with(&format!("['{}']", q.text)),
+                        "{jp} for {q:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn torn_sidecar_tail_is_cut_at_last_good_record() {
     let mut c = open(b"[1,2,3]", Format::Json, Mode::Pread);
     let header = Header {

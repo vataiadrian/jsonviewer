@@ -9,7 +9,9 @@ use crate::watch::{FileState, FileWatch, WATCH_INTERVAL};
 use eframe::egui::{self, Key, Modifiers, RichText, ThemePreference};
 use jv_core::CoreError;
 use jv_core::edit::ops::Op;
-use jv_core::search::{SearchEvent, SearchHandle, SearchQuery, spawn_search, spawn_search_in};
+use jv_core::search::{
+    Scope, SearchEvent, SearchHandle, SearchQuery, spawn_search, spawn_search_in,
+};
 use jv_core::source::{Content, Mode};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -65,10 +67,44 @@ pub struct Args {
 /// Store the offsets of this many hits (80 KB); the count keeps going beyond that.
 const MAX_HITS: usize = 10_000;
 
+/// What the search bar searches in (the [`Scope`] without its value text).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScopeUi {
+    #[default]
+    All,
+    Keys,
+    Values,
+    Pair,
+}
+
+impl ScopeUi {
+    const ALL: [(ScopeUi, &'static str, &'static str); 4] = [
+        (
+            ScopeUi::All,
+            "All",
+            "Anywhere: keys, values and structure (e.g. \"email\":)",
+        ),
+        (ScopeUi::Keys, "Key", "Only inside object keys"),
+        (
+            ScopeUi::Values,
+            "Value",
+            "Only inside values: strings that are not keys, numbers, true / false / null",
+        ),
+        (
+            ScopeUi::Pair,
+            "Key=Value",
+            "Members whose key is exactly the given key and whose value (string, number,              true / false / null) contains the given text; one hit per member. Empty value:              any value. Array elements are not member values",
+        ),
+    ];
+}
+
 #[derive(Default)]
 pub struct SearchUi {
     pub open: bool,
     pub text: String,
+    /// The value half of a Key=Value search (`text` is the key then).
+    pub value_text: String,
+    pub scope: ScopeUi,
     pub case_insensitive: bool,
     pub handle: Option<SearchHandle>,
     pub query: Option<SearchQuery>,
@@ -87,6 +123,24 @@ pub struct SearchUi {
     pub context: Option<(String, String, String)>,
     /// After a reload: the previous hits (offsets) are stale, the search must be rerun.
     pub stale: bool,
+}
+
+impl SearchUi {
+    /// The query the bar currently describes.
+    pub fn query(&self) -> SearchQuery {
+        SearchQuery {
+            text: self.text.clone(),
+            case_insensitive: self.case_insensitive,
+            scope: match self.scope {
+                ScopeUi::All => Scope::All,
+                ScopeUi::Keys => Scope::Keys,
+                ScopeUi::Values => Scope::Values,
+                ScopeUi::Pair => Scope::Pair {
+                    value: self.value_text.clone(),
+                },
+            },
+        }
+    }
 }
 
 /// Change-watcher notice (ARCHITECTURE.md §9.4).
@@ -230,6 +284,7 @@ impl App {
     pub fn open(&mut self, path: PathBuf) {
         self.search = SearchUi {
             case_insensitive: self.search.case_insensitive,
+            scope: self.search.scope,
             ..Default::default()
         };
         self.open_with(path, None);
@@ -425,11 +480,8 @@ impl App {
 
     pub fn start_search(&mut self) {
         let Some(d) = &self.doc else { return };
-        let q = SearchQuery {
-            text: self.search.text.clone(),
-            case_insensitive: self.search.case_insensitive,
-        };
-        if q.text.is_empty() {
+        let q = self.search.query();
+        if q.hit_text().is_empty() {
             return;
         }
         let s = &mut self.search;
@@ -1361,26 +1413,51 @@ impl App {
         let mut close = false;
         ui.horizontal(|ui| {
             ui.label("Search:");
+            for (scope, label, tip) in ScopeUi::ALL {
+                ui.selectable_value(&mut self.search.scope, scope, label)
+                    .on_hover_text(tip);
+            }
+            let pair = self.search.scope == ScopeUi::Pair;
+            let hint = match self.search.scope {
+                ScopeUi::All => "key or value…",
+                ScopeUi::Keys => "text in a key…",
+                ScopeUi::Values => "text in a value…",
+                ScopeUi::Pair => "key (exact)",
+            };
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut self.search.text)
-                    .desired_width(320.0)
-                    .hint_text("key or value…"),
+                    .desired_width(if pair { 160.0 } else { 320.0 })
+                    .hint_text(hint),
             );
+            let value_resp = pair.then(|| {
+                ui.label("=");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.search.value_text)
+                        .desired_width(160.0)
+                        .hint_text("value contains…"),
+                )
+                .on_hover_text("Empty: any value")
+            });
             if self.search.focus {
                 resp.request_focus();
                 self.search.focus = false;
             }
-            self.search.has_focus = resp.has_focus();
-            if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                let same = self.search.query.as_ref().is_some_and(|q| {
-                    q.text == self.search.text && q.case_insensitive == self.search.case_insensitive
-                });
+            let fields = [Some(&resp), value_resp.as_ref()];
+            self.search.has_focus = fields.iter().flatten().any(|r| r.has_focus());
+            let entered = fields.iter().flatten().any(|r| r.lost_focus())
+                && ui.input(|i| i.key_pressed(Key::Enter));
+            if entered {
+                let same = self.search.query.as_ref() == Some(&self.search.query());
                 if same && !self.search.hits.is_empty() {
                     nav = Some(!ui.input(|i| i.modifiers.shift));
                 } else {
                     start = true;
                 }
-                self.search.focus = true;
+                // Keep typing where Enter was pressed.
+                match &value_resp {
+                    Some(v) if v.lost_focus() => v.request_focus(),
+                    _ => self.search.focus = true,
+                }
             }
             ui.toggle_value(&mut self.search.case_insensitive, "Aa")
                 .on_hover_text("ASCII case-insensitive");

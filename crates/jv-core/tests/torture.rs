@@ -33,6 +33,7 @@ fn search(bytes: &[u8], needle: &str) -> Vec<u64> {
     let q = SearchQuery {
         text: needle.into(),
         case_insensitive: false,
+        ..Default::default()
     };
     let mut hits = Vec::new();
     search_reader_with(
