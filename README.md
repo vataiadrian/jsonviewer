@@ -39,9 +39,12 @@ details in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)):
 - **Search:** background full-file search (also finds JSON-escaped text such as `\u00e9`), in
   everything or only in keys, only in values, or `key = value` members; jump to hit with context,
   F3 for the next hit.
-- **jq queries** (Ctrl+J): run a jq filter on the selected node (up to 8 MiB) with jaq, in a
-  separate, memory-limited worker process: Cancel is instant, and a runaway filter cannot freeze or
-  crash the viewer. Pending edits are part of the input; click a result to jump to its record.
+- **jq queries** (Ctrl+J): run a jq filter with jaq, in a separate, memory-limited worker
+  process: Cancel is instant, and a runaway filter cannot freeze or crash the viewer. Either on the
+  selected node (up to 8 MiB), or **streamed** over every NDJSON record / array element on all
+  cores (~200 MiB/s, ~800 MiB/s with the automatic prefilter of `select(.field == "text")`).
+  Pending edits are part of the input; click a result to jump to its record; **Export…** writes
+  every output to a JSON Lines file.
 - **Robust input:** tolerant parser for broken / truncated files, UTF-8 BOM, UTF-16 and binary
   detection, very long strings (50 MiB tested), megabytes of whitespace, deep nesting.
 - **Editing** (off by default — the app starts read-only):
