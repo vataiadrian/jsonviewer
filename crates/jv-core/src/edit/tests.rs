@@ -348,6 +348,51 @@ fn deleting_first_child_of_big_container_keeps_navigation() {
     assert_eq!(v[0].as_array().unwrap().len(), 59);
 }
 
+/// A snapshot of any logical range (sent to the jq worker) reads back exactly that range of the
+/// edited view, including add-buffer bytes larger than a protocol frame.
+#[test]
+fn snapshot_of_a_range_reads_the_edited_bytes() {
+    use crate::edit::reader::PieceReader;
+    use std::io::Read;
+    let mut doc = String::from("[\n");
+    for i in 0..60 {
+        doc.push_str(&format!("  {{\"id\": {i}, \"v\": \"x{i}\"}},\n"));
+    }
+    doc.push_str("  {\"id\": 60, \"v\": \"x60\"}\n]\n");
+    let big = format!("\"{}\"", "b".repeat(1_300_000));
+    let mut c = open(doc.as_bytes(), Format::Json, Mode::Pread);
+    c.apply(&Op::Replace {
+        path: vec![0, 3, 1],
+        value: big,
+    })
+    .unwrap();
+    c.apply(&Op::Delete { path: vec![0, 20] }).unwrap();
+    c.apply(&Op::Insert {
+        parent: vec![0, 30],
+        at: 1,
+        key: Some("new".into()),
+        value: "[1, 2, 3]".into(),
+    })
+    .unwrap();
+    let bytes = c.bytes();
+    let n = bytes.len() as u64;
+    let mut ranges = vec![(0, n), (0, 0), (n, n), (5, 1_300_100), (40, 41)];
+    for k in 1..40u64 {
+        let a = (k * 7919 * 131) % n;
+        let b = (a + k * k * 1013).min(n);
+        ranges.push((a, b));
+    }
+    for (a, b) in ranges {
+        let (pieces, add) = c.src.snapshot(a, b);
+        assert!(add.len() as u64 <= b - a, "only add bytes inside the range travel");
+        let mut r = PieceReader::from_parts(std::fs::File::open(&c.path).unwrap(), pieces, add);
+        assert_eq!(r.total(), b - a);
+        let mut got = Vec::new();
+        r.read_to_end(&mut got).unwrap();
+        assert!(got == bytes[a as usize..b as usize], "range {a}..{b}");
+    }
+}
+
 #[test]
 fn scoped_search_over_the_edited_view() {
     use crate::search::{Scope, SearchEvent, SearchQuery, search_impl};

@@ -33,7 +33,60 @@ impl EditedSource {
     }
 }
 
+impl EditedSource {
+    /// Snapshot of the logical range `[a, b)` for a reader in another process: the pieces
+    /// covering it (logical position 0 = `a`), add-buffer bytes copied and rebased into the
+    /// returned buffer. Only the add bytes inside the range travel.
+    pub fn snapshot(&self, a: u64, b: u64) -> (Vec<Piece>, Vec<u8>) {
+        let mut out = Vec::new();
+        let mut add = Vec::new();
+        let mut pos = 0u64;
+        for p in self.map.pieces.pieces() {
+            let (s, e) = (pos.max(a), (pos + p.len).min(b));
+            if s < e {
+                let skip = s - pos;
+                let len = e - s;
+                match p.buf {
+                    Buf::Orig => out.push(Piece {
+                        buf: Buf::Orig,
+                        start: p.start + skip,
+                        len,
+                    }),
+                    Buf::Add => {
+                        let from = usize::try_from(p.start + skip).unwrap_or(usize::MAX);
+                        let to = from.saturating_add(usize::try_from(len).unwrap_or(usize::MAX));
+                        out.push(Piece {
+                            buf: Buf::Add,
+                            start: add.len() as u64,
+                            len,
+                        });
+                        add.extend_from_slice(self.map.add.get(from..to).unwrap_or(&[]));
+                    }
+                }
+            }
+            pos += p.len;
+            if pos >= b {
+                break;
+            }
+        }
+        (out, add)
+    }
+}
+
 impl PieceReader {
+    /// Reader over a snapshot (see [`EditedSource::snapshot`]); `file` is the base file.
+    pub fn from_parts(file: File, pieces: Vec<Piece>, add: Vec<u8>) -> Self {
+        let total = pieces.iter().map(|p| p.len).sum();
+        Self {
+            file,
+            pieces,
+            add: Arc::new(add),
+            idx: 0,
+            off: 0,
+            total,
+        }
+    }
+
     pub fn total(&self) -> u64 {
         self.total
     }

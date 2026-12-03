@@ -1,0 +1,268 @@
+//! The `--jq-worker` process: reads one job from stdin, writes messages to stdout
+//! ([`super::proto`]). Everything here may die at any moment (stack overflow, memory limit,
+//! kill on Cancel); the parent classifies the exit.
+
+use super::engine::{Program, RunEnd};
+use super::proto::{self, Job, Mode, Msg, Output, Progress};
+use super::{sandbox, val, write};
+use crate::edit::reader::PieceReader;
+use std::io::{self, BufWriter, Read, Write};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Stack of the thread that parses, runs jaq and drops the values: reserved, committed only as
+/// used. Measured need (release, `jq_worker::measure_stack_per_level`) on a 1024-deep input:
+/// ≤ 1.1 KB per level (`tojson`; `walk` 0.9, `paths` 0.5, parse + drop + write 0.14), so 1024
+/// levels need ~1.1 MiB — more than a default 1 MiB Windows thread. A jq-defined recursive
+/// function costs ~3.5 KB per call: 64 MiB allows ~18,000 calls, and a runaway recursion
+/// overflows it quickly, well below the memory limit.
+pub const STACK: usize = 64 << 20;
+/// The parent closed our stdin (or died).
+pub const EXIT_PARENT_GONE: i32 = 70;
+/// The job could not be read.
+pub const EXIT_BAD_JOB: i32 = 71;
+/// The limits could not be applied; nothing ran.
+pub const EXIT_NO_SANDBOX: i32 = 72;
+
+/// Longest error text sent in one message.
+const MAX_TEXT: usize = 64 << 10;
+
+#[derive(Default)]
+struct Stats {
+    bytes: AtomicU64,
+    records: AtomicU64,
+    outputs: AtomicU64,
+    errors: AtomicU64,
+}
+
+impl Stats {
+    fn snapshot(&self) -> Progress {
+        Progress {
+            bytes: self.bytes.load(Ordering::Relaxed),
+            records: self.records.load(Ordering::Relaxed),
+            outputs: self.outputs.load(Ordering::Relaxed),
+            errors: self.errors.load(Ordering::Relaxed),
+            rss: memory_stats::memory_stats().map_or(0, |m| m.physical_mem as u64),
+        }
+    }
+}
+
+type Out = Arc<Mutex<BufWriter<io::Stdout>>>;
+
+fn send(out: &Out, m: &Msg, flush: bool) {
+    let ok = out.lock().is_ok_and(|mut w| {
+        proto::write_msg(&mut *w, m).is_ok() && (!flush || w.flush().is_ok())
+    });
+    if !ok {
+        std::process::exit(EXIT_PARENT_GONE);
+    }
+}
+
+fn cut(mut s: String, max: usize) -> String {
+    if s.len() > max {
+        let mut i = max;
+        while !s.is_char_boundary(i) {
+            i -= 1;
+        }
+        s.truncate(i);
+        s.push('…');
+    }
+    s
+}
+
+/// Entry point of `jsonviewer --jq-worker`; returns the exit code.
+pub fn main() -> i32 {
+    let mut input = io::stdin();
+    let job = match proto::read_job(&mut input) {
+        Ok(j) => j,
+        Err(e) => {
+            eprintln!("jq worker: {e}");
+            return EXIT_BAD_JOB;
+        }
+    };
+    // `JV_JQ_STACK` (bytes): override for measuring the stack need per nesting level.
+    let stack = std::env::var("JV_JQ_STACK")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(STACK);
+    if let Err(e) = sandbox::limit_self(job.limits.memory, stack as u64) {
+        eprintln!("jq worker: cannot apply the limits: {e}");
+        return EXIT_NO_SANDBOX;
+    }
+    // EOF on stdin = the parent is gone: do not outlive it (Windows: the job kills us too).
+    let watch = std::thread::Builder::new()
+        .name("jv-jq-stdin".into())
+        .stack_size(64 << 10)
+        .spawn(move || {
+            let mut b = [0u8; 64];
+            loop {
+                match input.read(&mut b) {
+                    Ok(0) | Err(_) => std::process::exit(EXIT_PARENT_GONE),
+                    Ok(_) => {}
+                }
+            }
+        });
+    if watch.is_err() {
+        return EXIT_NO_SANDBOX;
+    }
+    let out: Out = Arc::new(Mutex::new(BufWriter::with_capacity(
+        256 << 10,
+        io::stdout(),
+    )));
+    let stats = Arc::new(Stats::default());
+    let stop = Arc::new(AtomicBool::new(false));
+    let ticker = {
+        let (out, stats, stop) = (out.clone(), stats.clone(), stop.clone());
+        std::thread::Builder::new()
+            .name("jv-jq-progress".into())
+            .stack_size(256 << 10)
+            .spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(100));
+                    send(&out, &Msg::Progress(stats.snapshot()), true);
+                }
+            })
+    };
+    let run = {
+        let (out, stats) = (out.clone(), stats.clone());
+        std::thread::Builder::new()
+            .name("jv-jq-run".into())
+            .stack_size(stack)
+            .spawn(move || execute(&job, &out, &stats))
+    };
+    let done = match run.map(|h| h.join()) {
+        Ok(Ok(done)) => done,
+        Ok(Err(_)) => Msg::Done {
+            halt: None,
+            error: Some("internal error in the jq worker (panic)".into()),
+        },
+        Err(e) => Msg::Done {
+            halt: None,
+            error: Some(format!("cannot start the jq thread: {e}")),
+        },
+    };
+    stop.store(true, Ordering::Relaxed);
+    if let Ok(t) = ticker {
+        let _ = t.join();
+    }
+    send(&out, &Msg::Progress(stats.snapshot()), false);
+    send(&out, &done, true);
+    0
+}
+
+fn done_error(msg: impl Into<String>) -> Msg {
+    Msg::Done {
+        halt: None,
+        error: Some(cut(msg.into(), MAX_TEXT)),
+    }
+}
+
+fn execute(job: &Job, out: &Out, stats: &Stats) -> Msg {
+    let t = Instant::now();
+    let program = match Program::compile(&job.filter) {
+        Ok(p) => p,
+        Err(e) => {
+            send(out, &Msg::CompileError(cut(e, MAX_TEXT)), true);
+            return Msg::Done {
+                halt: None,
+                error: None,
+            };
+        }
+    };
+    let micros = u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX);
+    send(out, &Msg::Compiled { micros }, true);
+
+    match job.mode {
+        Mode::Single => {
+            let len = job.len();
+            if len > job.limits.input {
+                return done_error(format!(
+                    "the input is {len} bytes, more than the {} byte limit",
+                    job.limits.input
+                ));
+            }
+            let bytes = match read_all(job, len) {
+                Ok(b) => b,
+                Err(e) => return done_error(format!("cannot read the input: {e}")),
+            };
+            stats.bytes.store(len, Ordering::Relaxed);
+            let value = match val::parse(&bytes, job.limits.depth as usize) {
+                Ok(v) => v,
+                Err(e) => {
+                    stats.errors.store(1, Ordering::Relaxed);
+                    return done_error(format!(
+                        "the input is not valid JSON: {} at byte {}",
+                        e.msg,
+                        job.offset + e.offset as u64
+                    ));
+                }
+            };
+            drop(bytes);
+            stats.records.store(1, Ordering::Relaxed);
+            let end = run_one(job, &program, value, job.offset, out, stats);
+            match end {
+                RunEnd::Finished | RunEnd::Stopped => Msg::Done {
+                    halt: None,
+                    error: None,
+                },
+                RunEnd::Halted(c) => Msg::Done {
+                    halt: Some(c),
+                    error: None,
+                },
+                RunEnd::Error(e) => done_error(e),
+            }
+        }
+    }
+}
+
+fn read_all(job: &Job, len: u64) -> io::Result<Vec<u8>> {
+    let file = std::fs::File::open(&job.base)?;
+    let mut r = PieceReader::from_parts(file, job.pieces.clone(), job.add.clone());
+    let mut buf = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
+    r.read_to_end(&mut buf)?;
+    if buf.len() as u64 != len {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "the file changed while reading",
+        ));
+    }
+    Ok(buf)
+}
+
+/// Runs the program on one record; sends the first `max_outputs` outputs with their text.
+fn run_one(
+    job: &Job,
+    program: &Program,
+    input: jaq_json::Val,
+    offset: u64,
+    out: &Out,
+    stats: &Stats,
+) -> RunEnd {
+    let style = if job.pretty {
+        write::Style::PRETTY
+    } else {
+        write::Style::COMPACT
+    };
+    let preview = (job.limits.preview as usize).min(proto::MAX_FRAME - 1024);
+    program.run(input, |v| {
+        let n = stats.outputs.fetch_add(1, Ordering::Relaxed);
+        if n < job.limits.max_outputs {
+            let mut text = Vec::new();
+            let complete = write::write(&v, style, preview, &mut text);
+            let text = String::from_utf8(text)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+            send(
+                out,
+                &Msg::Output(Output {
+                    offset,
+                    ordinal: n,
+                    truncated: !complete,
+                    text,
+                }),
+                false,
+            );
+        }
+        true
+    })
+}

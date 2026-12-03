@@ -57,6 +57,7 @@ UI, binary `jsonviewer`.
 | `jv-core/src/bytes.rs`, `text.rs` | `ByteSource` / `Bytes` views with absolute offsets; bounded string decoding, JSON Path segments |
 | `jv-core/src/pool.rs`, `config.rs` | Worker pool; `IndexConfig` defaults and validation |
 | `jv-core/src/edit/` | Editing engine and commit paths (§10, §11) |
+| `jv-core/src/jq/` | jq filters with jaq in the `--jq-worker` process: converter, writer, engine, protocol, worker, parent side, limits (§16) |
 | `jv-app/src/app.rs` | Toolbar, search bar, status bar, notices, commit / export / finalize orchestration |
 | `jv-app/src/doc.rs` | `OpenDoc`: Source + delta-built Skeleton + RowModel + path→`NodeRef` cache + visible-row cache |
 | `jv-app/src/tree.rs` | Custom virtualized tree list (`u64` row index) |
@@ -88,13 +89,14 @@ default (smaller, faster start); `--features wgpu` is available. `serde_json` is
 | `jv-watch` | Change detection (§9.4) |
 | `jv-unmap` | Drops the old `Mmap` during an in-place commit; joined only when the file shrinks (Windows cannot truncate a mapped file) |
 | `jv-export`, `jv-shift` | Export of the logical document; tail shift (§11.5) |
+| `jv-jq`, `jv-jq-send`, `jv-jq-err` | jq worker process: reads its messages, sends the job then holds stdin open, collects stderr (§16). The worker itself runs jaq on a 64 MiB-stack thread |
 
 - **Wake-ups:** background threads call `notify` (`request_repaint`) per event — no polling. While
   work runs, a 250 ms safety heartbeat; while a view restore is pending, 100 ms. Idle: 0 % CPU.
 - **Progressive open:** the first chunk is 1 MiB and its delta is sent at once; later deltas every
   32 MiB. `OpenDoc::open` waits ≤ 25 ms for the first delta, so the first frame already shows rows.
 - **Panic isolation:** worker tasks and background threads run under `catch_unwind`; indexer
-  failures arrive as `IndexEvent::Failed`.
+  failures arrive as `IndexEvent::Failed`. jq filters run in a separate process (§16).
 - **Open lifecycle (`App::open_with`):** cancel search → drop the doc (index cancelled, mapping /
   handle closed, sidecar flushed, lock released) → only then `Source::open`. Open errors (sharing
   violation 32/33, not found, permission) offer "Retry (F5)" and keep the saved view.
@@ -660,6 +662,8 @@ cache pages, and the first commit's flush writes out the whole copy (seconds).
 - CI (`.github/workflows/release.yml`, `v*` tags or manual): clippy `-D warnings` + release tests on
   `windows-latest` and `ubuntu-22.04`; Windows exe with import check; Linux binary + AppImage;
   GitHub Release on tags.
+- jq (§16) adds ~2.3 MiB to the Windows exe (11.8 MB release), no new import; the worker is the
+  same executable started with `--jq-worker`.
 - XWayland: winit 0.30 ignores `WINIT_UNIX_BACKEND`; run `env -u WAYLAND_DISPLAY jsonviewer file.json`.
 
 ## 14. Testing
@@ -699,6 +703,11 @@ cache pages, and the first commit's flush writes out the whole copy (seconds).
   directory): `live_reflink_with_real_block_clone` (the reflink oracle with real cloning) and
   `live_reflink_large_file_clones_almost_everything` (non-cluster-multiple length, ≤ 4 clusters
   written).
+- **jq** (`jq/tests.rs`, `tests/jq_worker.rs`): converter and writer ≡ serde_json (proptest, compact
+  and pretty), escapes and surrogates, 100,000-level input, `env` / `$ENV` / imports refused, `halt`
+  and errors, protocol round trip with a > 1 MiB add buffer, snapshot of random edited ranges; with
+  the real binary: Cancel, stack overflow, memory limit, deep input, output caps, the edited view;
+  `measure_stack_per_level` (ignored) bisects the stack need.
 - **Benchmarks:** `benches/index.rs`, `benches/editmap.rs`; app scenarios via `--measure`.
 
 ## 15. Known limitations
@@ -723,3 +732,75 @@ cache pages, and the first commit's flush writes out the whole copy (seconds).
 - No NDJSON "delete + append new version at end" mode (it would reorder records).
 - Binaries are unsigned (SmartScreen / Gatekeeper); Linux needs glibc ≥ 2.35 and an XDG portal for
   file dialogs.
+- jq: the worker's memory limit is soft on macOS (RSS watchdog); the Linux / macOS limits are
+  compiled and clippy-checked but were run only on Windows so far. A filter that recurses (or an
+  input nested) past the 64 MiB stack ends the worker, not the app.
+
+## 16. jq queries
+
+jq filters run with jaq (`jaq-core` 3.1, `jaq-std` 3.0, `jaq-json` 2.0) in a **separate worker
+process**: `jsonviewer --jq-worker`, the same executable. Background and alternatives:
+`docs/JQ-RESEARCH.md`. In-process execution is ruled out: `def f: f; f` never returns and calls no
+value hook, `def f: [f]; f` overflows any stack, and a 100,000-level input overflows jaq's own
+parser (all measured). A killed process is the only reliable Cancel.
+
+### 16.1 Engine (`jv-core/src/jq/`)
+
+| Module | Content |
+|---|---|
+| `val.rs` | Bytes → `jaq_json::Val`: strict RFC 8259, iterative, nesting limit 1024 (deeper = error, not a crash); the limit also bounds the recursive `Drop` / `Display` of `Val`. Numbers keep their literal (`Num::Dec`: `1.10` stays `1.10`, big integers exact); invalid UTF-8 is kept; lone surrogates → U+FFFD |
+| `write.rs` | `Val` → JSON, iterative, compact or pretty, cut at a byte limit on a UTF-8 boundary. Always valid JSON: NaN → `null`, ±Infinity → ±1.7976931348623157e+308 (as jq) |
+| `engine.rs` | Compile and run. Full `jaq-std` (regex, time, math, formats) **without `env`**; `$ENV` is not bound; module and data imports (`import`, `include`, `import … as $x`) are refused, so a filter cannot read files; `input` / `inputs` do not exist. Exceptions go through `Exn::get_err` / `get_halt` — never `unwrap_valr`, which calls `process::exit` on `halt` (a test scans the sources) |
+| `proto.rs` | Frames `[u32 len][u8 kind][payload]` ≤ 1 MiB, hand-encoded |
+| `worker.rs`, `client.rs`, `sandbox.rs` | The worker process; the parent side; limits |
+
+Full `jaq-std` vs a slim build (core natives + a reduced `defs.jq`, no `jiff`), measured on the
+release binary: +2.21 MiB vs +1.30 MiB; the 0.92 MiB difference buys regex, dates, `@base64` /
+`@uri` / `@html` / `@sh`, math and `debug`. **No new DLL**: the Windows import list stays at the
+same 22 system DLLs (`tools/pe_imports.py`). Linux size not measured yet.
+
+### 16.2 Worker protocol
+
+Parent → worker: a `Job` frame (base path, logical offset, mode, filter, limits, snapshot sizes),
+then the snapshot in 512 KiB `Pieces` / `Add` frames, then `End`; stdin then stays open and EOF
+means the parent is gone. Worker → parent: `Compiled` / `CompileError`, `Progress` every 100 ms
+(bytes, records, outputs, errors, the worker's own RSS), `Output` (record offset, ordinal, text
+preview, truncated flag), `RecordError`, `Done` (halt code or error).
+
+- **The worker reads the file itself.** The job carries a snapshot of the logical range: the
+  pieces covering `[a, b)` (`EditedSource::snapshot`) with only the add-buffer bytes inside the
+  range, rebased. The worker reads them through `PieceReader::from_parts` with pread (no mmap, so
+  no SIGBUS on Unix). Pending sidecar edits are therefore part of every query, and nothing passes
+  through the UI process twice. An add buffer can exceed a frame (drafts go up to 16 MiB), hence
+  the chunking; `read_job` checks the announced sizes and that every add piece lies inside the
+  buffer.
+- **Snapshot semantics.** Edits made during a run do not affect it. Any edit, undo, redo, commit,
+  reload or open stops a running query (dropping the handle kills the worker) and marks the
+  results stale; an in-place commit would otherwise overwrite bytes the worker reads.
+
+### 16.3 Limits and Cancel
+
+| Limit | Value | Where |
+|---|---|---|
+| Worker memory | 256 MiB | Windows: Job Object (`PROCESS_MEMORY`, `KILL_ON_JOB_CLOSE`, `DIE_ON_UNHANDLED_EXCEPTION`, one process), assigned before the job is sent (the worker blocks on reading it). Linux: the worker sets `RLIMIT_DATA` (memory + stack + 32 MiB; not `RLIMIT_AS`, which malloc arenas and stack reservations would trip), `RLIMIT_CORE = 0`, `PR_SET_PDEATHSIG`; `MALLOC_ARENA_MAX=2`. macOS: `RLIMIT_DATA` is not enforced; the parent kills on reported RSS > limit + 64 MiB (soft) |
+| Input value | 8 MiB (node query) | `Val` takes ≈ 16× the JSON size |
+| Nesting | 1024 levels | `val.rs` |
+| Worker thread stack | 64 MiB, reserved | see below |
+| Outputs with text | 10,000, ≤ 64 KiB each, ≤ 16 MiB in total | worker cuts the text; the parent enforces both caps and counts the rest |
+| Frame | 1 MiB | a larger or malformed frame kills the worker |
+
+**Stack per level** (release, `jq_worker::measure_stack_per_level`, 1024-deep input): parse +
+drop + write 143 B, `[paths]` 463 B, `walk(.)` 911 B, `tojson` 1,103 B (jaq's recursive
+`Display`), a jq-defined recursive function 3.5 KB per call. 1024 levels of `tojson` need
+~1.1 MiB — more than a default 1 MiB Windows thread — so the jaq thread gets 64 MiB: ~58× margin
+for data recursion, ~18,000 calls of user recursion, and a runaway recursion overflows it well
+below the memory limit.
+
+**Outcome classification** (parent): `Done` → done / `halt n`; no `Done` and the stream ended:
+Cancel → *cancelled*; "has overflowed its stack" on stderr or `STATUS_STACK_OVERFLOW` → *stack
+overflow*; "memory allocation of … failed" → *memory limit*; anything else → *crashed* with the
+exit status and the end of stderr.
+
+Measured with the real binary (`tests/jq_worker.rs`, release; debug in parentheses): Cancel of
+`def f: f; f` → finished in 1 ms; `def f: [f]; f` → stack overflow reported after ~100 ms
+(~230 ms); `[range(1e9)]` → memory limit after ~380 ms (~1.4 s); compile 3 ms.

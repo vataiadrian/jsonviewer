@@ -7,6 +7,7 @@
 //! - [`window`]: lazy window parser → 12-byte [`window::Node`] tape
 //! - [`nav`]: child access, `locate(offset)`, JSON Path
 //! - [`rows`]: virtualized row model (tree of expanded nodes)
+//! - [`jq`]: jq queries in a separate worker process
 #![cfg_attr(
     test,
     allow(
@@ -22,6 +23,7 @@ pub mod config;
 pub mod edit;
 pub mod error;
 pub mod index;
+pub mod jq;
 pub mod nav;
 pub mod pool;
 pub mod rows;

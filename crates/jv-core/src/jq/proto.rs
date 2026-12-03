@@ -1,0 +1,426 @@
+//! Parent ↔ `--jq-worker` protocol: frames `[u32 len][u8 kind][payload]`, little-endian,
+//! `len` = 1 + payload length, at most [`MAX_FRAME`].
+//!
+//! Parent → worker: `Job`, then the snapshot in [`CHUNK`]-sized `Pieces` / `Add` frames (an add
+//! buffer can be far larger than a frame: drafts go up to 16 MiB), then `End`. After that stdin
+//! stays open; EOF means the parent is gone and the worker exits.
+//!
+//! Worker → parent: `Compiled` or `CompileError`, `Progress` (every 100 ms), `Output`,
+//! `RecordError`, `Done`.
+
+use crate::edit::{Buf, Piece};
+use std::io::{self, Read, Write};
+use std::path::PathBuf;
+
+pub const VERSION: u32 = 1;
+/// Upper bound of one frame (kind byte + payload).
+pub const MAX_FRAME: usize = 1 << 20;
+/// Snapshot chunk size (pieces or add-buffer bytes per frame).
+pub const CHUNK: usize = 512 << 10;
+
+const K_JOB: u8 = 1;
+const K_PIECES: u8 = 2;
+const K_ADD: u8 = 3;
+const K_END: u8 = 4;
+const K_COMPILED: u8 = 10;
+const K_COMPILE_ERROR: u8 = 11;
+const K_PROGRESS: u8 = 12;
+const K_OUTPUT: u8 = 13;
+const K_RECORD_ERROR: u8 = 14;
+const K_DONE: u8 = 15;
+
+/// What the worker splits the range into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// The whole range is one JSON value (the selected node).
+    Single,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// Hard memory limit of the worker process (Job Object / `RLIMIT_DATA`).
+    pub memory: u64,
+    /// Largest input value converted to `Val` (≈ 16× in memory).
+    pub input: u64,
+    /// Outputs sent with their text; the rest are only counted.
+    pub max_outputs: u64,
+    /// Text bytes sent per output (the rest is cut; the output is marked truncated).
+    pub preview: u32,
+    /// Nesting limit of the input converter.
+    pub depth: u32,
+}
+
+/// One query job. `pieces` / `add` are the snapshot of the logical range: pieces whose logical
+/// position starts at 0 = `offset`, add-buffer pieces rebased into `add`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Job {
+    pub base: PathBuf,
+    /// Logical offset of the range in the document (reported back with outputs).
+    pub offset: u64,
+    pub mode: Mode,
+    pub filter: String,
+    pub pretty: bool,
+    pub limits: Limits,
+    pub pieces: Vec<Piece>,
+    pub add: Vec<u8>,
+}
+
+impl Job {
+    pub fn len(&self) -> u64 {
+        self.pieces.iter().map(|p| p.len).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Progress {
+    pub bytes: u64,
+    pub records: u64,
+    pub outputs: u64,
+    pub errors: u64,
+    /// Worker resident memory (working set / RSS).
+    pub rss: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Output {
+    /// Logical offset of the input record.
+    pub offset: u64,
+    /// Running number of the output (0-based).
+    pub ordinal: u64,
+    pub truncated: bool,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Msg {
+    Compiled { micros: u64 },
+    CompileError(String),
+    Progress(Progress),
+    Output(Output),
+    RecordError { offset: u64, msg: String },
+    Done { halt: Option<i32>, error: Option<String> },
+}
+
+// ---------------- encoding ----------------
+
+#[derive(Default)]
+struct Enc(Vec<u8>);
+
+impl Enc {
+    fn u8(&mut self, v: u8) -> &mut Self {
+        self.0.push(v);
+        self
+    }
+    fn u32(&mut self, v: u32) -> &mut Self {
+        self.0.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+    fn u64(&mut self, v: u64) -> &mut Self {
+        self.0.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+    fn bytes(&mut self, v: &[u8]) -> &mut Self {
+        self.u64(v.len() as u64);
+        self.0.extend_from_slice(v);
+        self
+    }
+}
+
+struct Dec<'a>(&'a [u8]);
+
+fn bad(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("jq protocol: {what}"))
+}
+
+impl<'a> Dec<'a> {
+    fn take(&mut self, n: usize) -> io::Result<&'a [u8]> {
+        if self.0.len() < n {
+            return Err(bad("short frame"));
+        }
+        let (a, b) = self.0.split_at(n);
+        self.0 = b;
+        Ok(a)
+    }
+    fn u8(&mut self) -> io::Result<u8> {
+        Ok(self.take(1)?.first().copied().unwrap_or(0))
+    }
+    fn u32(&mut self) -> io::Result<u32> {
+        let mut a = [0u8; 4];
+        a.copy_from_slice(self.take(4)?);
+        Ok(u32::from_le_bytes(a))
+    }
+    fn u64(&mut self) -> io::Result<u64> {
+        let mut a = [0u8; 8];
+        a.copy_from_slice(self.take(8)?);
+        Ok(u64::from_le_bytes(a))
+    }
+    fn bytes(&mut self) -> io::Result<&'a [u8]> {
+        let n = usize::try_from(self.u64()?).map_err(|_| bad("length"))?;
+        self.take(n)
+    }
+    fn string(&mut self) -> io::Result<String> {
+        String::from_utf8(self.bytes()?.to_vec()).map_err(|_| bad("utf-8"))
+    }
+}
+
+fn path_bytes(p: &std::path::Path) -> Vec<u8> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        p.as_os_str()
+            .encode_wide()
+            .flat_map(u16::to_le_bytes)
+            .collect()
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        p.as_os_str().as_bytes().to_vec()
+    }
+}
+
+fn path_from(b: &[u8]) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        let w: Vec<u16> = b
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        std::ffi::OsString::from_wide(&w).into()
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        std::ffi::OsStr::from_bytes(b).into()
+    }
+}
+
+fn frame(w: &mut impl Write, kind: u8, payload: &[u8]) -> io::Result<()> {
+    let len = u32::try_from(payload.len() + 1).map_err(|_| bad("frame too large"))?;
+    if len as usize > MAX_FRAME {
+        return Err(bad("frame too large"));
+    }
+    w.write_all(&len.to_le_bytes())?;
+    w.write_all(&[kind])?;
+    w.write_all(payload)
+}
+
+/// Reads one frame: `Ok(None)` at a clean EOF before the length.
+pub fn read_frame(r: &mut impl Read) -> io::Result<Option<(u8, Vec<u8>)>> {
+    let mut len = [0u8; 4];
+    match r.read_exact(&mut len) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let len = u32::from_le_bytes(len) as usize;
+    if len == 0 || len > MAX_FRAME {
+        return Err(bad("frame length out of range"));
+    }
+    let mut kind = [0u8; 1];
+    r.read_exact(&mut kind)?;
+    let mut buf = vec![0u8; len - 1];
+    r.read_exact(&mut buf)?;
+    Ok(Some((kind[0], buf)))
+}
+
+/// Writes the job: header, snapshot in chunks, `End`.
+pub fn write_job(w: &mut impl Write, job: &Job) -> io::Result<()> {
+    let mut e = Enc::default();
+    e.u32(VERSION)
+        .bytes(&path_bytes(&job.base))
+        .u64(job.offset)
+        .u8(match job.mode {
+            Mode::Single => 0,
+        })
+        .bytes(job.filter.as_bytes())
+        .u8(u8::from(job.pretty))
+        .u64(job.limits.memory)
+        .u64(job.limits.input)
+        .u64(job.limits.max_outputs)
+        .u32(job.limits.preview)
+        .u32(job.limits.depth)
+        .u64(job.pieces.len() as u64)
+        .u64(job.add.len() as u64);
+    frame(w, K_JOB, &e.0)?;
+    const PIECE: usize = 17;
+    for chunk in job.pieces.chunks(CHUNK / PIECE) {
+        let mut e = Enc::default();
+        for p in chunk {
+            e.u8(match p.buf {
+                Buf::Orig => 0,
+                Buf::Add => 1,
+            })
+            .u64(p.start)
+            .u64(p.len);
+        }
+        frame(w, K_PIECES, &e.0)?;
+    }
+    for chunk in job.add.chunks(CHUNK) {
+        frame(w, K_ADD, chunk)?;
+    }
+    frame(w, K_END, &[])?;
+    w.flush()
+}
+
+/// Reads a job written by [`write_job`]; checks that the snapshot arrived complete.
+pub fn read_job(r: &mut impl Read) -> io::Result<Job> {
+    let (kind, payload) = read_frame(r)?.ok_or_else(|| bad("no job"))?;
+    if kind != K_JOB {
+        return Err(bad("expected a job"));
+    }
+    let mut d = Dec(&payload);
+    if d.u32()? != VERSION {
+        return Err(bad("version mismatch"));
+    }
+    let base = path_from(d.bytes()?);
+    let offset = d.u64()?;
+    let mode = match d.u8()? {
+        0 => Mode::Single,
+        _ => return Err(bad("mode")),
+    };
+    let filter = d.string()?;
+    let pretty = d.u8()? != 0;
+    let limits = Limits {
+        memory: d.u64()?,
+        input: d.u64()?,
+        max_outputs: d.u64()?,
+        preview: d.u32()?,
+        depth: d.u32()?,
+    };
+    let n_pieces = usize::try_from(d.u64()?).map_err(|_| bad("piece count"))?;
+    let n_add = usize::try_from(d.u64()?).map_err(|_| bad("add length"))?;
+    // Never trust a count for an allocation: grow as data arrives.
+    let mut pieces = Vec::with_capacity(n_pieces.min(1 << 16));
+    let mut add = Vec::with_capacity(n_add.min(CHUNK));
+    loop {
+        let (kind, payload) = read_frame(r)?.ok_or_else(|| bad("snapshot cut short"))?;
+        match kind {
+            K_PIECES => {
+                let mut d = Dec(&payload);
+                while !d.0.is_empty() {
+                    let buf = match d.u8()? {
+                        0 => Buf::Orig,
+                        1 => Buf::Add,
+                        _ => return Err(bad("piece buffer")),
+                    };
+                    pieces.push(Piece {
+                        buf,
+                        start: d.u64()?,
+                        len: d.u64()?,
+                    });
+                }
+            }
+            K_ADD => add.extend_from_slice(&payload),
+            K_END => break,
+            _ => return Err(bad("unexpected frame in the snapshot")),
+        }
+        if pieces.len() > n_pieces || add.len() > n_add {
+            return Err(bad("snapshot larger than announced"));
+        }
+    }
+    if pieces.len() != n_pieces || add.len() != n_add {
+        return Err(bad("snapshot incomplete"));
+    }
+    let add_ok = pieces
+        .iter()
+        .filter(|p| p.buf == Buf::Add)
+        .all(|p| p.start.checked_add(p.len).is_some_and(|e| e <= add.len() as u64));
+    if !add_ok {
+        return Err(bad("an add piece points outside the add buffer"));
+    }
+    Ok(Job {
+        base,
+        offset,
+        mode,
+        filter,
+        pretty,
+        limits,
+        pieces,
+        add,
+    })
+}
+
+pub fn write_msg(w: &mut impl Write, m: &Msg) -> io::Result<()> {
+    let mut e = Enc::default();
+    let kind = match m {
+        Msg::Compiled { micros } => {
+            e.u64(*micros);
+            K_COMPILED
+        }
+        Msg::CompileError(s) => {
+            e.bytes(s.as_bytes());
+            K_COMPILE_ERROR
+        }
+        Msg::Progress(p) => {
+            e.u64(p.bytes)
+                .u64(p.records)
+                .u64(p.outputs)
+                .u64(p.errors)
+                .u64(p.rss);
+            K_PROGRESS
+        }
+        Msg::Output(o) => {
+            e.u64(o.offset)
+                .u64(o.ordinal)
+                .u8(u8::from(o.truncated))
+                .bytes(o.text.as_bytes());
+            K_OUTPUT
+        }
+        Msg::RecordError { offset, msg } => {
+            e.u64(*offset).bytes(msg.as_bytes());
+            K_RECORD_ERROR
+        }
+        Msg::Done { halt, error } => {
+            e.u8(u8::from(halt.is_some()))
+                .u32(halt.unwrap_or(0) as u32)
+                .u8(u8::from(error.is_some()))
+                .bytes(error.as_deref().unwrap_or("").as_bytes());
+            K_DONE
+        }
+    };
+    frame(w, kind, &e.0)
+}
+
+pub fn decode_msg(kind: u8, payload: &[u8]) -> io::Result<Msg> {
+    let mut d = Dec(payload);
+    Ok(match kind {
+        K_COMPILED => Msg::Compiled { micros: d.u64()? },
+        K_COMPILE_ERROR => Msg::CompileError(d.string()?),
+        K_PROGRESS => Msg::Progress(Progress {
+            bytes: d.u64()?,
+            records: d.u64()?,
+            outputs: d.u64()?,
+            errors: d.u64()?,
+            rss: d.u64()?,
+        }),
+        K_OUTPUT => Msg::Output(Output {
+            offset: d.u64()?,
+            ordinal: d.u64()?,
+            truncated: d.u8()? != 0,
+            text: d.string()?,
+        }),
+        K_RECORD_ERROR => Msg::RecordError {
+            offset: d.u64()?,
+            msg: d.string()?,
+        },
+        K_DONE => {
+            let has_halt = d.u8()? != 0;
+            let code = d.u32()? as i32;
+            let has_err = d.u8()? != 0;
+            let err = d.string()?;
+            Msg::Done {
+                halt: has_halt.then_some(code),
+                error: has_err.then_some(err),
+            }
+        }
+        _ => return Err(bad("unknown message")),
+    })
+}
