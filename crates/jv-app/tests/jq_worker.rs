@@ -11,7 +11,9 @@
 use jv_core::edit::ops::{Op, check_draft};
 use jv_core::edit::{Buf, EditedSource, Piece};
 use jv_core::jq::client::{self, Caps, Outcome, QueryEvent};
+use jv_core::jq::edits;
 use jv_core::jq::layout::Layout;
+use jv_core::jq::mutation::{self, Literal};
 use jv_core::jq::proto::{Job, Limits, MAX_FRAME, Mode, Progress, Sink, SinkFormat};
 use jv_core::jq::{DEPTH_LIMIT, MEMORY_LIMIT, NODE_LIMIT};
 use jv_core::source::{Mode as SrcMode, Source};
@@ -474,8 +476,11 @@ fn the_prefilter_skips_records_but_no_match() {
     let len = text.len() as u64;
     let filter = r#"select(.level == "error") | .i"#;
     let mut with = stream_job(&p, len, Mode::Lines, filter, 4);
-    with.prefilter = jv_core::jq::prefilter::derive(filter);
-    assert_eq!(with.prefilter.as_deref(), Some(&b"error"[..]));
+    with.prefilter = jv_core::jq::mutation::stream_literal(filter);
+    assert_eq!(
+        with.prefilter,
+        Some(jv_core::jq::mutation::Literal::Str(b"error".to_vec()))
+    );
     let without = stream_job(&p, len, Mode::Lines, filter, 4);
     let (a, b) = (run(with), run(without));
     assert_eq!(a.outputs, b.outputs);
@@ -1043,7 +1048,7 @@ fn measure_stream_throughput() {
             for pf in [false, true] {
                 let mut j = stream_job(&p, len, Mode::Lines, f, threads);
                 j.prefilter = if pf {
-                    jv_core::jq::prefilter::derive(f)
+                    jv_core::jq::mutation::stream_literal(f)
                 } else {
                     None
                 };
@@ -1065,5 +1070,238 @@ fn measure_stream_throughput() {
                 );
             }
         }
+    }
+}
+
+// ---------------- element-wise mutation (F4-2) ----------------
+
+/// Runs an element-wise mutation through the worker and applies its edits file as one batch,
+/// as the parent will: (the document after it, or the run's error; the run).
+fn mutate_via_worker(
+    name: &str,
+    text: &str,
+    format: Format,
+    filter: &str,
+    threads: u32,
+    prefilter: Option<Literal>,
+) -> (Result<String, String>, Run) {
+    let path = tmp(name, text.as_bytes());
+    let (mut src, skel, cfg) = open_edited(&path, text, format);
+    let keys = match format {
+        Format::Json => mutation::recognize(filter).unwrap().keys,
+        Format::Ndjson => Vec::new(),
+    };
+    let target = edits::target(&src, &skel, &cfg, &keys).unwrap();
+    let file = fresh(&format!("{name}.edits"));
+    let (pieces, add) = src.snapshot(target.start, target.end);
+    let mode = match format {
+        Format::Json => Mode::Elements,
+        Format::Ndjson => Mode::Lines,
+    };
+    let mut j = stream_job(&path, 0, mode, filter, threads);
+    j.offset = target.start;
+    j.pieces = pieces;
+    j.add = add;
+    j.prefilter = prefilter;
+    j.sink = Some(Sink {
+        path: file.clone(),
+        format: SinkFormat::Edits(edits::spec(&src, &target, &keys)),
+    });
+    let r = run(j);
+    let res = match &r.outcome {
+        Some(Outcome::Done { halt: None }) => {
+            let ops = edits::load(&src, &skel, &cfg, &target, &file).unwrap();
+            std::fs::remove_file(&file).unwrap();
+            if !ops.is_empty() {
+                src.edit_many(&skel, &cfg, &ops, "jq").unwrap();
+            }
+            Ok(String::from_utf8(all(&src)).unwrap())
+        }
+        Some(Outcome::Error(e)) => {
+            assert!(!file.exists(), "the edits file is removed");
+            Err(e.clone())
+        }
+        o => panic!("{filter}: {o:?}"),
+    };
+    (res, r)
+}
+
+/// A pretty document `{"meta": …, "items": [ {"id":…,"score":…,"tag":…}, … ]}`; `score`
+/// gives each item's score.
+fn items(n: usize, score: impl Fn(usize) -> usize) -> String {
+    let mut s = String::from("{\n  \"meta\": {\"n\": 1},\n  \"items\": [\n");
+    for i in 0..n {
+        let sep = if i + 1 < n { "," } else { "" };
+        s.push_str(&format!(
+            "    {{\"id\": {i}, \"score\": {}, \"tag\": \"t{}\"}}{sep}\n",
+            score(i),
+            i % 5
+        ));
+    }
+    s.push_str("  ]\n}\n");
+    s
+}
+
+/// Only the changed records change, byte for byte; any thread count gives the same edits.
+#[test]
+fn a_mutation_through_the_worker_edits_only_the_changed_records() {
+    let text = items(60_000, |i| i * 2); // ~3 MiB: several batches
+    let want = items(60_000, |i| if i % 7 == 0 { i * 2 + 1 } else { i * 2 });
+    let filter = "(.items[] | select(.id % 7 == 0)).score |= . + 1";
+    for threads in [1, 4] {
+        let (res, r) = mutate_via_worker("mut.json", &text, Format::Json, filter, threads, None);
+        assert_eq!(r.progress.records, 60_000);
+        assert_eq!(
+            r.progress.outputs,
+            60_000_u64.div_ceil(7),
+            "changed records"
+        );
+        assert!(res.unwrap() == want, "threads {threads}");
+    }
+}
+
+/// `|=` as jaq has it: 0 outputs delete the element, 2+ outputs all take its place.
+#[test]
+fn a_mutation_with_zero_and_several_outputs_follows_jaq() {
+    let text = "{\"u\": [1, 2, 3, 4], \"v\": 0}\n";
+    let filter = ".u[] |= (if . % 2 == 0 then empty else (., . * 10) end)";
+    let (res, _) = mutate_via_worker("many.json", text, Format::Json, filter, 2, None);
+    assert_eq!(res.unwrap(), "{\"u\": [1, 10, 3, 30], \"v\": 0}\n");
+    let lines = "{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n";
+    let filter = "if .a == 2 then empty elif .a == 3 then (., {b: 1}) else . end";
+    let (res, _) = mutate_via_worker("many.jsonl", lines, Format::Ndjson, filter, 2, None);
+    assert_eq!(res.unwrap(), "{\"a\":1}\n{\"a\":3}\n{\"b\":1}\n");
+}
+
+/// The number prefilter skips lines without the number, yet keeps `2.5e3` (equal to 2500).
+#[test]
+fn the_number_prefilter_keeps_other_spellings() {
+    let (mut text, _) = ndjson(30_000);
+    text.push_str("{\"i\":2.5e3,\"level\":\"x\",\"msg\":\"m\"}\n");
+    let filter = "(select(.i == 2500)).msg |= \"found\"";
+    let (res, r) = mutate_via_worker(
+        "num.jsonl",
+        &text,
+        Format::Ndjson,
+        filter,
+        4,
+        Some(Literal::Int(2500)),
+    );
+    let res = res.unwrap();
+    assert!(r.progress.skipped > 25_000, "{:?}", r.progress);
+    assert!(!r.progress.prefilter_off);
+    assert_eq!(r.progress.outputs, 2);
+    let want_line = text.lines().nth(2500).unwrap().replace(
+        "\"msg\":\"request /api/items/2500 done\"",
+        "\"msg\":\"found\"",
+    );
+    assert!(res.lines().nth(2500) == Some(want_line.as_str()));
+    assert!(res.ends_with("{\"i\":2.5e3,\"level\":\"x\",\"msg\":\"found\"}\n"));
+    assert_eq!(
+        res.len(),
+        text.len() + 2 * "found".len() - "request /api/items/2500 done".len() - "m".len()
+    );
+}
+
+/// The first failing element in file order fails the run, whatever the thread count; so do
+/// too many edits; nothing is left behind.
+#[test]
+fn a_failing_mutation_changes_nothing() {
+    let text = items(30_000, |i| i);
+    let filter = ".items[] |= (if .id == 7 or .id == 25000 then error(\"bad \\(.id)\") else . end)";
+    for threads in [1, 4] {
+        let (res, _) = mutate_via_worker("fail.json", &text, Format::Json, filter, threads, None);
+        let e = res.unwrap_err();
+        assert!(e.starts_with("element 7 (at byte "), "{e}");
+        assert!(
+            e.contains("bad 7") && e.ends_with("nothing was changed"),
+            "{e}"
+        );
+    }
+    let plus = ".items[] |= (.score += 1)";
+    let text = items(10_001, |i| i);
+    let (res, _) = mutate_via_worker("over.json", &text, Format::Json, plus, 4, None);
+    assert!(res.unwrap_err().contains("more than 10000 edits"));
+    // Exactly the limit is fine.
+    let text = items(10_000, |i| i);
+    let (res, r) = mutate_via_worker("limit.json", &text, Format::Json, plus, 4, None);
+    assert!(res.unwrap() == items(10_000, |i| i + 1));
+    assert_eq!(r.progress.outputs, 10_000);
+    // A node run cannot write edits.
+    let p = tmp("single.json", b"[1]");
+    let mut j = job(&p, 0, 3, ".[] |= 2");
+    j.sink = Some(Sink {
+        path: fresh("single.edits"),
+        format: SinkFormat::Edits(Default::default()),
+    });
+    assert!(matches!(run(j).outcome, Some(Outcome::Error(ref e)) if e.contains("stream mode")));
+}
+
+/// A prefilter that lets most records through switches itself off after 64 MiB; the results
+/// stay the same.
+#[test]
+fn a_useless_prefilter_switches_itself_off() {
+    let (text, _) = ndjson(900_000); // ~86 MiB, "x" in almost every line
+    let p = tmp("off.jsonl", text.as_bytes());
+    let filter = "select(.level == \"x\") | .i";
+    let mut j = stream_job(&p, text.len() as u64, Mode::Lines, filter, 4);
+    j.prefilter = Some(Literal::Str(b"x".to_vec()));
+    let r = run(j);
+    assert_eq!(r.outcome, Some(Outcome::Done { halt: None }));
+    assert!(r.progress.prefilter_off, "{:?}", r.progress);
+    assert_eq!(r.progress.outputs, 0);
+    assert!(r.progress.skipped < 900_000 / 20, "{:?}", r.progress);
+    let _ = std::fs::remove_file(&p);
+}
+
+/// Wall time of a 10,000-edit mutation: the worker run, and loading + planning + applying its
+/// edits (dense: every element changes; sparse: one in 20).
+/// `cargo test --release -p jv-app --test jq_worker -- --ignored measure_mutation --nocapture`
+#[test]
+#[ignore]
+fn measure_mutation() {
+    for (name, n, every, mode) in [
+        ("dense", 10_000usize, 1usize, SrcMode::Mmap),
+        ("dense", 10_000, 1, SrcMode::Pread),
+        ("sparse", 200_000, 20, SrcMode::Mmap),
+        ("sparse", 200_000, 20, SrcMode::Pread),
+    ] {
+        let text = items(n, |i| i);
+        let path = tmp(&format!("measure-{name}.json"), text.as_bytes());
+        let (_, skel, cfg) = open_edited(&path, &text, Format::Json);
+        let mut src = EditedSource::new(Source::open(&path, mode).unwrap());
+        let filter = format!("(.items[] | select(.id % {every} == 0)).score |= . + 1");
+        let keys = mutation::recognize(&filter).unwrap().keys;
+        let target = edits::target(&src, &skel, &cfg, &keys).unwrap();
+        let file = fresh(&format!("measure-{name}.edits"));
+        let (pieces, add) = src.snapshot(target.start, target.end);
+        let mut j = stream_job(&path, 0, Mode::Elements, &filter, 4);
+        j.offset = target.start;
+        j.pieces = pieces;
+        j.add = add;
+        j.sink = Some(Sink {
+            path: file.clone(),
+            format: SinkFormat::Edits(edits::spec(&src, &target, &keys)),
+        });
+        let r = run(j);
+        assert_eq!(r.outcome, Some(Outcome::Done { halt: None }));
+        let t = Instant::now();
+        let ops = edits::load(&src, &skel, &cfg, &target, &file).unwrap();
+        let loaded = t.elapsed();
+        let planned = src.plan_many(&skel, &cfg, &ops, "jq").unwrap();
+        let plan = t.elapsed() - loaded;
+        src.apply_planned(&cfg, planned).unwrap();
+        let apply = t.elapsed() - loaded - plan;
+        println!(
+            "{name:<7} {mode:?} {:>7} records {:>6} edits  worker {:>6.0} ms  load+verify {:>5.0} ms  \
+             plan {:>5.0} ms  apply {:>5.1} ms",
+            n,
+            ops.len(),
+            r.elapsed.as_secs_f64() * 1e3,
+            loaded.as_secs_f64() * 1e3,
+            plan.as_secs_f64() * 1e3,
+            apply.as_secs_f64() * 1e3
+        );
+        let _ = std::fs::remove_file(&file);
     }
 }

@@ -433,7 +433,7 @@ fn a_job_with_a_large_snapshot_travels_in_chunks() {
         filter: ".a | select(.b == \"é\")".into(),
         pretty: true,
         limits: limits(),
-        prefilter: Some("é".as_bytes().to_vec()),
+        prefilter: Some(super::mutation::Literal::Str("é".as_bytes().to_vec())),
         sink: Some(proto::Sink {
             path: std::path::PathBuf::from("D:/out/ő.json.tmp"),
             format: proto::SinkFormat::Array(Layout::pretty(b"\t", b"  ", true)),
@@ -445,6 +445,11 @@ fn a_job_with_a_large_snapshot_travels_in_chunks() {
         proto::SinkFormat::Lines,
         proto::SinkFormat::Array(Layout::compact()),
         proto::SinkFormat::Value(Layout::pretty(b"    ", b"\t\t", false)),
+        proto::SinkFormat::Edits(proto::EditsSpec {
+            keys: vec!["a".into(), "ő b".into()],
+            prefix: b"    ".to_vec(),
+            doc_head: b"{\r\n  \"a\"".to_vec(),
+        }),
     ] {
         let mut other = job.clone();
         other.sink = Some(proto::Sink {
@@ -455,6 +460,11 @@ fn a_job_with_a_large_snapshot_travels_in_chunks() {
         proto::write_job(&mut buf, &other).unwrap();
         assert_eq!(proto::read_job(&mut &buf[..]).unwrap(), other);
     }
+    let mut number = job.clone();
+    number.prefilter = Some(super::mutation::Literal::Int(-2_530_000));
+    let mut buf = Vec::new();
+    proto::write_job(&mut buf, &number).unwrap();
+    assert_eq!(proto::read_job(&mut &buf[..]).unwrap(), number);
     let mut buf = Vec::new();
     proto::write_job(&mut buf, &job).unwrap();
     let f = frames(&buf);
@@ -527,6 +537,7 @@ fn messages_round_trip() {
             errors: 4,
             skipped: 6,
             rss: 5,
+            prefilter_off: true,
         }),
         Msg::Output(Output {
             offset: 99,

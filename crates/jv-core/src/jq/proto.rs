@@ -9,11 +9,12 @@
 //! `RecordError`, `Done`.
 
 use super::layout::Layout;
+use super::mutation::Literal;
 use crate::edit::{Buf, Piece};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 /// Upper bound of one frame (kind byte + payload).
 pub const MAX_FRAME: usize = 1 << 20;
 /// Snapshot chunk size (pieces or add-buffer bytes per frame).
@@ -66,6 +67,21 @@ pub enum SinkFormat {
     /// Exactly one output of at most [`crate::edit::ops::MAX_DRAFT`] bytes, laid out as given
     /// (the replacement text of a node); 0 or 2+ outputs fail the run.
     Value(Layout),
+    /// An element-wise mutation (ARCHITECTURE.md §16.7): the edits of every changed record
+    /// ([`super::edits`] format). The first failing record, or more than
+    /// [`crate::edit::ops::MAX_BATCH`] edits, fails the run.
+    Edits(EditsSpec),
+}
+
+/// How the records of a mutation are run and laid out ([`super::elementwise::Shape`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EditsSpec {
+    /// `Elements`: the object keys of the array (the filter runs on `{keys: [record]}`).
+    pub keys: Vec<String>,
+    /// Indentation of the line a record starts on.
+    pub prefix: Vec<u8>,
+    /// The document's first bytes.
+    pub doc_head: Vec<u8>,
 }
 
 /// A file every output also goes into: created, flushed and synced by the worker.
@@ -103,9 +119,9 @@ pub struct Job {
     pub filter: String,
     pub pretty: bool,
     pub limits: Limits,
-    /// Stream modes: skip records whose decoded text cannot contain these bytes
+    /// Stream modes: skip records that cannot contain this string / number
     /// ([`super::prefilter`]).
-    pub prefilter: Option<Vec<u8>>,
+    pub prefilter: Option<Literal>,
     /// Every output, complete, also goes into this file ([`super::client::spawn`] renames or
     /// removes it).
     pub sink: Option<Sink>,
@@ -133,6 +149,8 @@ pub struct Progress {
     pub skipped: u64,
     /// Worker resident memory (working set / RSS).
     pub rss: u64,
+    /// The prefilter let more than half of the first 64 MiB through and was switched off.
+    pub prefilter_off: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -323,7 +341,8 @@ pub fn write_job(w: &mut impl Write, job: &Job) -> io::Result<()> {
         .u32(job.limits.depth)
         .u32(job.limits.threads);
     match &job.prefilter {
-        Some(p) => e.u8(1).bytes(p),
+        Some(Literal::Str(p)) => e.u8(1).bytes(p),
+        Some(Literal::Int(n)) => e.u8(2).u64(*n as u64),
         None => e.u8(0),
     };
     match &job.sink {
@@ -333,6 +352,13 @@ pub fn write_job(w: &mut impl Write, job: &Job) -> io::Result<()> {
                 SinkFormat::Lines => e.u8(0),
                 SinkFormat::Array(l) => e.u8(1).layout(l),
                 SinkFormat::Value(l) => e.u8(2).layout(l),
+                SinkFormat::Edits(x) => {
+                    e.u8(3).u32(x.keys.len() as u32);
+                    for k in &x.keys {
+                        e.bytes(k.as_bytes());
+                    }
+                    e.bytes(&x.prefix).bytes(&x.doc_head)
+                }
             };
         }
         None => {
@@ -391,7 +417,9 @@ pub fn read_job(r: &mut impl Read) -> io::Result<Job> {
     };
     let prefilter = match d.u8()? {
         0 => None,
-        _ => Some(d.bytes()?.to_vec()),
+        1 => Some(Literal::Str(d.bytes()?.to_vec())),
+        2 => Some(Literal::Int(d.u64()? as i64)),
+        _ => return Err(bad("prefilter")),
     };
     let sink = match d.u8()? {
         0 => None,
@@ -401,6 +429,18 @@ pub fn read_job(r: &mut impl Read) -> io::Result<Job> {
                 0 => SinkFormat::Lines,
                 1 => SinkFormat::Array(d.layout()?),
                 2 => SinkFormat::Value(d.layout()?),
+                3 => {
+                    let n = d.u32()?;
+                    if n > 4096 {
+                        return Err(bad("keys"));
+                    }
+                    let keys = (0..n).map(|_| d.string()).collect::<io::Result<Vec<_>>>()?;
+                    SinkFormat::Edits(EditsSpec {
+                        keys,
+                        prefix: d.bytes()?.to_vec(),
+                        doc_head: d.bytes()?.to_vec(),
+                    })
+                }
                 _ => return Err(bad("sink format")),
             };
             Some(Sink { path, format })
@@ -479,7 +519,8 @@ pub fn write_msg(w: &mut impl Write, m: &Msg) -> io::Result<()> {
                 .u64(p.outputs)
                 .u64(p.errors)
                 .u64(p.skipped)
-                .u64(p.rss);
+                .u64(p.rss)
+                .u8(u8::from(p.prefilter_off));
             K_PROGRESS
         }
         Msg::Output(o) => {
@@ -516,6 +557,7 @@ pub fn decode_msg(kind: u8, payload: &[u8]) -> io::Result<Msg> {
             errors: d.u64()?,
             skipped: d.u64()?,
             rss: d.u64()?,
+            prefilter_off: d.u8()? != 0,
         }),
         K_OUTPUT => Msg::Output(Output {
             offset: d.u64()?,

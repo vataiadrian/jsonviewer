@@ -42,7 +42,8 @@ details in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)):
 - **jq queries** (Ctrl+J): run a jq filter with jaq, in a separate, memory-limited worker
   process: Cancel is instant, and a runaway filter cannot freeze or crash the viewer. Either on the
   selected node (up to 8 MiB), or **streamed** over every NDJSON record / array element on all
-  cores (~200 MiB/s, ~800 MiB/s with the automatic prefilter of `select(.field == "text")`).
+  cores (~200 MiB/s, ~800 MiB/s with the automatic prefilter of `select(.field == "text")` or
+  `select(.field == 123)`; a prefilter that skips little switches itself off).
   Pending edits are part of the input; click a result to jump to its record. **Export…** writes
   every output to a JSON Lines file; a stream over an array exports one JSON array in the
   array's own layout. In editing mode, **Replace node…** rewrites the selected node with the

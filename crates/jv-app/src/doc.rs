@@ -66,7 +66,7 @@ pub struct OpenDoc {
     /// File content kind, from the first 8 KiB. For non-text the indexer does not start on its
     /// own.
     pub content: Content,
-    notify: Arc<dyn Fn() + Send + Sync>,
+    pub(crate) notify: Arc<dyn Fn() + Send + Sync>,
     /// Size + mtime taken BEFORE opening — the change watcher compares against this.
     /// Taken beforehand so a concurrent write can cause at most a spurious alert, never a missed
     /// one.

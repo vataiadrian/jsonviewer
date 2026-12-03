@@ -183,6 +183,20 @@ pub struct EditMap {
 }
 
 impl EditMap {
+    /// The pending state without the undo / redo history (to plan a batch on elsewhere).
+    pub fn planning_copy(&self) -> Self {
+        Self {
+            pieces: self.pieces.clone(),
+            add: self.add.clone(),
+            patch: self.patch.clone(),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            next_seq: self.next_seq,
+            baseline: self.baseline,
+            version: self.version,
+        }
+    }
+
     pub fn new(base_len: u64) -> Self {
         Self {
             pieces: PieceTable::identity(base_len),

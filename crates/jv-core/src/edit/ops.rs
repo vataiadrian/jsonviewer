@@ -44,6 +44,13 @@ pub enum Op {
     Delete {
         path: Vec<u64>,
     },
+    /// An array element or NDJSON line replaced by two or more values in its place (what a
+    /// jq `|=` producing several outputs does to an element); one splice, so it cannot collide
+    /// with edits of its neighbours.
+    ReplaceMany {
+        path: Vec<u64>,
+        values: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,6 +75,49 @@ pub struct BatchOutcome {
     pub rows: Vec<RowSplice>,
 }
 
+/// Edits planned by [`EditedSource::plan_many`], for [`EditedSource::apply_planned`].
+pub struct Planned {
+    /// `EditMap::version` they were planned on.
+    version: u64,
+    plans: Vec<Plan>,
+    warnings: Vec<String>,
+    label: String,
+}
+
+impl Planned {
+    pub fn len(&self) -> usize {
+        self.plans.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.plans.is_empty()
+    }
+}
+
+/// The pending state of an [`EditedSource`], to plan a batch on in another thread (the base
+/// `Source` itself is not `Send` in pread mode).
+pub struct PlanningCopy {
+    map: crate::edit::EditMap,
+    mode: crate::source::Mode,
+    len: u64,
+}
+
+impl PlanningCopy {
+    /// Opens the base file again: a [`Planned`] made on the result applies to the original
+    /// while that does not change.
+    pub fn open(self, path: &std::path::Path) -> Result<EditedSource, String> {
+        let base = crate::source::Source::open(path, self.mode)
+            .map_err(|e| format!("cannot open the file again: {e}"))?;
+        if base.len() != self.len {
+            return Err("the file changed on disk".into());
+        }
+        Ok(EditedSource {
+            base,
+            map: self.map,
+        })
+    }
+}
+
 /// Upper limit of the edits in one batch (one undo step).
 pub const MAX_BATCH: usize = 10_000;
 /// Upper limit of the new bytes of one batch.
@@ -88,8 +138,8 @@ struct Plan {
     /// Small (non-big) ancestors, from the parent up: (value start, old length), before the
     /// splice. Promoted after the splice if they reach `T`.
     smalls: Vec<(u64, u64)>,
-    /// A ≥ `T` container value inserted by this plan: (start, length) after its own splice.
-    big_value: Option<(u64, u64)>,
+    /// ≥ `T` container values inserted by this plan: (start, length) after its own splice.
+    big_values: Vec<(u64, u64)>,
     /// Parent path and the key this plan adds to it (Insert / Rename into an object).
     parent: Vec<u64>,
     claim: Option<String>,
@@ -205,6 +255,16 @@ fn ws_before(doc: &D<'_>, start: u64) -> Vec<u8> {
         Some(b',' | b'[' | b'{') => raw.get(cut..).unwrap_or(&[]).to_vec(),
         _ => Vec::new(),
     }
+}
+
+/// The whitespace a new element of `p` gets after its `,`, copied from child `k` — but the
+/// first child's is the bracket's, so the second child's is taken when there is one
+/// (`[1, 2]` → `[x, 1, 2]`, not `[x,1, 2]`).
+fn element_ws(doc: &D<'_>, p: &Parent, k: u64) -> Result<Vec<u8>, String> {
+    let k = if k == 0 && p.count > 1 { 1 } else { k };
+    let c = doc.child(p.node, k).ok_or("target not found")?;
+    ensure_indexed(doc, c.start)?;
+    Ok(ws_before(doc, c.start))
 }
 
 /// Start of the NDJSON line: start of the space / tab / CR run before `start` if a `\n` (or the
@@ -365,8 +425,10 @@ fn plan(doc: &D<'_>, op: &Op, t: u64, ctx: &BatchCtx) -> Result<Plan, String> {
                     facts.extras.push((id, shift(n.start, delta), k + 1));
                 }
             }
-            let big_value = (kind.is_container() && text.len() as u64 >= t)
-                .then_some((c.value, text.len() as u64));
+            let big_values: Vec<(u64, u64)> = (kind.is_container() && text.len() as u64 >= t)
+                .then_some((c.value, text.len() as u64))
+                .into_iter()
+                .collect();
             Ok(Plan {
                 at: c.value,
                 remove: end - c.value,
@@ -374,7 +436,7 @@ fn plan(doc: &D<'_>, op: &Op, t: u64, ctx: &BatchCtx) -> Result<Plan, String> {
                 facts,
                 next_extra,
                 smalls: p.smalls.clone(),
-                big_value,
+                big_values,
                 parent: p.path.clone(),
                 claim: None,
                 is_delete: false,
@@ -421,7 +483,7 @@ fn plan(doc: &D<'_>, op: &Op, t: u64, ctx: &BatchCtx) -> Result<Plan, String> {
                 facts,
                 next_extra,
                 smalls: p.smalls.clone(),
-                big_value: None,
+                big_values: Vec::new(),
                 parent: p.path.clone(),
                 claim: Some(key.clone()),
                 is_delete: false,
@@ -507,7 +569,7 @@ fn plan(doc: &D<'_>, op: &Op, t: u64, ctx: &BatchCtx) -> Result<Plan, String> {
                 ensure_indexed(doc, c.start)?;
                 let mut ins = item.clone();
                 ins.push(b',');
-                ins.extend_from_slice(&ws_before(doc, c.start));
+                ins.extend_from_slice(&element_ws(doc, &p, k)?);
                 (c.start, ins, c.start)
             } else {
                 let last = doc
@@ -538,8 +600,10 @@ fn plan(doc: &D<'_>, op: &Op, t: u64, ctx: &BatchCtx) -> Result<Plan, String> {
                 }
             }
             let value_pos = child_pos + key_part.len() as u64;
-            let big_value = (kind.is_container() && text.len() as u64 >= t)
-                .then_some((value_pos, text.len() as u64));
+            let big_values: Vec<(u64, u64)> = (kind.is_container() && text.len() as u64 >= t)
+                .then_some((value_pos, text.len() as u64))
+                .into_iter()
+                .collect();
             let mut sel = parent.clone();
             sel.push(k);
             Ok(Plan {
@@ -549,7 +613,7 @@ fn plan(doc: &D<'_>, op: &Op, t: u64, ctx: &BatchCtx) -> Result<Plan, String> {
                 facts,
                 next_extra: None,
                 smalls: p.smalls.clone(),
-                big_value,
+                big_values,
                 parent: p.path.clone(),
                 claim: key.clone().filter(|_| p.is_obj),
                 is_delete: false,
@@ -565,6 +629,7 @@ fn plan(doc: &D<'_>, op: &Op, t: u64, ctx: &BatchCtx) -> Result<Plan, String> {
                 select: sel,
             })
         }
+        Op::ReplaceMany { path, values } => plan_replace_many(doc, path, values, t, ctx),
         Op::Delete { path } => {
             let (parent_path, k) = split(path)?;
             let p = parent_of(doc, parent_path)?;
@@ -625,7 +690,7 @@ fn plan(doc: &D<'_>, op: &Op, t: u64, ctx: &BatchCtx) -> Result<Plan, String> {
                 facts,
                 next_extra: None,
                 smalls: p.smalls.clone(),
-                big_value: None,
+                big_values: Vec::new(),
                 parent: p.path.clone(),
                 claim: None,
                 is_delete: true,
@@ -644,6 +709,97 @@ fn plan(doc: &D<'_>, op: &Op, t: u64, ctx: &BatchCtx) -> Result<Plan, String> {
     }
 }
 
+/// [`Op::ReplaceMany`]: child `k` becomes `values`, separated as its siblings are.
+fn plan_replace_many(
+    doc: &D<'_>,
+    path: &[u64],
+    values: &[String],
+    t: u64,
+    ctx: &BatchCtx,
+) -> Result<Plan, String> {
+    let ndjson = doc.ix.format() == Format::Ndjson;
+    if values.len() < 2 {
+        return Err("replacing by several values needs at least two".into());
+    }
+    let (parent_path, k) = split(path)?;
+    let p = parent_of(doc, parent_path)?;
+    if p.is_obj {
+        return Err("only an array element or an NDJSON line can become several values".into());
+    }
+    if p.is_root && !ndjson {
+        return Err("the root of a JSON file is a single value".into());
+    }
+    let c = doc.child(p.node, k).ok_or("target not found")?;
+    let end = doc.value_end(&c);
+    ensure_indexed(doc, end)?;
+    let joiner: Vec<u8> = if p.is_root {
+        b"\n".to_vec()
+    } else {
+        let mut j = b",".to_vec();
+        j.extend_from_slice(&element_ws(doc, &p, k)?);
+        j
+    };
+    let mut text: Vec<u8> = Vec::new();
+    let mut starts: Vec<u64> = Vec::with_capacity(values.len());
+    let mut big_values = Vec::new();
+    for (j, v) in values.iter().enumerate() {
+        let (one, kind) = check_draft(v, ndjson && p.is_root)?;
+        if j > 0 {
+            text.extend_from_slice(&joiner);
+        }
+        let pos = c.value + text.len() as u64;
+        starts.push(pos);
+        if kind.is_container() && one.len() as u64 >= t {
+            big_values.push((pos, one.len() as u64));
+        }
+        text.extend_from_slice(one.as_bytes());
+    }
+    let m = (values.len() - 1) as u64;
+    let delta = text.len() as i64 - (end - c.value) as i64;
+    let mut facts = Facts::default();
+    let mut next_extra = None;
+    if let Some(id) = p.id {
+        facts.extras.push((id, c.start, k));
+        if let Some(&second) = starts.get(1) {
+            // Like inserting `m` children at the second value: later siblings move by `m`.
+            facts
+                .deltas
+                .push((id, second, false, i64::try_from(m).unwrap_or(i64::MAX)));
+        }
+        for (j, &s) in starts.iter().enumerate().skip(1) {
+            facts.extras.push((id, s, k + j as u64));
+        }
+        if !ctx.rest_deleted(parent_path, k, p.count)
+            && let Some(n) = doc.child(p.node, k + 1)
+        {
+            next_extra = Some(facts.extras.len());
+            facts.extras.push((id, shift(n.start, delta), k + m + 1));
+        }
+    }
+    Ok(Plan {
+        at: c.value,
+        remove: end - c.value,
+        insert: text,
+        facts,
+        next_extra,
+        smalls: p.smalls.clone(),
+        big_values,
+        parent: p.path.clone(),
+        claim: None,
+        is_delete: false,
+        rows: RowSplice {
+            parent: p.path.clone(),
+            at: k,
+            removed: 1,
+            inserted: m + 1,
+            collapse: None,
+        },
+        label: label(doc, path, &format!("replaced by {} values", values.len())),
+        warning: None,
+        select: path.to_vec(),
+    })
+}
+
 fn label_child(doc: &D<'_>, parent: &[u64], k: u64) -> String {
     let base = match doc.resolve(parent) {
         Some(chain) if !chain.is_empty() => doc.json_path(&chain),
@@ -654,6 +810,21 @@ fn label_child(doc: &D<'_>, parent: &[u64], k: u64) -> String {
 
 fn shift(pos: u64, delta: i64) -> u64 {
     u64::try_from(i64::try_from(pos).unwrap_or(i64::MAX) + delta).unwrap_or(0)
+}
+
+/// The path an op works at (an insert: its parent plus the position), for ordering lookups.
+fn op_path(op: &Op) -> std::borrow::Cow<'_, [u64]> {
+    match op {
+        Op::Replace { path, .. }
+        | Op::Rename { path, .. }
+        | Op::Delete { path }
+        | Op::ReplaceMany { path, .. } => std::borrow::Cow::Borrowed(path),
+        Op::Insert { parent, at, .. } => {
+            let mut p = parent.clone();
+            p.push(*at);
+            std::borrow::Cow::Owned(p)
+        }
+    }
 }
 
 fn split(path: &[u64]) -> Result<(&[u64], u64), String> {
@@ -803,6 +974,21 @@ impl EditedSource {
         ops: &[Op],
         label: &str,
     ) -> Result<BatchOutcome, String> {
+        let planned = self.plan_many(skel, cfg, ops, label)?;
+        self.apply_planned(cfg, planned)
+    }
+
+    /// The read-only half of [`Self::edit_many`]: plans every edit (the expensive part, ~20 µs
+    /// per edit in a dense run of one big array, up to ~80 µs when they are spread farther than
+    /// `C` apart). It can run on a [`Self::planning_copy`] in another thread; the result applies
+    /// only to the state it was planned on.
+    pub fn plan_many(
+        &self,
+        skel: &Skeleton,
+        cfg: &IndexConfig,
+        ops: &[Op],
+        label: &str,
+    ) -> Result<Planned, String> {
         if ops.is_empty() {
             return Err("no edits".into());
         }
@@ -813,29 +999,70 @@ impl EditedSource {
             ));
         }
         let ctx = BatchCtx::new(ops);
-        let plans = {
-            let doc = Doc::with_index(&*self, self.index(skel), cfg);
-            ops.iter()
-                .enumerate()
-                .map(|(i, op)| {
-                    plan(&doc, op, cfg.big_threshold, &ctx)
-                        .map_err(|e| format!("edit {}: {e}", i + 1))
-                })
-                .collect::<Result<Vec<Plan>, String>>()?
-        };
+        let doc = Doc::with_index(self, self.index(skel), cfg);
+        // Planned in path order: lookups in one big container then ascend, and the `Doc`
+        // cursor scans each stretch once (10,000 edits in one array: one pass, not 10,000
+        // scans from the nearest checkpoint).
+        let mut order: Vec<usize> = (0..ops.len()).collect();
+        order.sort_by_cached_key(|&i| ops.get(i).map(|op| op_path(op).into_owned()));
+        let mut plans: Vec<Option<Plan>> = (0..ops.len()).map(|_| None).collect();
+        for i in order {
+            let (Some(op), Some(slot)) = (ops.get(i), plans.get_mut(i)) else {
+                continue;
+            };
+            *slot = Some(
+                plan(&doc, op, cfg.big_threshold, &ctx)
+                    .map_err(|e| format!("edit {}: {e}", i + 1))?,
+            );
+        }
+        let plans: Vec<Plan> = plans.into_iter().flatten().collect();
         let mut warnings: Vec<String> = Vec::new();
         for w in plans.iter().filter_map(|p| p.warning.clone()) {
             if !warnings.contains(&w) {
                 warnings.push(w);
             }
         }
-        let (seq, rows) = self.apply_plans(plans, label.to_owned(), cfg)?;
+        Ok(Planned {
+            version: self.map.version,
+            plans,
+            warnings,
+            label: label.to_owned(),
+        })
+    }
+
+    /// The writing half of [`Self::edit_many`]: checks, splices and records the planned edits
+    /// as one transaction. Refused if the document changed since they were planned.
+    pub fn apply_planned(
+        &mut self,
+        cfg: &IndexConfig,
+        planned: Planned,
+    ) -> Result<BatchOutcome, String> {
+        if planned.version != self.map.version {
+            return Err("the document changed while the edits were prepared".into());
+        }
+        let Planned {
+            plans,
+            warnings,
+            label,
+            ..
+        } = planned;
+        let (seq, rows) = self.apply_plans(plans, label.clone(), cfg)?;
         Ok(BatchOutcome {
             seq,
-            label: label.to_owned(),
+            label,
             warnings,
             rows,
         })
+    }
+
+    /// What another thread needs to plan on this state ([`PlanningCopy::open`]): the pending
+    /// edits without the undo history, the base file's mode and length.
+    pub fn planning_copy(&self) -> PlanningCopy {
+        PlanningCopy {
+            map: self.map.planning_copy(),
+            mode: self.base.mode(),
+            len: self.base.len(),
+        }
     }
 
     /// Checks, splices and records planned edits as one transaction. Returns its sequence number
@@ -932,10 +1159,10 @@ impl EditedSource {
                     regions.push((s, new));
                 }
             }
-            if let Some((v, n)) = p.big_value
-                && let Mapped::At(s) = lay.map_own(i, v)
-            {
-                regions.push((s, n));
+            for &(v, n) in &p.big_values {
+                if let Mapped::At(s) = lay.map_own(i, v) {
+                    regions.push((s, n));
+                }
             }
         }
         regions.sort_unstable();

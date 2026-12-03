@@ -47,6 +47,9 @@ impl ChildInfo {
     }
 }
 
+/// Big containers a `Doc` keeps a lookup cursor for.
+const CURSORS: usize = 16;
+
 /// Number of siblings parsed in one pass when advancing from a checkpoint.
 const SCAN_BATCH: u64 = 4096;
 
@@ -57,6 +60,13 @@ pub struct Doc<'a, S: ByteSource + ?Sized = [u8]> {
     /// Logical index view (without edits, the Skeleton itself).
     pub ix: IndexView<'a>,
     pub budget: u32,
+    /// The last child returned per big container: (container, start, ordinal); a few
+    /// containers (a path passes through several big ones). A later
+    /// lookup of an ordinal at or after it resumes there when that is nearer than the
+    /// checkpoint, so ascending lookups (a batch of edits planned in path order) scan each
+    /// stretch once instead of once per lookup. Valid as long as the `Doc` lives: it borrows a
+    /// fixed logical state.
+    cursor: std::sync::Mutex<Vec<(u32, u64, u64)>>,
 }
 
 impl<'a, S: ByteSource + ?Sized> Doc<'a, S> {
@@ -70,6 +80,7 @@ impl<'a, S: ByteSource + ?Sized> Doc<'a, S> {
             src,
             ix,
             budget: cfg.window_budget(),
+            cursor: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -239,6 +250,19 @@ impl<'a, S: ByteSource + ?Sized> Doc<'a, S> {
                 let Some((mut pos, mut ord)) = self.ix.ck_for_ordinal(idx, from) else {
                     return out;
                 };
+                let hint = self
+                    .cursor
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .find(|c| c.0 == idx)
+                    .copied();
+                if let Some((_, p, o)) = hint
+                    && o <= from
+                    && o > ord
+                {
+                    (pos, ord) = (p, o);
+                }
                 let ctx = self.context(c.kind);
                 while out.len() < count && ord < c.child_count {
                     let want = (from.saturating_sub(ord)) + (count - out.len()) as u64;
@@ -265,6 +289,19 @@ impl<'a, S: ByteSource + ?Sized> Doc<'a, S> {
                                 _ => break,
                             },
                         },
+                    }
+                }
+                if let Some(last) = out.last() {
+                    let mut cur = self.cursor.lock().unwrap_or_else(|e| e.into_inner());
+                    let entry = (idx, last.start, last.ordinal);
+                    match cur.iter_mut().find(|c| c.0 == idx) {
+                        Some(c) => *c = entry,
+                        None => {
+                            if cur.len() >= CURSORS {
+                                cur.remove(0);
+                            }
+                            cur.push(entry);
+                        }
                     }
                 }
             }

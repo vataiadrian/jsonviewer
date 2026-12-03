@@ -1,6 +1,7 @@
 //! Writes the outputs of a run into its [`Sink`] file in the sink's format: JSON Lines, one
-//! JSON array, or exactly one value (a node's replacement). Used by the node run and by the
-//! stream emitter, which both hand over outputs in order.
+//! JSON array, exactly one value (a node's replacement) or the edits of a mutation (encoded
+//! records, [`super::edits`]). Used by the node run and by the stream emitter, which both hand
+//! over outputs in order.
 
 use super::layout::Layout;
 use super::proto::{Sink, SinkFormat};
@@ -26,6 +27,9 @@ impl SinkWriter {
             .map_err(|e| format!("cannot create {}: {e}", s.path.display()))?;
         let mut w = BufWriter::with_capacity(1 << 20, f);
         let mut element_break = Vec::new();
+        if let SinkFormat::Edits(_) = &s.format {
+            super::edits::write_header(&mut w).map_err(io_err)?;
+        }
         if let SinkFormat::Array(l) = &s.format {
             w.write_all(b"[").map_err(io_err)?;
             if let Some(u) = &l.unit {
@@ -48,7 +52,7 @@ impl SinkWriter {
     /// The layout outputs are written with before [`Self::put`].
     pub fn item_layout(format: &SinkFormat) -> Layout {
         match format {
-            SinkFormat::Lines => Layout::compact(),
+            SinkFormat::Lines | SinkFormat::Edits(_) => Layout::compact(),
             SinkFormat::Array(l) => l.element(),
             SinkFormat::Value(l) => l.clone(),
         }
@@ -63,9 +67,11 @@ impl SinkWriter {
         }
     }
 
-    /// Writes the next output (`complete`: not cut at [`Self::text_limit`]).
+    /// Writes the next output (`complete`: not cut at [`Self::text_limit`]); `Edits`: one
+    /// encoded record, as is.
     pub fn put(&mut self, text: &[u8], complete: bool) -> Result<(), String> {
         match &self.format {
+            SinkFormat::Edits(_) => self.w.write_all(text).map_err(io_err)?,
             SinkFormat::Lines => {
                 self.w.write_all(text).map_err(io_err)?;
                 self.w.write_all(b"\n").map_err(io_err)?;
@@ -101,7 +107,7 @@ impl SinkWriter {
     /// Closes the array, checks the replacement's output count, flushes and syncs.
     pub fn finish(mut self) -> Result<(), String> {
         match &self.format {
-            SinkFormat::Lines => {}
+            SinkFormat::Lines | SinkFormat::Edits(_) => {}
             SinkFormat::Array(l) => {
                 if self.n > 0 && l.is_pretty() {
                     let nl: &[u8] = if l.crlf { b"\r\n" } else { b"\n" };

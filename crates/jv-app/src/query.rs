@@ -11,9 +11,10 @@ use jv_core::Format;
 use jv_core::edit::ops::{MAX_DRAFT, check_draft};
 use jv_core::jq::client::{self, Caps, Outcome, QueryEvent, QueryHandle};
 use jv_core::jq::layout::Layout;
+use jv_core::jq::mutation::{self, Literal};
 use jv_core::jq::proto::{Job, Limits, Mode, Progress, Sink, SinkFormat};
 use jv_core::jq::{
-    DEPTH_LIMIT, MEMORY_LIMIT, NODE_LIMIT, RECORD_LIMIT, STREAM_PREVIEW, default_threads, prefilter,
+    DEPTH_LIMIT, MEMORY_LIMIT, NODE_LIMIT, RECORD_LIMIT, STREAM_PREVIEW, default_threads,
 };
 use jv_core::window::Kind;
 use std::path::{Path, PathBuf};
@@ -152,6 +153,14 @@ pub struct Replacement {
 
 /// An output on one line (a pretty export's text is the preview): every line break goes with
 /// the indentation after it. JSON strings hold no raw line break, so the text stays the same JSON.
+/// A prefilter literal as shown: a string in quotes, a number as is.
+fn literal_text(l: &Literal) -> String {
+    match l {
+        Literal::Str(s) => format!("\"{}\"", String::from_utf8_lossy(s)),
+        Literal::Int(n) => format!("{n} (number)"),
+    }
+}
+
 fn one_line(text: String) -> String {
     if !text.contains('\n') {
         return text;
@@ -334,12 +343,12 @@ impl QueryUi {
         }
     }
 
-    /// The prefilter a stream run of the current filter would use: (bytes, derived).
-    pub fn effective_prefilter(&self) -> Option<(Vec<u8>, bool)> {
+    /// The prefilter a stream run of the current filter would use: (literal, derived).
+    pub fn effective_prefilter(&self) -> Option<(Literal, bool)> {
         if !self.prefilter.is_empty() {
-            return Some((self.prefilter.as_bytes().to_vec(), false));
+            return Some((Literal::Str(self.prefilter.as_bytes().to_vec()), false));
         }
-        prefilter::derive(&self.text).map(|p| (p, true))
+        mutation::stream_literal(&self.text).map(|p| (p, true))
     }
 
     /// The file format of a transformed export of `target` into `path`: one array in the
@@ -401,9 +410,7 @@ impl QueryUi {
         } else {
             None
         };
-        self.used_prefilter = prefilter
-            .as_ref()
-            .map(|(p, auto)| (String::from_utf8_lossy(p).into_owned(), *auto));
+        self.used_prefilter = prefilter.as_ref().map(|(p, auto)| (literal_text(p), *auto));
         let (a, b) = (target.offset, target.offset + target.size);
         let (sink, export) = match purpose {
             Purpose::Show => (None, None),
@@ -644,7 +651,11 @@ impl QueryUi {
         let p = &self.progress;
         let mut s = format!(" · {}", count(p.records, "record"));
         if self.used_prefilter.is_some() {
-            s.push_str(&format!(" ({} skipped by the prefilter)", group(p.skipped)));
+            s.push_str(&format!(" ({} skipped by the prefilter", group(p.skipped)));
+            if p.prefilter_off {
+                s.push_str(", then switched off: it let most records through");
+            }
+            s.push(')');
         }
         if p.errors > 0 {
             s.push_str(&format!(" · {}", count(p.errors, "record error")));
@@ -923,8 +934,8 @@ impl QueryUi {
         if self.scope == Scope::Stream {
             ui.horizontal(|ui| {
                 ui.label("Prefilter");
-                let hint = match prefilter::derive(&self.text) {
-                    Some(p) => format!("auto: \"{}\"", String::from_utf8_lossy(&p)),
+                let hint = match mutation::stream_literal(&self.text) {
+                    Some(p) => format!("auto: {}", literal_text(&p)),
                     None => "none — text every matching record contains (optional)".into(),
                 };
                 let field = ui

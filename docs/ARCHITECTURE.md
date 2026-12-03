@@ -537,6 +537,22 @@ exactly this (bytes, structural `check()`, sidecar replay, undo → identity, re
   sums); undo and redo use it too, so a 10,000-op batch is O(P + n) instead of O(n · P).
 - **Rows (GUI):** the outcome carries one `RowSplice` per op in application order; undo returns the
   inverses in reverse order.
+- **`Op::ReplaceMany { path, values }`:** an array element (or an NDJSON line) becomes m + 1 ≥ 2
+  values in one splice, joined by `,` and the element whitespace (`\n` for lines) — what jq's `|=`
+  does with several outputs. Facts: the old child's extra, `+m` children at the second value, an
+  extra per new value and the next sibling's extra shifted by m. Refused for object members and the
+  JSON root. A new element's whitespace after its `,` is copied from the element it precedes,
+  except at index 0, where the second element's is taken (the first one's is the bracket's).
+- **Planning order and cursors:** `plan_many` plans in path order; `Doc` keeps a cursor (child
+  ordinal → start) for up to 16 big containers, and `children()` resumes from it when it is nearer
+  than the checkpoint. Consecutive ordinals then cost a few children instead of a walk from the
+  last checkpoint (dense 10,000-op batch over 64 MiB: 1.49 s → 0.20 s).
+- **Off the UI thread:** `plan_many` returns a `Planned` (plans, warnings, the map version);
+  `apply_planned` refuses it if the map changed meanwhile ("the document changed while the edits
+  were prepared"). `EditedSource::planning_copy` gives a `Send` copy of the map without its undo
+  history; the planning thread opens its own `Source` (a pread `Source` is not `Send`). The app's
+  `OpenDoc::plan_batch` / `plan_mutation` plan there and `commit_planned` applies and journals the
+  result as one transaction.
 
 ## 11. Committing to the .json
 
@@ -670,7 +686,8 @@ from `testdata/measure.ps1` (`--measure`), library numbers from `cargo bench` /
 | Working set: empty app / after index / peak while indexing | ~84 MiB (egui + GL driver) / 84–98 MiB / 121–127 MiB |
 | Navigation microbench (64 MiB) | 50 children from a checkpoint 126–130 µs, `locate` 0.70 ms, small object 0.50–0.65 µs |
 | Edited navigation (`benches/editmap.rs`, `children(…, 50)`; 1 / 1,001 / 10,001 / 20,001 / 30,001 pieces) | mmap 85 / 135 / 140 / 138 / 142 µs, pread 250 / 211 / 301 / 439 / 523 µs; anchor translation 8.8–18.7 ns (binary search over prefix sums, no further index needed) |
-| One 10,000-op batch (`edit_many`, replaces spread evenly over a 64 MiB array) | 1.44 s, linear (~150 µs / op, about half of it `Doc::resolve` in the big array); its undo 2.2 ms |
+| One 10,000-op batch (`edit_many`, replaces spread evenly over a 64 MiB array) | 1.44 s before the planning cursors, 0.20 s with them (~20 µs / op); one op per > 64 KiB gap ~80 µs / op; its undo 2.2 ms |
+| Element-wise mutation, 10,000 edits (`jq_worker::measure_mutation`, 4 threads; dense: 10,000 elements all changed, sparse: 1 in 20 of 200,000) | worker 0.16–0.18 / 0.58 s; load + verify + plan + apply: mmap 55 / 111 ms, pread 1.5 / 2.2 s (window copies from the page cache; on the planning thread) |
 | In-place save, 1 GiB JSON (pread, one value shortened) | **8.3–10.8 ms**, 0 bytes copied |
 | Reflink, 1 GiB on ReFS Dev Drive | **273 ms**, 8.1 KiB written, 1.0 GiB cloned (incl. rename + reopen) |
 | Tail shift, 1 GiB NDJSON on HDD (+395 B, minified) | estimate 21–54 s; actual ~8–9 s (file in page cache) |
@@ -811,6 +828,7 @@ parser (all measured). A killed process is the only reliable Cancel.
 | `proto.rs` | Frames `[u32 len][u8 kind][payload]` ≤ 1 MiB, hand-encoded |
 | `worker.rs`, `client.rs`, `sandbox.rs` | The worker process; the parent side (export file rename); limits |
 | `split.rs`, `stream.rs`, `prefilter.rs` | Stream modes (§16.5): record splitter, the multi-threaded pipeline, the byte prefilter |
+| `mutation.rs`, `elementwise.rs`, `edits.rs` | Element-wise mutation (§16.7): the recognizer on jaq's AST, the per-record run and diff, the edits file and the parent side |
 
 Full `jaq-std` vs a slim build (core natives + a reduced `defs.jq`, no `jiff`), measured on the
 release binary: +2.21 MiB vs +1.30 MiB; the 0.92 MiB difference buys regex, dates, `@base64` /
@@ -820,12 +838,14 @@ same 22 system DLLs (`tools/pe_imports.py`). Linux size not measured yet.
 ### 16.2 Worker protocol
 
 Parent → worker: a `Job` frame (base path, logical offset, mode — `Single`, `Lines` or
-`Elements` —, filter, limits, thread count, prefilter, output file and its format — JSON Lines,
-array or value, with a layout —, snapshot sizes; protocol version 3), then the
+`Elements` —, filter, limits, thread count, prefilter — a string or an integer —, output file and
+its format — JSON Lines, array or value with a layout, or edits with the array's keys, the first
+record's indentation and the document's head —, snapshot sizes; protocol version 4), then the
 snapshot in 512 KiB `Pieces` / `Add` frames, then `End`; stdin then stays open and EOF
 means the parent is gone. Worker → parent: `Compiled` / `CompileError`, `Progress` every 100 ms
-(bytes, records, outputs, record errors, records skipped by the prefilter, the worker's own RSS), `Output` (record offset, ordinal, text
-preview, truncated flag), `RecordError`, `Done` (halt code or error).
+(bytes, records, outputs, record errors, records skipped by the prefilter, whether the prefilter
+switched itself off, the worker's own RSS), `Output` (record offset, ordinal, text preview,
+truncated flag), `RecordError`, `Done` (halt code or error).
 
 - **The worker reads the file itself.** The job carries a snapshot of the logical range: the
   pieces covering `[a, b)` (`EditedSource::snapshot`) with only the add-buffer bytes inside the
@@ -879,7 +899,8 @@ A bottom panel, **Query (jq)** in the toolbar or Ctrl/Cmd+J; Ctrl+Enter runs, Es
   selected array, or of the nearest array around the selection (so jumping to a result keeps the
   target); in NDJSON, without an array inside a record, every record.
 - Stream adds a **Prefilter** field: empty means automatic (its hint shows the literal taken from
-  `select(.field == "text")`, or "none"); typed text is a manual prefilter.
+  `select(.field == "text")` or `select(.field == 123)`, or "none"); typed text is a manual
+  prefilter. The record count says when the prefilter switched itself off (§16.5).
 - Templates per scope: filter by field, count by field with `reduce`, group and count, extract
   fields (node); filter by field, filter and extract, regex match, extract fields (stream).
 - **Export…** (node) / **Transformed export…** (stream) asks for a file (default
@@ -935,6 +956,19 @@ leading `def` and anything else get no automatic prefilter. A skipped record yie
 outputs nor errors (an invalid record that cannot match is not reported). A manual prefilter
 uses the same test with the typed text.
 
+**Number prefilter.** `select(PATH == 2530000)` (also written `2.53e6`; any integer below 2^53
+in magnitude, taken from jaq's AST) prefilters on the digits: an integer token equal to n is
+written exactly as n's decimal digits (`-0` contains `0`). Every other token equal to it has a
+fraction or an exponent, so a record also runs when it holds a `.` between digits or an `e` / `E`
+after a digit and before a digit or a sign (inside strings that only adds false positives). A
+proptest writes the value as an integer, `n.0`, `d.ddde±k`, `n0e-1` … and checks the prefilter
+against jaq's own `==`.
+
+**Self-disable.** The prefilter costs a scan of every record. The jq threads share counters of
+tested bytes, tested and passed records; once 64 MiB of records were tested and more than half
+passed, the prefilter is switched off for the rest of the run (`Progress::prefilter_off`; the
+status line says so). It stays a necessary condition either way, so the results do not change.
+
 Measured on `testdata/log_1g.jsonl` (1 GiB, ~5 M records of ~200 B, every one containing an
 escaped `\"`; release, 16 logical cores, page cache warm, `jq_worker::measure_stream_throughput`):
 
@@ -985,3 +1019,51 @@ modal; any change of the document drops it, and Apply refuses a result whose run
 other edits (`edit_key`: the applied transactions' count and last sequence number). `halt` or a
 failed run replaces nothing; the status line says why ("Not replaced: the filter produced more
 than one output …").
+
+### 16.7 Element-wise mutation (`mutation.rs`, `elementwise.rs`, `edits.rs`)
+
+A whole-file `|=` / `=` / `del` over the elements of one array (or every NDJSON line) runs in
+the stream pipeline and comes back as **one batch of local edits** (§10.7): one undo step, and the
+untouched bytes of the file stay as they are. The UI (preview, Apply) is still to come; this is
+the engine and the parent-side API.
+
+- **Recognizer** (jaq's own parser, `load::parse(…, term)`): `LHS (|= | = | op= | //=) RHS`,
+  `del(LHS)` and `P |= map(f)` / `map_values(f)`, a leading `def` peeled. `LHS` is `P[]` followed
+  by a path or pipe stages (`(.users[] | select(.id == 5)).score`); `P` is object keys only (the
+  array is found by key, a duplicate key refuses). For `=` and `op=` the right side must be
+  constant (it would otherwise see the whole document). The prefilter literal comes from a
+  `select(PATH == lit [and …])` stage on the left side only — a string before an integer, the
+  longer string first.
+- **Per record:** the original filter runs on `{k1: {k2: [record]}}`, so the semantics are jaq's
+  by construction. It must give exactly one output, which unwraps through the same keys to an
+  array: its values replace the record — 0 values delete it, 1 is diffed, 2+ become an
+  `Op::ReplaceMany`. NDJSON: the filter runs on the line, its outputs are the values. A filter
+  that changes anything outside the array fails ("changed outside").
+- **Diff:** jq-equal subtrees keep their bytes; objects are matched by key, so the file's key
+  order stays; exactly one new key is an `Insert` after the last member, in its layout; two or
+  more new keys, a duplicate or non-UTF-8 key, or arrays of different length replace that node;
+  more than 16 edits replace the whole record. New text is written with the layout of the node it
+  replaces (§16.6).
+- **Worker:** `SinkFormat::Edits` sends each record of a batch through the above instead of
+  printing outputs; a changed record becomes one encoded entry. The emitter writes them in file
+  order and fails the run at the first failing record in file order (`element N (at byte X): … —
+  nothing was changed`; also too large, invalid or `halt`), or once more than 10,000 edits or
+  64 MiB of new text are reached (Transformed export… is the way out). 1 or 15 threads give the
+  same file.
+- **Edits file:** `JVEDITS1`, then per changed record `[u64 ordinal][u64 offset][u32 n]` and n
+  edits — Replace (path, text), Delete (path), Insert (parent, index, key, text), ReplaceMany
+  (texts); paths `[u32 len][u64…]`, texts `[u64 len][bytes]`, little-endian. Decoding enforces
+  the batch limits.
+- **Parent:** `edits::target` finds the array (complete index needed), `edits::spec` gives the
+  worker the first record's indentation and the document's head, `edits::load` decodes the file,
+  checks that every record still starts where the worker read it (ascending ordinals: one pass)
+  and returns the ops. `OpenDoc::plan_mutation` does this and the planning on a background
+  thread (§10.7); a document changed meanwhile refuses the batch.
+
+Tested against jaq itself: proptests over 26 filter shapes (`|=` with 0 / 1 / 2+ outputs, `=`,
+`+=`, `//=`, `del`, `map`, `select`ed paths, new keys, type changes; JSON at the root and under
+keys, with tiny index thresholds, and NDJSON) parse the document after `edit_many` and compare
+it with jaq's whole-document result, errors included (10,000 cases each in a soak run); examples
+check that the untouched bytes stay byte for byte; `jq_worker` runs the real binary end to end
+(1 vs 4 threads, the number prefilter, the first-error stop, the 10,000-edit limit, the
+prefilter switching off).

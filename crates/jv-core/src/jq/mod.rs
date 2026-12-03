@@ -5,6 +5,9 @@
 //! - [`write`]: `Val` → JSON text, iterative.
 //! - [`engine`]: compile (full `jaq-std` without `env`) and run.
 //! - [`proto`]: parent ↔ worker frames; the job carries a snapshot of the logical (edited) range.
+//! - [`edits`]: the parent side: the target array, the edits file, the batch.
+//! - [`elementwise`]: one record of such a mutation → edits of that record.
+//! - [`mutation`]: recognizes a whole-file mutation that runs element by element.
 //! - [`layout`]: compact / pretty layout of a result written into a document or an export;
 //!   `sink`: the output file (JSON Lines, one array, or one replacement value).
 //! - [`worker`]: the worker process; [`client`]: the parent side; [`sandbox`]: limits.
@@ -12,8 +15,11 @@
 //!   [`prefilter`]: byte prefilter.
 
 pub mod client;
+pub mod edits;
+pub mod elementwise;
 pub mod engine;
 pub mod layout;
+pub mod mutation;
 pub mod prefilter;
 pub mod proto;
 pub mod sandbox;
@@ -24,6 +30,8 @@ pub mod val;
 pub mod worker;
 pub mod write;
 
+#[cfg(test)]
+mod mutation_tests;
 #[cfg(test)]
 mod stream_tests;
 #[cfg(test)]

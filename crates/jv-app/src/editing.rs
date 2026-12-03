@@ -7,15 +7,39 @@
 //!   deleted and the lock is released IMMEDIATELY.
 
 use crate::doc::OpenDoc;
+use jv_core::IndexConfig;
+use jv_core::edit::EditedSource;
 use jv_core::edit::guard::{BaseGuard, GuardError};
 use jv_core::edit::inplace::{self, Class, Lock};
 use jv_core::edit::map::RowSplice;
-use jv_core::edit::ops::{BatchOutcome, Op, Outcome};
+use jv_core::edit::ops::{BatchOutcome, Op, Outcome, Planned};
 use jv_core::edit::sidecar::{self, Fingerprint, Header, SidecarWriter};
+use jv_core::index::Skeleton;
+use jv_core::jq::edits;
 use jv_core::nav::NodeRef;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+/// A batch being planned on another thread ([`OpenDoc::plan_batch`]).
+#[cfg_attr(not(test), allow(dead_code))]
+pub struct PendingBatch {
+    rx: std::sync::mpsc::Receiver<Result<Planned, String>>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl PendingBatch {
+    /// The plan, once ready (`None` while the thread still works).
+    pub fn try_take(&self) -> Option<Result<Planned, String>> {
+        match self.rx.try_recv() {
+            Ok(r) => Some(r),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err(
+                "internal error: the planning thread ended without a result".into(),
+            )),
+        }
+    }
+}
 
 /// A sidecar found at open time that CANNOT be applied (the base file has changed since).
 #[derive(Clone, Debug)]
@@ -311,14 +335,77 @@ impl OpenDoc {
     }
 
     /// Executes and journals several edits as one transaction (one Ctrl+Z), e.g. the leaf edits of
-    /// a whole-file `jq` mutation. Nothing changes on error.
-    // The whole-file jq mutation (F4-2) calls it; until then only the tests do.
+    /// a whole-file `jq` mutation. Nothing changes on error. Plans on this thread; large batches
+    /// go through [`Self::plan_batch`] instead.
+    // The whole-file jq mutation (F4-4) calls these; until then only the tests do.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn commit_batch(&mut self, ops: &[Op], label: &str) -> Result<BatchOutcome, String> {
+        let planned = self.src.plan_many(&self.skel, &self.cfg, ops, label)?;
+        self.commit_planned(planned)
+    }
+
+    /// Plans a batch on a background thread (a copy of the pending state over the base file
+    /// opened again), so 10,000 edits spread over a huge array (~0.8 s) do not freeze the UI.
+    /// `notify` wakes the UI when the plan is ready; [`Self::commit_planned`] then applies it
+    /// (milliseconds), unless the document changed in between.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn plan_batch(&self, ops: Vec<Op>, label: String) -> Result<PendingBatch, String> {
+        self.plan_with(label, move |_, _, _| Ok(ops))
+    }
+
+    /// [`Self::plan_batch`] for the edits file of an element-wise mutation over `target`
+    /// (read, checked against the document and removed on the planning thread).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn plan_mutation(
+        &self,
+        target: edits::Target,
+        file: PathBuf,
+        label: String,
+    ) -> Result<PendingBatch, String> {
+        self.plan_with(label, move |src, skel, cfg| {
+            let ops = edits::load(src, skel, cfg, &target, &file);
+            let _ = std::fs::remove_file(&file);
+            ops
+        })
+    }
+
+    /// Plans the ops `make` builds from a private copy of the document, on another thread.
+    fn plan_with(
+        &self,
+        label: String,
+        make: impl FnOnce(&EditedSource, &Skeleton, &IndexConfig) -> Result<Vec<Op>, String>
+        + Send
+        + 'static,
+    ) -> Result<PendingBatch, String> {
         if self.edit.conflict.is_some() {
             return Err("decide about the inapplicable sidecar first".into());
         }
-        let out = self.src.edit_many(&self.skel, &self.cfg, ops, label)?;
+        let copy = self.src.planning_copy();
+        let (skel, cfg, notify) = (self.skel.clone(), self.cfg.clone(), self.notify.clone());
+        let path = self.path.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("jv-plan-batch".into())
+            .spawn(move || {
+                let planned = copy.open(&path).and_then(|src| {
+                    let ops = make(&src, &skel, &cfg)?;
+                    src.plan_many(&skel, &cfg, &ops, &label)
+                });
+                let _ = tx.send(planned);
+                notify();
+            })
+            .map_err(|e| format!("cannot start the planning thread: {e}"))?;
+        Ok(PendingBatch { rx })
+    }
+
+    /// Applies and journals a planned batch as one transaction. Nothing changes on error
+    /// (including "the document changed while the edits were prepared").
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn commit_planned(&mut self, planned: Planned) -> Result<BatchOutcome, String> {
+        if self.edit.conflict.is_some() {
+            return Err("decide about the inapplicable sidecar first".into());
+        }
+        let out = self.src.apply_planned(&self.cfg, planned)?;
         if let Err(e) = self.open_session() {
             self.src.map.undo();
             self.src.map.forget_redo();
@@ -1218,6 +1305,137 @@ mod e2_tests {
             original.as_bytes(),
             ".json untouched"
         );
+        let _ = std::fs::remove_file(&p);
+    }
+
+    fn wait_plan(p: &PendingBatch) -> Result<Planned, String> {
+        let t = Instant::now();
+        loop {
+            if let Some(r) = p.try_take() {
+                return r;
+            }
+            assert!(t.elapsed() < Duration::from_secs(30), "planning hangs");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// A batch planned on a background thread applies as one transaction; a plan made before
+    /// another edit is refused and changes nothing.
+    #[test]
+    fn background_plan_applies_or_refuses_when_stale() {
+        let p = dir().join("bgplan.json");
+        let original = users(3000);
+        std::fs::write(&p, &original).unwrap();
+        let side = sidecar::beside(&p);
+        let _ = std::fs::remove_file(&side);
+        let mut d = open(&p, Mode::Pread);
+        let ops: Vec<Op> = (0..3000)
+            .step_by(10)
+            .map(|i| Op::Replace {
+                path: vec![0, 1, i, 1],
+                value: format!("\"bg-{i}@x.hu\""),
+            })
+            .collect();
+        let pending = d.plan_batch(ops, "jq: bg".into()).unwrap();
+        let planned = wait_plan(&pending).unwrap();
+        assert_eq!(planned.len(), 300);
+        let out = d.commit_planned(planned).unwrap();
+        assert_eq!(out.rows.len(), 300);
+        assert_eq!(text_at(&d, &[0, 1, 10, 1]), "bg-10@x.hu");
+        assert_eq!(d.src.map.applied().len(), 1);
+
+        let pending = d
+            .plan_batch(
+                vec![Op::Delete {
+                    path: vec![0, 1, 5],
+                }],
+                "jq: stale".into(),
+            )
+            .unwrap();
+        let planned = wait_plan(&pending).unwrap();
+        d.commit(&Op::Replace {
+            path: vec![0, 1, 0, 1],
+            value: "\"z\"".into(),
+        })
+        .unwrap();
+        let before = d.src.read_range(0, d.src.len()).into_owned();
+        let err = d.commit_planned(planned).unwrap_err();
+        assert!(err.contains("changed"), "{err}");
+        assert_eq!(d.src.read_range(0, d.src.len()).as_ref(), before.as_slice());
+        assert_eq!(d.src.map.applied().len(), 2);
+        while d.undo_edit().is_some() {}
+        assert_eq!(
+            d.src.read_range(0, d.src.len()).as_ref(),
+            original.as_bytes()
+        );
+        drop(d);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// The edits file of a mutation is read, checked and planned off the UI thread, and
+    /// removed; a record that is no longer where the worker saw it refuses the whole batch.
+    #[test]
+    fn a_mutation_is_planned_from_its_edits_file() {
+        use jv_core::jq::edits::{self, RecordEdits};
+        use jv_core::jq::elementwise::Edit;
+        let p = dir().join("bgmut.json");
+        let original = users(2000);
+        std::fs::write(&p, &original).unwrap();
+        let _ = std::fs::remove_file(sidecar::beside(&p));
+        let mut d = open(&p, Mode::Pread);
+        let target = edits::target(&d.src, &d.skel, &d.cfg, &["users".into()]).unwrap();
+        let records: Vec<RecordEdits> = {
+            let doc = jv_core::nav::Doc::with_index(&d.src, d.src.index(&d.skel), &d.cfg);
+            (0..2000)
+                .step_by(100)
+                .map(|i| RecordEdits {
+                    ordinal: i,
+                    offset: doc.resolve(&[0, 1, i]).unwrap().last().unwrap().start,
+                    edits: vec![Edit::Replace {
+                        path: vec![1],
+                        text: format!("\"m{i}\""),
+                    }],
+                })
+                .collect()
+        };
+        let write = |name: &str, recs: &[RecordEdits]| {
+            let f = dir().join(name);
+            let mut b = Vec::new();
+            edits::write_header(&mut b).unwrap();
+            for r in recs {
+                b.extend(edits::encode(r));
+            }
+            std::fs::write(&f, b).unwrap();
+            f
+        };
+        let file = write("bgmut.edits", &records);
+        let pending = d
+            .plan_mutation(target.clone(), file.clone(), "jq: m".into())
+            .unwrap();
+        let planned = wait_plan(&pending).unwrap();
+        assert!(!file.exists(), "the edits file is removed");
+        assert_eq!(planned.len(), 20);
+        d.commit_planned(planned).unwrap();
+        assert_eq!(text_at(&d, &[0, 1, 100, 1]), "m100");
+        assert_eq!(text_at(&d, &[0, 1, 101, 1]), "u101@pelda.hu");
+
+        let mut moved = records.clone();
+        moved[3].offset += 1;
+        let file = write("bgmut2.edits", &moved);
+        let pending = d
+            .plan_mutation(target, file.clone(), "jq: m2".into())
+            .unwrap();
+        let Err(err) = wait_plan(&pending) else {
+            panic!("a moved record must refuse the batch")
+        };
+        assert!(err.contains("not where the query saw it"), "{err}");
+        assert!(!file.exists());
+        while d.undo_edit().is_some() {}
+        assert_eq!(
+            d.src.read_range(0, d.src.len()).as_ref(),
+            original.as_bytes()
+        );
+        drop(d);
         let _ = std::fs::remove_file(&p);
     }
 }

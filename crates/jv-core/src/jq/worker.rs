@@ -36,6 +36,8 @@ pub(super) struct Stats {
     pub outputs: AtomicU64,
     pub errors: AtomicU64,
     pub skipped: AtomicU64,
+    /// The prefilter switched itself off ([`stream`]).
+    pub prefilter_off: AtomicBool,
 }
 
 impl Stats {
@@ -47,6 +49,7 @@ impl Stats {
             errors: self.errors.load(Ordering::Relaxed),
             skipped: self.skipped.load(Ordering::Relaxed),
             rss: memory_stats::memory_stats().map_or(0, |m| m.physical_mem as u64),
+            prefilter_off: self.prefilter_off.load(Ordering::Relaxed),
         }
     }
 }
@@ -184,7 +187,12 @@ fn execute(job: &Job, out: &Out, stats: &Stats) -> Msg {
     let micros = u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX);
     send(out, &Msg::Compiled { micros }, true);
 
+    let edits = matches!(
+        job.sink.as_ref().map(|s| &s.format),
+        Some(proto::SinkFormat::Edits(_))
+    );
     match job.mode {
+        Mode::Single if edits => done_error("an element-wise mutation needs a stream mode"),
         Mode::Lines | Mode::Elements => stream::run(job, out, stats),
         Mode::Single => {
             let len = job.len();

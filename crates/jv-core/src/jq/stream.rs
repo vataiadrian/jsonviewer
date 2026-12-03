@@ -12,19 +12,31 @@
 //! - **Emitter**: puts the batch results back into file order, so the outputs, their numbers and
 //!   which 10,000 of them keep their text do not depend on the thread count. It writes the sink
 //!   file and stops everything at a `halt`.
+//!
+//! **Mutation** (`SinkFormat::Edits`, ARCHITECTURE.md §16.7): each record goes through
+//! [`elementwise::mutate`] instead; a changed record becomes one encoded [`RecordEdits`] in the
+//! sink. The first failing record in file order, or more than [`MAX_BATCH`] edits /
+//! [`MAX_BATCH_BYTES`] of text, fails the whole run.
+//!
+//! **Prefilter gate**: the prefilter stays a necessary condition, but costs a scan per record.
+//! Once 64 MiB of records were tested and more than half of them passed, it is switched off
+//! (reported in `Progress::prefilter_off`).
 
+use super::edits::{self, RecordEdits};
+use super::elementwise::{self, Shape};
 use super::engine::{Program, RunEnd};
 use super::prefilter::Prefilter;
-use super::proto::{self, Job, Mode, Msg, Output};
+use super::proto::{self, EditsSpec, Job, Mode, Msg, Output, SinkFormat};
 use super::sink::SinkWriter;
 use super::split::{self, Splitter};
 use super::worker::{Out, Stats, cut, send};
 use super::{val, write};
+use crate::edit::ops::{MAX_BATCH, MAX_BATCH_BYTES};
 use crate::edit::reader::PieceReader;
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use std::collections::BTreeMap;
 use std::io::Read;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 
 /// Stack of a jq thread of the stream modes: 1024 nesting levels need ≤ 1.1 MiB
@@ -46,6 +58,8 @@ const BATCH_ERRORS: usize = 100;
 const MAX_ERRORS: u64 = 1000;
 /// Longest record error text.
 const ERROR_TEXT: usize = 1024;
+/// Record bytes the prefilter is tested on before it may switch itself off.
+const PREFILTER_PROBE: u64 = 64 << 20;
 
 /// Batches in flight for `threads` jq threads.
 pub fn window(threads: usize) -> usize {
@@ -53,6 +67,8 @@ pub fn window(threads: usize) -> usize {
 }
 
 struct Rec {
+    /// Position among the records of the range.
+    ordinal: u64,
     offset: u64,
     start: usize,
     len: usize,
@@ -74,6 +90,12 @@ enum Item {
     },
     /// Outputs counted without text.
     Count(u64),
+    /// A changed record of a mutation: its encoded edits, their count and text bytes.
+    Edits {
+        bytes: Vec<u8>,
+        ops: usize,
+        text: usize,
+    },
 }
 
 struct Done {
@@ -81,6 +103,8 @@ struct Done {
     items: Vec<Item>,
     errors: Vec<(u64, String)>,
     halt: Option<i32>,
+    /// Mutation: the first record that failed (ordinal, offset, message); the batch ends there.
+    fail: Option<(u64, u64, String)>,
 }
 
 /// Packs split records into batches (the splitter's sink).
@@ -89,6 +113,8 @@ struct Batcher<'a> {
     batch: Batch,
     /// Current record: offset, start in `batch.data`, length so far, over the limit.
     cur: Option<(u64, usize, u64, bool)>,
+    /// Records ended so far.
+    ordinal: u64,
     ship: &'a mut dyn FnMut(Batch) -> bool,
     stopped: bool,
 }
@@ -139,6 +165,7 @@ impl split::Sink for Batcher<'_> {
             return;
         };
         self.batch.recs.push(Rec {
+            ordinal: self.ordinal,
             offset,
             start,
             len: if over {
@@ -148,6 +175,7 @@ impl split::Sink for Batcher<'_> {
             },
             too_large: if over { len } else { 0 },
         });
+        self.ordinal += 1;
         if self.batch.data.len() >= BATCH {
             self.flush();
         }
@@ -183,6 +211,40 @@ impl Drop for Permit<'_> {
     }
 }
 
+/// Tells when the prefilter lets too much through to be worth its scan.
+pub(super) struct Gate {
+    probe: u64,
+    bytes: AtomicU64,
+    tested: AtomicU64,
+    passed: AtomicU64,
+}
+
+impl Gate {
+    /// A gate that decides after `probe` record bytes.
+    pub(super) fn new(probe: u64) -> Self {
+        Self {
+            probe,
+            bytes: AtomicU64::new(0),
+            tested: AtomicU64::new(0),
+            passed: AtomicU64::new(0),
+        }
+    }
+
+    /// Counts one tested record; switches the prefilter off once the probe is full and more
+    /// than half passed.
+    pub(super) fn note(&self, len: usize, pass: bool, off: &AtomicBool) {
+        if self.bytes.load(Ordering::Relaxed) >= self.probe {
+            return;
+        }
+        let tested = self.tested.fetch_add(1, Ordering::Relaxed) + 1;
+        let passed = self.passed.fetch_add(u64::from(pass), Ordering::Relaxed) + u64::from(pass);
+        let before = self.bytes.fetch_add(len as u64, Ordering::Relaxed);
+        if before < self.probe && before + len as u64 >= self.probe && passed * 2 > tested {
+            off.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Runs a stream job (the filter is known to compile). Returns the `Done` message.
 pub(super) fn run(job: &Job, out: &Out, stats: &Stats) -> Msg {
     let threads = (job.limits.threads as usize).clamp(1, 64);
@@ -201,7 +263,8 @@ pub(super) fn run(job: &Job, out: &Out, stats: &Stats) -> Msg {
         let _ = tok_tx.send(());
     }
     let (res_tx, res_rx) = unbounded::<Done>();
-    let (stop, full, budget) = (&stop, &full, &budget);
+    let gate = Gate::new(PREFILTER_PROBE);
+    let (stop, full, budget, gate) = (&stop, &full, &budget, &gate);
     std::thread::scope(|s| {
         let mut evals = Vec::new();
         for k in 0..threads {
@@ -209,7 +272,20 @@ pub(super) fn run(job: &Job, out: &Out, stats: &Stats) -> Msg {
             let h = std::thread::Builder::new()
                 .name(format!("jv-jq-{k}"))
                 .stack_size(STREAM_STACK)
-                .spawn_scoped(s, move || eval(job, rx, tx, stats, stop, full, budget));
+                .spawn_scoped(s, move || {
+                    eval(
+                        job,
+                        rx,
+                        tx,
+                        stats,
+                        &Shared {
+                            stop,
+                            full,
+                            budget,
+                            gate,
+                        },
+                    )
+                });
             match h {
                 Ok(h) => evals.push(h),
                 Err(e) => {
@@ -282,6 +358,7 @@ fn read(
             recs: Vec::new(),
         },
         cur: None,
+        ordinal: 0,
         ship: &mut ship,
         stopped: false,
     };
@@ -314,20 +391,30 @@ fn read(
     res
 }
 
-fn eval(
-    job: &Job,
-    batches: Receiver<Batch>,
-    results: Sender<Done>,
-    stats: &Stats,
-    stop: &AtomicBool,
-    full: &AtomicBool,
-    budget: &Budget,
-) {
+/// State the jq threads share.
+struct Shared<'a> {
+    stop: &'a AtomicBool,
+    full: &'a AtomicBool,
+    budget: &'a Budget,
+    gate: &'a Gate,
+}
+
+fn eval(job: &Job, batches: Receiver<Batch>, results: Sender<Done>, stats: &Stats, sh: &Shared) {
+    let Shared {
+        stop,
+        full,
+        budget,
+        gate,
+    } = *sh;
     let Ok(program) = Program::compile(&job.filter) else {
         stop.store(true, Ordering::Relaxed); // the run thread reported the compile error
         return;
     };
-    let prefilter = job.prefilter.as_deref().and_then(Prefilter::new);
+    let prefilter = job.prefilter.as_ref().and_then(Prefilter::of);
+    let mutation = match job.sink.as_ref().map(|s| &s.format) {
+        Some(SinkFormat::Edits(spec)) => Some(spec),
+        _ => None,
+    };
     let style = if job.pretty {
         write::Style::PRETTY
     } else {
@@ -346,7 +433,24 @@ fn eval(
             items: Vec::new(),
             errors: Vec::new(),
             halt: None,
+            fail: None,
         };
+        if let Some(spec) = mutation {
+            mutate_batch(
+                job,
+                spec,
+                &program,
+                &b,
+                &mut d,
+                stats,
+                sh,
+                prefilter.as_ref(),
+            );
+            if results.send(d).is_err() {
+                return;
+            }
+            continue;
+        }
         let mut kept_text = 0usize;
         let mut kept = 0u64;
         for rec in &b.recs {
@@ -364,10 +468,7 @@ fn eval(
                 continue;
             }
             let bytes = b.data.get(rec.start..rec.start + rec.len).unwrap_or(&[]);
-            if let Some(pf) = &prefilter
-                && !pf.may_match(bytes, &mut scratch)
-            {
-                stats.skipped.fetch_add(1, Ordering::Relaxed);
+            if !prefilter_pass(prefilter.as_ref(), bytes, &mut scratch, gate, stats) {
                 continue;
             }
             let _permit =
@@ -433,6 +534,100 @@ fn eval(
     }
 }
 
+/// Whether a record goes on to jq (counts a skipped one).
+fn prefilter_pass(
+    pf: Option<&Prefilter>,
+    bytes: &[u8],
+    scratch: &mut Vec<u8>,
+    gate: &Gate,
+    stats: &Stats,
+) -> bool {
+    let Some(pf) = pf else { return true };
+    if stats.prefilter_off.load(Ordering::Relaxed) {
+        return true;
+    }
+    let pass = pf.may_match(bytes, scratch);
+    gate.note(bytes.len(), pass, &stats.prefilter_off);
+    if !pass {
+        stats.skipped.fetch_add(1, Ordering::Relaxed);
+    }
+    pass
+}
+
+/// The mutation of one batch: every changed record becomes an [`Item::Edits`]; the first
+/// failing record ends the batch with [`Done::fail`].
+#[allow(clippy::too_many_arguments)]
+fn mutate_batch(
+    job: &Job,
+    spec: &EditsSpec,
+    program: &Program,
+    b: &Batch,
+    d: &mut Done,
+    stats: &Stats,
+    sh: &Shared,
+    prefilter: Option<&Prefilter>,
+) {
+    let shape = Shape {
+        keys: match job.mode {
+            Mode::Elements => Some(&spec.keys),
+            _ => None,
+        },
+        prefix: &spec.prefix,
+        doc_head: &spec.doc_head,
+        depth: job.limits.depth as usize,
+    };
+    let mut scratch = Vec::new();
+    for rec in &b.recs {
+        if sh.stop.load(Ordering::Relaxed) {
+            break;
+        }
+        stats.records.fetch_add(1, Ordering::Relaxed);
+        if rec.too_large > 0 {
+            stats.errors.fetch_add(1, Ordering::Relaxed);
+            d.fail = Some((
+                rec.ordinal,
+                rec.offset,
+                format!(
+                    "the record is {} bytes, more than the {} byte limit",
+                    rec.too_large, job.limits.input
+                ),
+            ));
+            break;
+        }
+        let bytes = b.data.get(rec.start..rec.start + rec.len).unwrap_or(&[]);
+        if !prefilter_pass(prefilter, bytes, &mut scratch, sh.gate, stats) {
+            continue;
+        }
+        let _permit =
+            (bytes.len() > BUDGETED).then(|| sh.budget.take(bytes.len() as u64 * VAL_FACTOR));
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            elementwise::mutate(program, bytes, &shape)
+        }))
+        .unwrap_or_else(|_| Err("internal error in jaq (panic)".into()));
+        match res {
+            Ok(e) if e.is_empty() => {}
+            Ok(e) => {
+                stats.outputs.fetch_add(1, Ordering::Relaxed);
+                let r = RecordEdits {
+                    ordinal: rec.ordinal,
+                    offset: rec.offset,
+                    edits: e,
+                };
+                d.items.push(Item::Edits {
+                    ops: r.op_count(),
+                    text: r.text_len(),
+                    bytes: edits::encode(&r),
+                });
+            }
+            Err(e) => {
+                stats.errors.fetch_add(1, Ordering::Relaxed);
+                d.fail = Some((rec.ordinal, rec.offset, cut(e, ERROR_TEXT)));
+                break;
+            }
+        }
+    }
+}
+
 fn error(d: &mut Done, stats: &Stats, offset: u64, msg: impl FnOnce() -> String) {
     stats.errors.fetch_add(1, Ordering::Relaxed);
     if d.errors.len() < BATCH_ERRORS {
@@ -480,6 +675,7 @@ fn emit(
     let (mut next, mut emitted, mut errors_sent) = (0u64, 0u64, 0u64);
     let mut halt = None;
     let mut failed: Option<String> = None;
+    let (mut ops, mut text_bytes) = (0usize, 0usize);
     for d in results.iter() {
         pending.insert(d.seq, d);
         while let Some(d) = pending.remove(&next) {
@@ -522,7 +718,51 @@ fn emit(
                         emitted += 1;
                     }
                     Item::Count(n) => emitted += n,
+                    Item::Edits {
+                        bytes,
+                        ops: n,
+                        text,
+                    } => {
+                        ops += n;
+                        text_bytes += text;
+                        let res = if ops > MAX_BATCH {
+                            Err(edits::too_many())
+                        } else if text_bytes > MAX_BATCH_BYTES {
+                            Err(format!(
+                                "the changes are more than {} MiB of new text — too much for \
+                                 one undo step; use Transformed export… to write the result to \
+                                 a new file",
+                                MAX_BATCH_BYTES >> 20
+                            ))
+                        } else if let Some(w) = &mut sink {
+                            w.put(&bytes, true)
+                        } else {
+                            Ok(())
+                        };
+                        if let Err(e) = res {
+                            failed = Some(e);
+                            stop.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                        emitted += 1;
+                    }
                 }
+            }
+            if failed.is_none()
+                && let Some((ordinal, offset, msg)) = d.fail
+            {
+                let what = if job.mode == Mode::Lines {
+                    "record"
+                } else {
+                    "element"
+                };
+                failed = Some(format!(
+                    "{what} {ordinal} (at byte {offset}): {msg} — nothing was changed"
+                ));
+                stop.store(true, Ordering::Relaxed);
+            }
+            if failed.is_some() {
+                continue;
             }
             if emitted >= max && sink.is_none() {
                 full.store(true, Ordering::Relaxed);

@@ -202,7 +202,7 @@ fn random_op(v: &Value, ndjson: bool, pick: usize, kind: usize, snip: usize) -> 
             .cloned()
             .unwrap_or((vec![0], false, false));
     let value = snippet(snip);
-    match kind % 5 {
+    match kind % 6 {
         0 => Op::Replace { path, value },
         1 if in_obj => Op::Rename {
             path,
@@ -238,6 +238,10 @@ fn random_op(v: &Value, ndjson: bool, pick: usize, kind: usize, snip: usize) -> 
             }
         }
         3 | 4 => Op::Delete { path },
+        5 if !in_obj => Op::ReplaceMany {
+            path,
+            values: (0..2 + snip % 3).map(|j| snippet(snip / 3 + j)).collect(),
+        },
         _ => Op::Replace { path, value },
     }
 }
@@ -1609,7 +1613,7 @@ fn op_key(op: &Op) -> (Vec<u64>, u8) {
         }
         Op::Rename { path, .. } => (path.clone(), 1),
         Op::Delete { path } => (path.clone(), 2),
-        Op::Replace { path, .. } => (path.clone(), 3),
+        Op::Replace { path, .. } | Op::ReplaceMany { path, .. } => (path.clone(), 3),
     }
 }
 
@@ -1624,7 +1628,7 @@ fn clash(a: &Op, b: &Op) -> bool {
         );
     }
     let under = |x: &Op, k: &[u64]| match x {
-        Op::Replace { path, .. } | Op::Delete { path } => {
+        Op::Replace { path, .. } | Op::Delete { path } | Op::ReplaceMany { path, .. } => {
             k.len() > path.len() && k.starts_with(path)
         }
         _ => false,
@@ -2006,4 +2010,111 @@ fn batch_insert_before_an_edited_small_sibling() {
     check_batch(&mut a, &mut b, ops);
     let _ = std::fs::remove_file(&a.path);
     let _ = std::fs::remove_file(&b.path);
+}
+
+/// `ReplaceMany(k, [a, b, c])` ≡ `Replace(k, a)`, then `Insert(k + 1, b)`, `Insert(k + 2, c)`:
+/// same bytes and structure, in compact and pretty arrays, NDJSON, first / middle / last
+/// elements, and with values big enough to be promoted (T = 48 here).
+#[test]
+fn replace_many_equals_replace_then_inserts() {
+    let big = format!(
+        "[{}]",
+        (0..30).map(|i| i.to_string()).collect::<Vec<_>>().join(",")
+    );
+    let cases: Vec<(&str, Format, Vec<u64>)> = vec![
+        ("[1,2,3]", Format::Json, vec![0, 0]),
+        ("[1,2,3]", Format::Json, vec![0, 1]),
+        ("[1,2,3]", Format::Json, vec![0, 2]),
+        (
+            "[
+  1,
+  2,
+  3
+]",
+            Format::Json,
+            vec![0, 1],
+        ),
+        (
+            "[
+  1,
+  2,
+  3
+]",
+            Format::Json,
+            vec![0, 2],
+        ),
+        (
+            "{\"a\": [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]}",
+            Format::Json,
+            vec![0, 0, 5],
+        ),
+        (
+            "{\"a\":1}
+{\"b\":2}
+{\"c\":3}
+",
+            Format::Ndjson,
+            vec![1],
+        ),
+        (
+            "{\"a\":1}
+{\"b\":2}
+{\"c\":3}",
+            Format::Ndjson,
+            vec![2],
+        ),
+    ];
+    for (doc, format, path) in cases {
+        for values in [
+            vec!["7".to_owned(), "{\"x\": 1}".to_owned()],
+            vec!["\"s\"".to_owned(), big.clone(), "null".to_owned()],
+        ] {
+            let mut a = open(doc.as_bytes(), format, Mode::Mmap);
+            let mut b = open(doc.as_bytes(), format, Mode::Mmap);
+            a.apply(&Op::ReplaceMany {
+                path: path.clone(),
+                values: values.clone(),
+            })
+            .unwrap();
+            let (parent, k) = path.split_at(path.len() - 1);
+            b.apply(&Op::Replace {
+                path: path.clone(),
+                value: values[0].clone(),
+            })
+            .unwrap();
+            for (j, v) in values.iter().enumerate().skip(1) {
+                b.apply(&Op::Insert {
+                    parent: parent.to_vec(),
+                    at: k[0] + j as u64,
+                    key: None,
+                    value: v.clone(),
+                })
+                .unwrap();
+            }
+            // Appending a line to an NDJSON file without a final line break adds one; the
+            // replacement leaves the end of the file as it was.
+            let mut got = a.bytes();
+            if format == Format::Ndjson && !doc.ends_with('\n') && b.bytes().ends_with(b"\n") {
+                got.push(b'\n');
+            }
+            assert_eq!(
+                String::from_utf8_lossy(&got),
+                String::from_utf8_lossy(&b.bytes()),
+                "{doc} {path:?} {values:?}"
+            );
+            assert_eq!(a.check(), b.check());
+            a.src.undo().unwrap();
+            assert_eq!(a.bytes(), doc.as_bytes());
+            a.check();
+            let _ = std::fs::remove_file(&a.path);
+            let _ = std::fs::remove_file(&b.path);
+        }
+    }
+    // Refused: an object member, the JSON root, fewer than two values.
+    let mut c = open(b"{\"a\": [1], \"b\": 2}", Format::Json, Mode::Mmap);
+    for (path, n) in [(vec![0, 1], 2), (vec![0], 2), (vec![0, 0, 0], 1)] {
+        let values = vec!["1".to_owned(); n];
+        assert!(c.apply(&Op::ReplaceMany { path, values }).is_err());
+    }
+    let _ = std::fs::remove_file(&c.path);
 }

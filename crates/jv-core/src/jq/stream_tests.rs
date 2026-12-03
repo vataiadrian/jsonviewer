@@ -89,6 +89,97 @@ fn escaped_keys_and_values_pass_the_prefilter() {
     assert!(!may("a\"b", r#"{"k":"a~~"}"#));
 }
 
+fn may_num(n: i64, record: &str) -> bool {
+    Prefilter::number(n).may_match(record.as_bytes(), &mut Vec::new())
+}
+
+#[test]
+fn number_prefilter_lets_every_spelling_through() {
+    for r in [
+        r#"{"id":2530000}"#,
+        r#"{"id":2.53e6}"#,
+        r#"{"id":253E+4}"#,
+        r#"{"id":2530000.0}"#,
+        r#"{"id":25300000e-1}"#,
+        r#"{"x":"a","id":2530000,"y":1}"#,
+    ] {
+        assert!(may_num(2_530_000, r), "{r}");
+    }
+    assert!(may_num(-5, r#"{"id":-5}"#));
+    assert!(may_num(-5, r#"{"id":-5.0}"#));
+    assert!(may_num(0, r#"{"id":-0}"#));
+    assert!(may_num(0, r#"{"id":0E0}"#));
+    // Only integer tokens without the digits: skipped.
+    assert!(!may_num(2_530_000, r#"{"id":2530001,"n":[1,2,-3]}"#));
+    assert!(!may_num(7, r#"{"id":12,"s":"e5 . x"}"#));
+    // A string that looks like an exponent only costs a parse.
+    assert!(may_num(7, r#"{"id":12,"s":"1e5"}"#));
+    // The literal of a stream query: numbers as well as strings, the string first.
+    use super::mutation::{Literal, stream_literal};
+    assert_eq!(
+        stream_literal("select(.id == 2.53e6) | .name"),
+        Some(Literal::Int(2_530_000))
+    );
+    assert_eq!(
+        stream_literal(r#"select(.id == 5 and .k == "x")"#),
+        Some(Literal::Str(b"x".to_vec()))
+    );
+    assert_eq!(stream_literal("select(.id == 2.5)"), None);
+    assert_eq!(stream_literal(".a | select(.id == 5)"), None);
+}
+
+#[test]
+fn the_gate_switches_off_a_prefilter_that_lets_most_through() {
+    use super::stream::Gate;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    // Half pass: stays on (more than half is needed).
+    let (g, off) = (Gate::new(1000), AtomicBool::new(false));
+    for i in 0..200 {
+        g.note(10, i % 2 == 0, &off);
+    }
+    assert!(!off.load(Ordering::Relaxed));
+    // 3 of 4 pass: off once the probe is full, not before.
+    let (g, off) = (Gate::new(1000), AtomicBool::new(false));
+    for i in 0..99 {
+        g.note(10, i % 4 != 0, &off);
+    }
+    assert!(!off.load(Ordering::Relaxed));
+    g.note(10, true, &off);
+    assert!(off.load(Ordering::Relaxed));
+    // Rare matches: never off, also past the probe.
+    let (g, off) = (Gate::new(1000), AtomicBool::new(false));
+    for i in 0..500 {
+        g.note(10, i % 50 == 0, &off);
+    }
+    assert!(!off.load(Ordering::Relaxed));
+}
+
+/// `n` written as JSON number text in one of several equal spellings.
+fn spell(n: i64, how: u8) -> String {
+    let (sign, digits) = if n < 0 {
+        ("-", (-n).to_string())
+    } else {
+        ("", n.to_string())
+    };
+    let (head, tail) = digits.split_at(1);
+    let exp = tail.len();
+    let mantissa = if tail.is_empty() {
+        head.to_owned()
+    } else {
+        format!("{head}.{tail}")
+    };
+    match how % 7 {
+        0 => n.to_string(),
+        1 => format!("{n}.0"),
+        2 => format!("{sign}{mantissa}e{exp}"),
+        3 => format!("{sign}{mantissa}E+{exp}"),
+        4 => format!("{}e-1", n * 10),
+        5 if n == 0 => "-0".into(),
+        5 => format!("{n}.000"),
+        _ => format!("{sign}{digits}e0"),
+    }
+}
+
 /// JSON string text for `s`, every character written raw or escaped as `how` says.
 fn encode(s: &str, how: &[u8]) -> String {
     let mut out = String::from("\"");
@@ -175,6 +266,38 @@ proptest! {
         prop_assert_eq!(n, 1, "the filter matches {}", record);
         let pf = Prefilter::new(lit.as_bytes()).unwrap();
         prop_assert!(pf.may_match(record.as_bytes(), &mut Vec::new()), "{} on {}", filter, record);
+    }
+
+    /// The number prefilter is a necessary condition: whenever jaq's `select(.id == N)` keeps a
+    /// record — `id` spelled as an integer, a fraction or an exponent — it lets it through.
+    #[test]
+    fn the_number_prefilter_never_drops_a_match(
+        n in prop_oneof![
+            -3i64..30,
+            -(1i64 << 53) + 1..(1i64 << 53),
+            Just(2_530_000i64),
+            Just((1i64 << 53) - 1),
+        ],
+        how in any::<u8>(),
+        lit_how in any::<u8>(),
+        other in any::<i32>(),
+        noise in prop::sample::select(vec!["1", "-2", "0", "17", "\"e\"", "[3,4]"]),
+    ) {
+        let id = if other % 3 == 0 { other.to_string() } else { spell(n, how) };
+        let record = format!("{{\"a\":{noise},\"id\":{id},\"b\":[{noise}]}}");
+        let filter = format!("select(.id == {})", spell(n, lit_how));
+        let lit = super::mutation::stream_literal(&filter);
+        prop_assert_eq!(&lit, &Some(super::mutation::Literal::Int(n)), "{}", filter);
+        let p = Program::compile(&filter).unwrap();
+        let mut hits = 0;
+        p.run(val::parse(record.as_bytes(), 64).unwrap(), |_| { hits += 1; true });
+        if hits > 0 {
+            prop_assert!(Prefilter::number(n).may_match(record.as_bytes(), &mut Vec::new()),
+                "{} on {}", filter, record);
+        }
+        if other % 3 != 0 {
+            prop_assert_eq!(hits, 1, "jaq keeps {} for {}", record, filter);
+        }
     }
 
     /// Escape decoding equals the parser's on any encoding of a string.

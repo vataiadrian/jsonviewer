@@ -16,25 +16,54 @@ use memchr::memmem;
 
 pub struct Prefilter {
     finder: memmem::Finder<'static>,
+    /// An integer: the record may also hold it as `2.53e6`, `2530000.0` … (jq compares
+    /// numbers by value), so any non-integer number token lets it through.
+    number: bool,
 }
 
 impl Prefilter {
-    /// `None` for an empty pattern (it would match everything).
+    /// A string value. `None` for an empty pattern (it would match everything).
     pub fn new(pattern: &[u8]) -> Option<Self> {
         (!pattern.is_empty()).then(|| Self {
             finder: memmem::Finder::new(pattern).into_owned(),
+            number: false,
         })
+    }
+
+    /// An integer with `|n| < 2^53`: every integer token equal to it is written exactly as
+    /// its decimal digits (an integer token is exact below 2^53 and at least 2^53 above), any
+    /// other token equal to it has a `.` or an exponent.
+    pub fn number(n: i64) -> Self {
+        Self {
+            finder: memmem::Finder::new(n.to_string().as_bytes()).into_owned(),
+            number: true,
+        }
+    }
+
+    /// The prefilter for a literal the filter needs.
+    pub fn of(literal: &super::mutation::Literal) -> Option<Self> {
+        match literal {
+            super::mutation::Literal::Str(s) => Self::new(s),
+            super::mutation::Literal::Int(n) => Some(Self::number(*n)),
+        }
     }
 
     pub fn pattern(&self) -> &[u8] {
         self.finder.needle()
     }
 
-    /// Whether the record can contain the pattern as (part of) a decoded string. `scratch` is
-    /// reused between calls.
+    pub fn is_number(&self) -> bool {
+        self.number
+    }
+
+    /// Whether the record can contain the pattern as (part of) a decoded string, or for a
+    /// number, as a number equal to it. `scratch` is reused between calls.
     pub fn may_match(&self, record: &[u8], scratch: &mut Vec<u8>) -> bool {
         if self.finder.find(record).is_some() {
             return true;
+        }
+        if self.number {
+            return has_non_integer_number(record);
         }
         if memchr::memchr(b'\\', record).is_none() {
             return false;
@@ -44,6 +73,21 @@ impl Prefilter {
         }
         self.finder.find(scratch).is_some()
     }
+}
+
+/// Whether `b` may hold a number token with a fraction or an exponent: a `.` between digits, or
+/// an `e` / `E` after a digit and before a digit or a sign. Inside strings this only adds false
+/// positives.
+pub fn has_non_integer_number(b: &[u8]) -> bool {
+    let digit = |i: usize| b.get(i).is_some_and(u8::is_ascii_digit);
+    memchr::memchr3_iter(b'.', b'e', b'E', b).any(|i| {
+        i > 0
+            && digit(i - 1)
+            && match b.get(i) {
+                Some(b'.') => digit(i + 1),
+                _ => digit(i + 1) || matches!(b.get(i + 1), Some(b'+' | b'-')),
+            }
+    })
 }
 
 /// Decodes every JSON escape in `b` into `out` (the bytes between escapes are copied as is).
