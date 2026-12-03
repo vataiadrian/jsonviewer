@@ -16,6 +16,7 @@ mod edit_ui;
 mod editing;
 mod finalize;
 mod measure;
+mod query;
 mod restore;
 mod tree;
 mod util;

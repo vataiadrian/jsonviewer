@@ -2,6 +2,7 @@ use crate::doc::{CLIPBOARD_LIMIT, OpenDoc};
 use crate::edit_ui::{DialogResult, EditDialog};
 use crate::finalize::{OfferChoice, ShiftJob, ShiftOffer};
 use crate::measure::Measure;
+use crate::query::QueryUi;
 use crate::restore::Snapshot;
 use crate::tree::{TreeAction, palette};
 use crate::util::{count, group, human_bytes, memory};
@@ -187,6 +188,8 @@ pub struct App {
     /// The mapped file shrank on disk while open (Unix): pread for the rest of the session.
     session_pread: bool,
     pub search: SearchUi,
+    /// "Query (jq)" panel (Ctrl+J).
+    pub query: QueryUi,
     pub measure: Option<Measure>,
     mem: Option<(u64, u64)>,
     peak_ws: u64,
@@ -250,6 +253,7 @@ impl App {
                 case_insensitive: true,
                 ..Default::default()
             },
+            query: QueryUi::default(),
             measure: args
                 .measure_out
                 .map(|out| Measure::new(out, args.measure_search, args.screenshot)),
@@ -302,6 +306,7 @@ impl App {
         }
         self.shift_offer = None;
         self.search.handle = None; // Drop → cancel
+        self.query.reset(); // Drop → the worker is killed
         self.dialog = None;
         self.confirm_discard = false;
         self.conflict_hidden = false;
@@ -393,6 +398,7 @@ impl App {
     /// Content changed (reload, edit): the old hit offsets are meaningless — clear them, keep the
     /// search text.
     fn mark_search_stale(&mut self) {
+        self.query.invalidate();
         let s = &mut self.search;
         if s.query.is_some() || !s.hits.is_empty() || s.stale {
             s.handle = None;
@@ -580,6 +586,37 @@ impl App {
             (Some(c), false) => (c + n - 1) % n,
         };
         self.goto_hit(i);
+    }
+
+    fn toggle_query(&mut self) {
+        self.query.open = !self.query.open;
+        self.query.focus = self.query.open;
+        if !self.query.open {
+            self.query.has_focus = false;
+        }
+    }
+
+    fn query_panel(&mut self, ui: &mut egui::Ui) {
+        let Some(d) = &self.doc else { return };
+        let target = QueryUi::target(d);
+        let act = self.query.panel(ui, &target);
+        if act.run
+            && let Ok(t) = target
+            && let Some(d) = &self.doc
+        {
+            let ctx = self.ctx.clone();
+            self.query.start(d, t, move || ctx.request_repaint());
+        }
+        if let Some(off) = act.jump
+            && let Some(d) = &mut self.doc
+            && let Err(e) = d.jump_to_offset(off)
+        {
+            self.flash(e);
+        }
+        if act.close {
+            self.query.open = false;
+            self.query.has_focus = false;
+        }
     }
 
     fn handle_actions(&mut self, ctx: &egui::Context, actions: Vec<TreeAction>) {
@@ -1335,6 +1372,13 @@ impl App {
                 self.search.open = true;
                 self.search.focus = true;
             }
+            if ui
+                .add_enabled(has_doc, egui::Button::selectable(self.query.open, "Query (jq)"))
+                .on_hover_text("Ctrl/Cmd + J — run a jq filter on the selected node")
+                .clicked()
+            {
+                self.toggle_query();
+            }
             ui.separator();
             if ui
                 .add_enabled(has_doc, egui::Button::selectable(self.editing, "Edit"))
@@ -1694,6 +1738,9 @@ impl eframe::App for App {
             self.search.open = true;
             self.search.focus = true;
         }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::J)) && self.doc.is_some() {
+            self.toggle_query();
+        }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::O))
             && let Some(p) = rfd::FileDialog::new().pick_file()
         {
@@ -1709,7 +1756,7 @@ impl eframe::App for App {
         if !modal && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::E)) {
             self.toggle_editing();
         }
-        if !modal && !self.search.has_focus {
+        if !modal && !self.search.has_focus && !self.query.has_focus {
             let (redo, undo, save) = ctx.input_mut(|i| {
                 (
                     i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
@@ -1738,6 +1785,7 @@ impl eframe::App for App {
         }
         if self.search.open
             && !self.search.has_focus
+            && !self.query.has_focus
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F3))
         {
             self.next_hit(true);
@@ -1752,7 +1800,11 @@ impl eframe::App for App {
             }
         }
         self.pump_search();
-        busy |= self.search.handle.is_some() || self.export.is_some() || self.shift_job.is_some();
+        self.query.pump();
+        busy |= self.search.handle.is_some()
+            || self.query.running()
+            || self.export.is_some()
+            || self.shift_job.is_some();
 
         egui::Panel::top("toolbar").show(ui, |ui| {
             ui.add_space(2.0);
@@ -1800,8 +1852,18 @@ impl eframe::App for App {
             self.status_bar(ui);
             ui.add_space(2.0);
         });
+        if self.query.open && self.doc.is_some() {
+            egui::Panel::bottom("query")
+                .resizable(true)
+                .default_size(260.0)
+                .min_size(120.0)
+                .show(ui, |ui| {
+                    ui.add_space(2.0);
+                    self.query_panel(ui);
+                });
+        }
         let pal = palette(ui.visuals().dark_mode);
-        let keyboard = !self.search.has_focus && !modal;
+        let keyboard = !self.search.has_focus && !self.query.has_focus && !modal;
         let editing = self.editing;
         let mut actions = Vec::new();
         egui::CentralPanel::default()

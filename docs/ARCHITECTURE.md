@@ -64,6 +64,7 @@ UI, binary `jsonviewer`.
 | `jv-app/src/editing.rs`, `edit_ui.rs` | Edit session (sidecar, lock, undo/redo, commit, recovery), draft editor, `--export` |
 | `jv-app/src/finalize.rs` | Tail-shift confirmation / progress windows, `jv-shift` thread |
 | `jv-app/src/watch.rs`, `restore.rs` | External change detection; semantic view restore |
+| `jv-app/src/query.rs` | Query (jq) panel: target, job, live status, results (§16.4) |
 | `jv-app/src/measure.rs` | `--measure` scenario runner (driven by `testdata/measure.ps1`) |
 
 Workspace lints deny `unwrap_used` / `expect_used`, warn on `panic` / `indexing_slicing`. Release:
@@ -372,6 +373,7 @@ mode; a valid sidecar found on open enters it automatically.
 | Enter / F2 / double-click (editor) | Draft window: key + value, live validation with line:column; Ctrl+Enter saves, Esc cancels |
 | Insert / Shift+Insert; Delete | New item after / at container start; delete |
 | Ctrl+Z; Ctrl+Y or Ctrl+Shift+Z | Undo; redo |
+| Ctrl/Cmd+J; Ctrl+Enter (in the filter) | Query (jq) panel; run the filter (§16.4) |
 | Ctrl+S | Flush the sidecar; in editor mode with a complete index also commit everything writable in place (§11.2–11.3) |
 
 The full commit (reflink / tail shift) is button-only (**Commit to .json**): Ctrl+Shift+S was
@@ -662,7 +664,7 @@ cache pages, and the first commit's flush writes out the whole copy (seconds).
 - CI (`.github/workflows/release.yml`, `v*` tags or manual): clippy `-D warnings` + release tests on
   `windows-latest` and `ubuntu-22.04`; Windows exe with import check; Linux binary + AppImage;
   GitHub Release on tags.
-- jq (§16) adds ~2.3 MiB to the Windows exe (11.8 MB release), no new import; the worker is the
+- jq (§16) adds ~2.5 MiB to the Windows exe (12.0 MB release), no new import; the worker is the
   same executable started with `--jq-worker`.
 - XWayland: winit 0.30 ignores `WINIT_UNIX_BACKEND`; run `env -u WAYLAND_DISPLAY jsonviewer file.json`.
 
@@ -804,3 +806,21 @@ exit status and the end of stderr.
 Measured with the real binary (`tests/jq_worker.rs`, release; debug in parentheses): Cancel of
 `def f: f; f` → finished in 1 ms; `def f: [f]; f` → stack overflow reported after ~100 ms
 (~230 ms); `[range(1e9)]` → memory limit after ~380 ms (~1.4 s); compile 3 ms.
+
+### 16.4 Query panel (`jv-app/src/query.rs`)
+
+A bottom panel, **Query (jq)** in the toolbar or Ctrl/Cmd+J; Ctrl+Enter runs, Esc closes.
+
+- Scope: **Selected node** (the selection, or the root): its logical byte range is the input, up
+  to 8 MiB; a larger node disables Run with the reason. **Stream** (every NDJSON record / array
+  element) is shown disabled until it exists.
+- Templates: filter by field, count by field with `reduce`, group and count, extract fields.
+- Live line while running: elapsed time, bytes read and MiB/s, records, outputs, worker RSS.
+  Afterwards: output count, time, compile time, worker peak; jq errors, compile errors, stack
+  overflow, memory limit and crashes in red, each stating that the document is unaffected.
+- Results: a virtualized list (one line per output, compact) and the selected output
+  pretty-printed beside it (computed once per selection); Copy, Copy all (when nothing was cut or
+  dropped). Clicking an output jumps to its input record (`locate` → `reveal`).
+- Any edit, undo, redo, commit, reload or open stops a running query and marks its results
+  stale. While the filter field has focus, the tree, undo / redo / save and F3 keys stay with it.
+- The UI thread only drains a channel; the worker wakes it per event.
