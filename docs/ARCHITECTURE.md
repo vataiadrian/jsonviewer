@@ -1,7 +1,8 @@
 # jsonviewer — architecture
 
 Engineer-facing description of the current design. User-facing overview: `README.md`.
-Editing background and alternatives considered: `docs/EDITING-RESEARCH.md`.
+Editing background and alternatives considered: `docs/EDITING-RESEARCH.md`; jq queries:
+`docs/JQ-RESEARCH.md`.
 
 Goals: first rows of multi-ten-GB JSON / NDJSON files in well under 100 ms, 60+ FPS scrolling,
 resident memory ~0.1–1 % of the file size, and value edits without rewriting the file whenever

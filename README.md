@@ -39,6 +39,9 @@ details in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)):
 - **Search:** background full-file search (also finds JSON-escaped text such as `\u00e9`), in
   everything or only in keys, only in values, or `key = value` members; jump to hit with context,
   F3 for the next hit.
+- **jq queries** (Ctrl+J): run a jq filter on the selected node (up to 8 MiB) with jaq, in a
+  separate, memory-limited worker process: Cancel is instant, and a runaway filter cannot freeze or
+  crash the viewer. Pending edits are part of the input; click a result to jump to its record.
 - **Robust input:** tolerant parser for broken / truncated files, UTF-8 BOM, UTF-16 and binary
   detection, very long strings (50 MiB tested), megabytes of whitespace, deep nesting.
 - **Editing** (off by default — the app starts read-only):
@@ -67,6 +70,7 @@ details in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)):
 | → / ← | Expand / collapse (← on a collapsed row jumps to the parent) |
 | Enter / Space | Toggle the selected node |
 | Ctrl+C | Copy the selected value |
+| Ctrl+J | Query (jq) panel; Ctrl+Enter runs the filter |
 | Ctrl+E | Toggle editor mode |
 | Enter / F2 (editor mode) | Edit the selected value |
 | Insert / Shift+Insert (editor mode) | Insert after the selection / into the selected container |
@@ -126,6 +130,8 @@ lazy window parser, navigation, search, editing engine) and `jv-app` (egui UI).
   protocols, platform notes and measurements.
 - [docs/EDITING-RESEARCH.md](docs/EDITING-RESEARCH.md) — background study: how edits can be saved
   into multi-GB files safely (file system limits, whitespace borrowing, crash safety).
+- [docs/JQ-RESEARCH.md](docs/JQ-RESEARCH.md) — background study: jq engines, process isolation,
+  limits and the query plan.
 
 ## License
 
