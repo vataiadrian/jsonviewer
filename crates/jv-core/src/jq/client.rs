@@ -7,7 +7,7 @@
 use super::proto::{self, Job, Msg, Output, Progress};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,7 +18,9 @@ const STDERR_KEEP: usize = 16 << 10;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     /// The program ran to its end (`halt`: stopped by `halt` / `halt(n)`).
-    Done { halt: Option<i32> },
+    Done {
+        halt: Option<i32>,
+    },
     CompileError(String),
     /// Uncaught jq error or unusable input; outputs before it are valid.
     Error(String),
@@ -33,12 +35,17 @@ pub enum Outcome {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QueryEvent {
-    Compiled { micros: u64 },
+    Compiled {
+        micros: u64,
+    },
     Progress(Progress),
     Output(Output),
     /// Outputs beyond the caps: counted, not stored.
     Dropped(u64),
-    RecordError { offset: u64, msg: String },
+    RecordError {
+        offset: u64,
+        msg: String,
+    },
     Finished(Outcome),
 }
 
@@ -90,13 +97,28 @@ fn kill(child: &Mutex<Child>, reason: &AtomicU8, why: u8) {
     }
 }
 
+/// Temporary file of an export to `target`: `name.ext.tmp` beside it (as the document export).
+pub fn export_tmp(target: &Path) -> PathBuf {
+    let mut tmp: PathBuf = target.as_os_str().to_owned().into();
+    tmp.set_extension(match target.extension() {
+        Some(e) => format!("{}.tmp", e.to_string_lossy()),
+        None => "tmp".into(),
+    });
+    tmp
+}
+
 /// Starts the worker (`exe --jq-worker`) for `job`. `notify` is called after every event.
+/// With `export`, every output is also written to that file, one per line: the worker writes and
+/// syncs [`export_tmp`], which is renamed to `export` only when the run ends with `Done`.
 pub fn spawn(
     exe: &Path,
-    job: Job,
+    mut job: Job,
     caps: Caps,
+    export: Option<PathBuf>,
     notify: impl Fn() + Send + Sync + 'static,
 ) -> io::Result<QueryHandle> {
+    let export = export.map(|target| (export_tmp(&target), target));
+    job.sink = export.as_ref().map(|(tmp, _)| tmp.clone());
     let mut cmd = Command::new(exe);
     cmd.arg("--jq-worker")
         .stdin(Stdio::piped())
@@ -159,21 +181,37 @@ pub fn spawn(
     };
     {
         let (child, reason) = (child.clone(), reason.clone());
-        std::thread::Builder::new().name("jv-jq".into()).spawn(move || {
-            let send = |ev: QueryEvent| {
-                let _ = tx.send(ev);
-                notify();
-            };
-            let end = pump(stdout, caps, memory, &child, &reason, &send);
-            let _ = err_thread.join();
-            let status = child.lock().ok().and_then(|mut c| c.wait().ok());
-            let stderr = err_buf
-                .lock()
-                .map(|v| String::from_utf8_lossy(&v).into_owned())
-                .unwrap_or_default();
-            let outcome = classify(end, reason.load(Ordering::SeqCst), memory, status, &stderr);
-            send(QueryEvent::Finished(outcome));
-        })?;
+        std::thread::Builder::new()
+            .name("jv-jq".into())
+            .spawn(move || {
+                let send = |ev: QueryEvent| {
+                    let _ = tx.send(ev);
+                    notify();
+                };
+                let end = pump(stdout, caps, memory, &child, &reason, &send);
+                let _ = err_thread.join();
+                let status = child.lock().ok().and_then(|mut c| c.wait().ok());
+                let stderr = err_buf
+                    .lock()
+                    .map(|v| String::from_utf8_lossy(&v).into_owned())
+                    .unwrap_or_default();
+                let mut outcome =
+                    classify(end, reason.load(Ordering::SeqCst), memory, status, &stderr);
+                if let Some((tmp, target)) = &export {
+                    if matches!(outcome, Outcome::Done { .. }) {
+                        if let Err(e) = std::fs::rename(tmp, target) {
+                            let _ = std::fs::remove_file(tmp);
+                            outcome = Outcome::Error(format!(
+                                "cannot rename the export to {}: {e}",
+                                target.display()
+                            ));
+                        }
+                    } else {
+                        let _ = std::fs::remove_file(tmp);
+                    }
+                }
+                send(QueryEvent::Finished(outcome));
+            })?;
     }
     Ok(QueryHandle {
         events: rx,
@@ -187,7 +225,10 @@ pub fn spawn(
 
 /// What the message stream said before it ended.
 enum End {
-    Done { halt: Option<i32>, error: Option<String> },
+    Done {
+        halt: Option<i32>,
+        error: Option<String>,
+    },
     CompileError(String),
     /// EOF or a broken stream without `Done`.
     Cut,
@@ -261,9 +302,7 @@ fn classify(
 ) -> Outcome {
     match end {
         End::Done { halt, error: None } => return Outcome::Done { halt },
-        End::Done {
-            error: Some(e), ..
-        } => return Outcome::Error(e),
+        End::Done { error: Some(e), .. } => return Outcome::Error(e),
         End::CompileError(e) => return Outcome::CompileError(e),
         End::Cut => {}
     }
@@ -285,8 +324,7 @@ fn classify(
     #[cfg(not(unix))]
     let signal: Option<i32> = None;
     let code = status.and_then(|s| s.code());
-    if stderr.contains("has overflowed its stack")
-        || code.is_some_and(|c| STACK_CODES.contains(&c))
+    if stderr.contains("has overflowed its stack") || code.is_some_and(|c| STACK_CODES.contains(&c))
     {
         return Outcome::StackOverflow;
     }

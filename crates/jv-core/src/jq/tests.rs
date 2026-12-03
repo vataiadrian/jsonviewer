@@ -43,7 +43,10 @@ fn numbers_keep_their_literal() {
 
 #[test]
 fn strings_and_escapes() {
-    assert_eq!(roundtrip(&bs(r#""~u00e9~u0041~/~n~t~"~~""#)), bs(r#""éA/~n~t~"~~""#));
+    assert_eq!(
+        roundtrip(&bs(r#""~u00e9~u0041~/~n~t~"~~""#)),
+        bs(r#""éA/~n~t~"~~""#)
+    );
     assert_eq!(roundtrip(&bs(r#""~ud83d~ude00""#)), "\"\u{1F600}\"");
     assert_eq!(roundtrip(&bs(r#""~ud800x""#)), "\"\u{FFFD}x\"");
     assert_eq!(roundtrip(&bs(r#""~udc00""#)), "\"\u{FFFD}\"");
@@ -188,8 +191,16 @@ fn nan_and_infinity_are_valid_json() {
 #[test]
 fn environment_and_files_are_out_of_reach() {
     let err = |code: &str| Program::compile(code).err().unwrap_or_default();
-    assert!(err("env").contains("undefined filter `env/0`"), "{}", err("env"));
-    assert!(err("$ENV").contains("undefined variable `$ENV`"), "{}", err("$ENV"));
+    assert!(
+        err("env").contains("undefined filter `env/0`"),
+        "{}",
+        err("env")
+    );
+    assert!(
+        err("$ENV").contains("undefined variable `$ENV`"),
+        "{}",
+        err("$ENV")
+    );
     assert!(err("$ENV.PATH").contains("$ENV"));
     assert!(err("input").contains("`input/0`"));
     assert!(err("inputs").contains("`inputs/0`"));
@@ -215,13 +226,13 @@ fn halt_and_errors_end_the_run_without_exiting() {
         run("1, halt, 2", "null"),
         (vec!["1".into()], RunEnd::Halted(0))
     );
-    assert_eq!(
-        run(r#""bye" | halt_error(3)"#, "null").1,
-        RunEnd::Halted(3)
-    );
+    assert_eq!(run(r#""bye" | halt_error(3)"#, "null").1, RunEnd::Halted(3));
     let (outs, end) = run(r#"1, error("boom"), 2"#, "null");
     assert_eq!(outs, ["1"]);
-    assert!(matches!(&end, RunEnd::Error(e) if e.contains("boom")), "{end:?}");
+    assert!(
+        matches!(&end, RunEnd::Error(e) if e.contains("boom")),
+        "{end:?}"
+    );
     assert_eq!(
         run(r#"try error("x") catch ., 2"#, "null"),
         (vec![r#""x""#.into(), "2".into()], RunEnd::Finished)
@@ -279,7 +290,12 @@ fn unwrap_valr_is_never_called() {
         ("worker.rs", include_str!("worker.rs")),
         ("client.rs", include_str!("client.rs")),
     ] {
-        for bad in ["unwrap_valr(", "unwrap_valr)", "unwrap_valr,", "use jaq_core::unwrap_valr"] {
+        for bad in [
+            "unwrap_valr(",
+            "unwrap_valr)",
+            "unwrap_valr,",
+            "use jaq_core::unwrap_valr",
+        ] {
             assert!(!src.contains(bad), "{name} uses {bad}");
         }
     }
@@ -294,6 +310,7 @@ fn limits() -> Limits {
         max_outputs: 10_000,
         preview: 64 << 10,
         depth: 1024,
+        threads: 3,
     }
 }
 
@@ -320,19 +337,30 @@ fn a_job_with_a_large_snapshot_travels_in_chunks() {
     let job = Job {
         base: std::path::PathBuf::from("C:/some dir/ü ö.json"),
         offset: 12345,
-        mode: Mode::Single,
+        mode: Mode::Lines,
         filter: ".a | select(.b == \"é\")".into(),
         pretty: true,
         limits: limits(),
+        prefilter: Some("é".as_bytes().to_vec()),
+        sink: Some(std::path::PathBuf::from("D:/out/ő.jsonl.tmp")),
         pieces,
         add,
     };
     let mut buf = Vec::new();
     proto::write_job(&mut buf, &job).unwrap();
     let f = frames(&buf);
-    assert!(f.iter().all(|&(_, n)| n < proto::MAX_FRAME), "every frame fits");
-    assert!(f.iter().filter(|&&(k, _)| k == 2).count() >= 4, "pieces in several chunks");
-    assert!(f.iter().filter(|&&(k, _)| k == 3).count() >= 3, "add buffer in several chunks");
+    assert!(
+        f.iter().all(|&(_, n)| n < proto::MAX_FRAME),
+        "every frame fits"
+    );
+    assert!(
+        f.iter().filter(|&&(k, _)| k == 2).count() >= 4,
+        "pieces in several chunks"
+    );
+    assert!(
+        f.iter().filter(|&&(k, _)| k == 3).count() >= 3,
+        "add buffer in several chunks"
+    );
     assert_eq!(proto::read_job(&mut &buf[..]).unwrap(), job);
 
     // Cut anywhere: an error, never a partial job.
@@ -350,6 +378,8 @@ fn a_bad_snapshot_is_rejected() {
         filter: ".".into(),
         pretty: false,
         limits: limits(),
+        prefilter: None,
+        sink: None,
         pieces,
         add,
     };
@@ -366,7 +396,10 @@ fn a_bad_snapshot_is_rejected() {
         ),
     )
     .unwrap();
-    assert!(proto::read_job(&mut &buf[..]).is_err(), "add piece out of range");
+    assert!(
+        proto::read_job(&mut &buf[..]).is_err(),
+        "add piece out of range"
+    );
     // A frame longer than the maximum.
     let mut big = ((proto::MAX_FRAME + 1) as u32).to_le_bytes().to_vec();
     big.push(1);
@@ -383,6 +416,7 @@ fn messages_round_trip() {
             records: 2,
             outputs: 3,
             errors: 4,
+            skipped: 6,
             rss: 5,
         }),
         Msg::Output(Output {

@@ -6,7 +6,9 @@
 //!   one process (no children).
 //! - **Linux:** the worker limits itself: `RLIMIT_DATA` (not `RLIMIT_AS`: malloc arenas and
 //!   thread-stack reservations would trip it), no core dumps, `SIGKILL` when the parent dies.
-//!   `RLIMIT_DATA` counts thread stacks at their full size, so the stack is added to the limit.
+//!   `RLIMIT_DATA` counts thread stacks at their full size, so the stacks of every jq thread
+//!   are added to the limit: one 64 MiB thread for a node query, (threads + 1) × 8 MiB in the
+//!   stream modes (15 threads: 256 + 128 + 32 = 416 MiB, not 256 + 15 × 64).
 //! - **macOS:** `RLIMIT_DATA` is not enforced; the parent's watchdog (worker-reported RSS) is the
 //!   limit there.
 
@@ -88,7 +90,8 @@ pub fn limit_self(memory: u64, stack: u64) -> std::io::Result<()> {
         Ok(())
     };
     set(libc::RLIMIT_CORE, 0)?;
-    // Stack reservation + room for the binary's own data and helper threads.
+    // jq thread stacks (`stack` = their sum) + room for the binary's own data and the helper
+    // threads (stdin watch 64 KiB, progress 256 KiB, emitter 1 MiB).
     set(libc::RLIMIT_DATA, memory + stack + (32 << 20))?;
     // SAFETY: prctl(PR_SET_PDEATHSIG) takes a signal number; no pointers involved.
     if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } != 0 {

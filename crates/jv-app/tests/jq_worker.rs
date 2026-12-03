@@ -10,7 +10,7 @@
 use jv_core::edit::ops::Op;
 use jv_core::edit::{Buf, EditedSource, Piece};
 use jv_core::jq::client::{self, Caps, Outcome, QueryEvent};
-use jv_core::jq::proto::{Job, Limits, MAX_FRAME, Mode};
+use jv_core::jq::proto::{Job, Limits, MAX_FRAME, Mode, Progress};
 use jv_core::jq::{DEPTH_LIMIT, MEMORY_LIMIT, NODE_LIMIT};
 use jv_core::source::{Mode as SrcMode, Source};
 use jv_core::{Format, IndexConfig};
@@ -41,6 +41,7 @@ fn limits() -> Limits {
         max_outputs: 10_000,
         preview: 64 << 10,
         depth: DEPTH_LIMIT,
+        threads: 1,
     }
 }
 
@@ -53,6 +54,8 @@ fn job(path: &Path, a: u64, b: u64, filter: &str) -> Job {
         filter: filter.into(),
         pretty: false,
         limits: limits(),
+        prefilter: None,
+        sink: None,
         pieces: vec![Piece {
             buf: Buf::Orig,
             start: a,
@@ -75,16 +78,23 @@ struct Run {
     outcome: Option<Outcome>,
     max_rss: u64,
     elapsed: Duration,
+    errors: Vec<(u64, String)>,
+    progress: Progress,
 }
 
 /// Runs a job to its end; `act` sees every event and the handle (for Cancel).
-fn run_with(
+fn run_with(job: Job, caps: Caps, act: impl FnMut(&QueryEvent, &client::QueryHandle)) -> Run {
+    run_full(job, caps, None, act)
+}
+
+fn run_full(
     job: Job,
     caps: Caps,
+    export: Option<PathBuf>,
     mut act: impl FnMut(&QueryEvent, &client::QueryHandle),
 ) -> Run {
     let t = Instant::now();
-    let h = client::spawn(exe(), job, caps, || {}).unwrap();
+    let h = client::spawn(exe(), job, caps, export, || {}).unwrap();
     let mut r = Run::default();
     loop {
         let ev = h
@@ -98,13 +108,17 @@ fn run_with(
                 r.offsets.push(o.offset);
             }
             QueryEvent::Dropped(n) => r.dropped += n,
-            QueryEvent::Progress(p) => r.max_rss = r.max_rss.max(p.rss),
+            QueryEvent::Progress(p) => {
+                r.max_rss = r.max_rss.max(p.rss);
+                r.progress = p;
+            }
+            QueryEvent::RecordError { offset, msg } => r.errors.push((offset, msg)),
             QueryEvent::Finished(o) => {
                 r.outcome = Some(o);
                 r.elapsed = t.elapsed();
                 return r;
             }
-            QueryEvent::Compiled { .. } | QueryEvent::RecordError { .. } => {}
+            QueryEvent::Compiled { .. } => {}
         }
     }
 }
@@ -121,7 +135,10 @@ fn a_query_on_a_range_of_the_file() {
     let r = run(job(&p, a, json.len() as u64 - 1, ".c, keys, .d"));
     assert_eq!(r.outcome, Some(Outcome::Done { halt: None }));
     assert_eq!(r.outputs, [r#""x""#, r#"["c","d"]"#, "1.10"]);
-    assert!(r.offsets.iter().all(|&o| o == a), "outputs carry the node offset");
+    assert!(
+        r.offsets.iter().all(|&o| o == a),
+        "outputs carry the node offset"
+    );
 }
 
 #[test]
@@ -144,8 +161,10 @@ fn compile_errors_are_reported_and_env_is_absent() {
 fn cancel_kills_an_endless_loop() {
     let mut cancelled_at = None;
     let mut since_compile = None;
-    let r = run_with(whole("loop.json", "null", "def f: f; f"), CAPS, |ev, h| {
-        match ev {
+    let r = run_with(
+        whole("loop.json", "null", "def f: f; f"),
+        CAPS,
+        |ev, h| match ev {
             QueryEvent::Compiled { .. } => since_compile = Some(Instant::now()),
             QueryEvent::Progress(_)
                 if cancelled_at.is_none()
@@ -155,8 +174,8 @@ fn cancel_kills_an_endless_loop() {
                 h.cancel();
             }
             _ => {}
-        }
-    });
+        },
+    );
     let took = cancelled_at.unwrap().elapsed();
     assert_eq!(r.outcome, Some(Outcome::Cancelled));
     println!("cancel → finished: {} ms", took.as_millis());
@@ -226,14 +245,22 @@ fn outputs_beyond_the_caps_are_only_counted() {
         outputs: 1000,
         text_bytes: 50,
     };
-    let r = run_with(whole("tcap.json", "null", r#"range(30) | "abcdefghij""#), caps, |_, _| {});
+    let r = run_with(
+        whole("tcap.json", "null", r#"range(30) | "abcdefghij""#),
+        caps,
+        |_, _| {},
+    );
     assert_eq!(r.outputs.len(), 4, "4 × 12 bytes fit in 50");
     assert_eq!(r.dropped, 26);
 }
 
 #[test]
 fn input_over_the_limit_is_refused() {
-    let mut j = whole("big.json", &format!("[{}]", "1,".repeat(100) + "1"), "length");
+    let mut j = whole(
+        "big.json",
+        &format!("[{}]", "1,".repeat(100) + "1"),
+        "length",
+    );
     j.limits.input = 100;
     match run(j).outcome {
         Some(Outcome::Error(e)) => assert!(e.contains("more than the 100 byte limit"), "{e}"),
@@ -273,9 +300,13 @@ fn queries_see_the_edited_view() {
         },
     )
     .unwrap();
-    src.edit(&skel, &cfg, &Op::Delete {
-        path: vec![0, 0, 3],
-    })
+    src.edit(
+        &skel,
+        &cfg,
+        &Op::Delete {
+            path: vec![0, 0, 3],
+        },
+    )
     .unwrap();
     let len = src.len();
     let (pieces, add) = src.snapshot(0, len);
@@ -324,4 +355,316 @@ fn measure_stack_per_level() {
         println!("{filter:<70} {:>8} KiB  {:>6} B/level", hi >> 10, hi / d);
     }
     unsafe { std::env::remove_var("JV_JQ_STACK") };
+}
+
+// ---------------- stream modes (F2) ----------------
+
+fn stream_job(path: &Path, len: u64, mode: Mode, filter: &str, threads: u32) -> Job {
+    let mut j = job(path, 0, len, filter);
+    j.mode = mode;
+    j.limits.input = jv_core::jq::RECORD_LIMIT;
+    j.limits.preview = jv_core::jq::STREAM_PREVIEW;
+    j.limits.threads = threads;
+    j
+}
+
+/// NDJSON of `n` records `{"i":…,"level":…,"msg":…}`, ~110 bytes each; returns the text and
+/// the offset of every line.
+fn ndjson(n: usize) -> (String, Vec<u64>) {
+    let mut s = String::new();
+    let mut offs = Vec::new();
+    for i in 0..n {
+        offs.push(s.len() as u64);
+        let level = ["info", "warn", "error", "debug"][i % 4];
+        s.push_str(&format!(
+            "{{\"i\":{i},\"level\":\"{level}\",\"msg\":\"request /api/items/{i} done\",\"pad\":\"{}\"}}\n",
+            "x".repeat(i % 40)
+        ));
+    }
+    (s, offs)
+}
+
+/// Lines in file order, whatever the thread count; outputs carry their record's offset.
+#[test]
+fn stream_lines_in_file_order_with_any_thread_count() {
+    let (text, offs) = ndjson(60_000); // ~6.5 MiB: several batches
+    let p = tmp("lines.jsonl", text.as_bytes());
+    let len = text.len() as u64;
+    let mut first: Option<Run> = None;
+    for threads in [1, 4, 15] {
+        let r = run(stream_job(
+            &p,
+            len,
+            Mode::Lines,
+            "select(.i % 7 == 0) | .i",
+            threads,
+        ));
+        assert_eq!(r.outcome, Some(Outcome::Done { halt: None }), "{threads}");
+        assert_eq!(r.progress.records, 60_000);
+        let want: Vec<String> = (0..60_000)
+            .step_by(7)
+            .take(10_000)
+            .map(|i| i.to_string())
+            .collect();
+        assert_eq!(r.outputs, want, "threads {threads}");
+        let want_offs: Vec<u64> = (0..60_000)
+            .step_by(7)
+            .take(10_000)
+            .map(|i| offs[i])
+            .collect();
+        assert_eq!(r.offsets, want_offs);
+        assert_eq!(r.outputs.len() as u64 + r.dropped, 60_000_u64.div_ceil(7));
+        if let Some(f) = &first {
+            assert_eq!(f.outputs, r.outputs);
+        }
+        first = Some(r);
+    }
+}
+
+#[test]
+fn stream_array_elements() {
+    let json = r#"{"a": [ {"id":1,"s":"x,]}\"y"}, [2,[3]] , "four", 5 ,{} ], "b": 0}"#;
+    let p = tmp("elems.json", json.as_bytes());
+    let a = json.find('[').unwrap() as u64;
+    let b = json.find("], \"b\"").unwrap() as u64 + 1;
+    let mut j = stream_job(&p, 0, Mode::Elements, "[type, (.id? // .)] | tostring", 3);
+    j.offset = a;
+    j.pieces = vec![Piece {
+        buf: Buf::Orig,
+        start: a,
+        len: b - a,
+    }];
+    let r = run(j);
+    assert_eq!(r.outcome, Some(Outcome::Done { halt: None }));
+    assert_eq!(
+        r.outputs,
+        [
+            r#""[\"object\",1]""#,
+            r#""[\"array\",[2,[3]]]""#,
+            r#""[\"string\",\"four\"]""#,
+            r#""[\"number\",5]""#,
+            r#""[\"object\",{}]""#,
+        ]
+    );
+    assert_eq!(
+        r.offsets[1],
+        a + json[a as usize..].find("[2").unwrap() as u64
+    );
+    // Not an array: an error after nothing ran.
+    let mut j = stream_job(&p, 0, Mode::Elements, ".", 2);
+    j.pieces = vec![Piece {
+        buf: Buf::Orig,
+        start: 0,
+        len: json.len() as u64,
+    }];
+    assert!(matches!(run(j).outcome, Some(Outcome::Error(ref e)) if e.contains("not an array")));
+}
+
+/// The automatic prefilter skips records but never a match — escaped values included.
+#[test]
+fn the_prefilter_skips_records_but_no_match() {
+    let (mut text, _) = ndjson(20_000);
+    // Matches the prefilter can only find after decoding escapes.
+    text.push_str("{\"i\":-1,\"level\":\"\\u0065rror\",\"msg\":\"escaped value\"}\n");
+    text.push_str("{\"i\":-2,\"\\u006cevel\":\"err\\u006Fr\",\"msg\":\"escaped key\"}\n");
+    text.push_str("{\"i\":-3,\"level\":\"err\\/or\",\"msg\":\"no match\"}\n");
+    let p = tmp("pf.jsonl", text.as_bytes());
+    let len = text.len() as u64;
+    let filter = r#"select(.level == "error") | .i"#;
+    let mut with = stream_job(&p, len, Mode::Lines, filter, 4);
+    with.prefilter = jv_core::jq::prefilter::derive(filter);
+    assert_eq!(with.prefilter.as_deref(), Some(&b"error"[..]));
+    let without = stream_job(&p, len, Mode::Lines, filter, 4);
+    let (a, b) = (run(with), run(without));
+    assert_eq!(a.outputs, b.outputs);
+    assert_eq!(a.outputs.len(), 5000 + 2);
+    assert_eq!(&a.outputs[5000..], ["-1", "-2"]);
+    assert_eq!(b.progress.skipped, 0);
+    assert_eq!(
+        a.progress.skipped,
+        15_000 + 1,
+        "the three other levels and err/or"
+    );
+    assert_eq!(a.progress.records, 20_003);
+}
+
+/// Bad records, jq errors and oversized records are record errors; the run goes on.
+#[test]
+fn record_errors_do_not_stop_a_stream() {
+    let text = "{\"a\":1}\n{\"a\":\n{\"a\":\"s\"}\n{\"a\":2,\"big\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}\n{\"a\":3}\n";
+    let p = tmp("errs.jsonl", text.as_bytes());
+    let mut j = stream_job(&p, text.len() as u64, Mode::Lines, ".a + 1", 2);
+    j.limits.input = 40;
+    let r = run(j);
+    assert_eq!(r.outcome, Some(Outcome::Done { halt: None }));
+    assert_eq!(r.outputs, ["2", "4"]);
+    let at = |s: &str| text.find(s).unwrap() as u64;
+    let errs: Vec<u64> = r.errors.iter().map(|e| e.0).collect();
+    assert_eq!(errs, [at("{\"a\":\n"), at("{\"a\":\"s\""), at("{\"a\":2")]);
+    assert!(r.errors[0].1.contains("not valid JSON"), "{:?}", r.errors);
+    assert!(r.errors[1].1.contains("cannot"), "{:?}", r.errors);
+    assert!(
+        r.errors[2].1.contains("more than the 40 byte limit"),
+        "{:?}",
+        r.errors
+    );
+    assert_eq!(r.progress.errors, 3);
+}
+
+/// `halt` stops the stream at that record, deterministically, with several threads.
+#[test]
+fn halt_in_a_stream_stops_at_its_record() {
+    let (text, _) = ndjson(50_000);
+    let p = tmp("halt.jsonl", text.as_bytes());
+    let r = run(stream_job(
+        &p,
+        text.len() as u64,
+        Mode::Lines,
+        "if .i == 30000 then halt else empty end, (select(.i % 5000 == 0) | .i)",
+        8,
+    ));
+    assert_eq!(r.outcome, Some(Outcome::Done { halt: Some(0) }));
+    assert_eq!(r.outputs, ["0", "5000", "10000", "15000", "20000", "25000"]);
+}
+
+/// Export: every output goes to the file (beyond the 10,000 kept for the list); Cancel leaves
+/// no file behind.
+#[test]
+fn export_writes_every_output() {
+    let (text, _) = ndjson(30_000);
+    let p = tmp("exp.jsonl", text.as_bytes());
+    let out = p.with_file_name("exp.out.jsonl");
+    let _ = std::fs::remove_file(&out);
+    let r = run_full(
+        stream_job(&p, text.len() as u64, Mode::Lines, "{i}", 6),
+        CAPS,
+        Some(out.clone()),
+        |_, _| {},
+    );
+    assert_eq!(r.outcome, Some(Outcome::Done { halt: None }));
+    assert_eq!(r.outputs.len(), 10_000);
+    let written = std::fs::read_to_string(&out).unwrap();
+    let want: String = (0..30_000).map(|i| format!("{{\"i\":{i}}}\n")).collect();
+    assert_eq!(written, want);
+    assert!(!client::export_tmp(&out).exists());
+
+    // A node query exports too (64 KiB previews do not cut the file).
+    let out2 = p.with_file_name("exp2.out.jsonl");
+    let r = run_full(
+        whole("expn.json", "null", "range(3) | tostring * 30000"),
+        CAPS,
+        Some(out2.clone()),
+        |_, _| {},
+    );
+    assert_eq!(r.outcome, Some(Outcome::Done { halt: None }));
+    let lines: Vec<String> = std::fs::read_to_string(&out2)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[2].len(), 30_000 + 2);
+
+    // Cancelled: neither the file nor its temporary remains.
+    let out3 = p.with_file_name("exp3.out.jsonl");
+    let _ = std::fs::remove_file(&out3);
+    let mut cancelled = false;
+    let r = run_full(
+        stream_job(&p, text.len() as u64, Mode::Lines, "def f: f; f", 2),
+        CAPS,
+        Some(out3.clone()),
+        |ev, h| {
+            if matches!(ev, QueryEvent::Progress(_)) && !cancelled {
+                cancelled = true;
+                h.cancel();
+            }
+        },
+    );
+    assert_eq!(r.outcome, Some(Outcome::Cancelled));
+    assert!(!out3.exists() && !client::export_tmp(&out3).exists());
+}
+
+/// A stream over an edited NDJSON sees replaced and deleted records.
+#[test]
+fn a_stream_sees_the_edited_view() {
+    let (text, _) = ndjson(2_000);
+    let path = tmp("edited.jsonl", text.as_bytes());
+    let cfg = IndexConfig::new(Format::Ndjson);
+    let skel = jv_core::index::index_slice(text.as_bytes(), &cfg).unwrap();
+    let mut src = EditedSource::new(Source::open(&path, SrcMode::Pread).unwrap());
+    src.edit(
+        &skel,
+        &cfg,
+        &Op::Replace {
+            path: vec![5, 1],
+            value: "\"edited\"".into(),
+        },
+    )
+    .unwrap();
+    src.edit(&skel, &cfg, &Op::Delete { path: vec![9] })
+        .unwrap();
+    let len = src.len();
+    let (pieces, add) = src.snapshot(0, len);
+    let j = Job {
+        pieces,
+        add,
+        ..stream_job(
+            &path,
+            len,
+            Mode::Lines,
+            r#"select(.level == "edited" or .i == 9 or .i == 10) | .i"#,
+            3,
+        )
+    };
+    let r = run(j);
+    assert_eq!(r.outcome, Some(Outcome::Done { halt: None }));
+    assert_eq!(r.outputs, ["5", "10"]);
+    assert_eq!(r.progress.records, 1_999);
+}
+
+/// Throughput on `testdata/log_1g.jsonl` (run with `--ignored --nocapture`, release): 1 thread
+/// vs the default count, with and without the prefilter.
+#[test]
+#[ignore]
+fn measure_stream_throughput() {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/log_1g.jsonl");
+    let len = std::fs::metadata(&p).expect("testdata/log_1g.jsonl").len();
+    let n = jv_core::jq::default_threads();
+    let filters = [
+        ("25 % match", r#"select(.level == "error") | .msg"#),
+        ("1 match", r#"select(.user == "u2530000@pelda.hu") | .ts"#),
+        ("every record", "{ts, city}"),
+    ];
+    println!(
+        "{:<14} {:>7} {:>9} {:>11} {:>9} {:>10}",
+        "filter", "threads", "prefilter", "outputs", "MiB/s", "peak RSS"
+    );
+    for (name, f) in filters {
+        for threads in [1, n] {
+            for pf in [false, true] {
+                let mut j = stream_job(&p, len, Mode::Lines, f, threads);
+                j.prefilter = if pf {
+                    jv_core::jq::prefilter::derive(f)
+                } else {
+                    None
+                };
+                if pf && j.prefilter.is_none() {
+                    continue;
+                }
+                let r = run_with(j, CAPS, |_, _| {});
+                assert!(
+                    matches!(r.outcome, Some(Outcome::Done { .. })),
+                    "{:?}",
+                    r.outcome
+                );
+                let mibs = len as f64 / r.elapsed.as_secs_f64() / (1u64 << 20) as f64;
+                println!(
+                    "{name:<14} {threads:>7} {:>9} {:>11} {mibs:>9.0} {:>7} MiB",
+                    if pf { "yes" } else { "no" },
+                    r.progress.outputs,
+                    r.max_rss >> 20
+                );
+            }
+        }
+    }
 }

@@ -4,7 +4,7 @@
 
 use super::engine::{Program, RunEnd};
 use super::proto::{self, Job, Mode, Msg, Output, Progress};
-use super::{sandbox, val, write};
+use super::{sandbox, stream, val, write};
 use crate::edit::reader::PieceReader;
 use std::io::{self, BufWriter, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -29,11 +29,12 @@ pub const EXIT_NO_SANDBOX: i32 = 72;
 const MAX_TEXT: usize = 64 << 10;
 
 #[derive(Default)]
-struct Stats {
-    bytes: AtomicU64,
-    records: AtomicU64,
-    outputs: AtomicU64,
-    errors: AtomicU64,
+pub(super) struct Stats {
+    pub bytes: AtomicU64,
+    pub records: AtomicU64,
+    pub outputs: AtomicU64,
+    pub errors: AtomicU64,
+    pub skipped: AtomicU64,
 }
 
 impl Stats {
@@ -43,23 +44,24 @@ impl Stats {
             records: self.records.load(Ordering::Relaxed),
             outputs: self.outputs.load(Ordering::Relaxed),
             errors: self.errors.load(Ordering::Relaxed),
+            skipped: self.skipped.load(Ordering::Relaxed),
             rss: memory_stats::memory_stats().map_or(0, |m| m.physical_mem as u64),
         }
     }
 }
 
-type Out = Arc<Mutex<BufWriter<io::Stdout>>>;
+pub(super) type Out = Arc<Mutex<BufWriter<io::Stdout>>>;
 
-fn send(out: &Out, m: &Msg, flush: bool) {
-    let ok = out.lock().is_ok_and(|mut w| {
-        proto::write_msg(&mut *w, m).is_ok() && (!flush || w.flush().is_ok())
-    });
+pub(super) fn send(out: &Out, m: &Msg, flush: bool) {
+    let ok = out
+        .lock()
+        .is_ok_and(|mut w| proto::write_msg(&mut *w, m).is_ok() && (!flush || w.flush().is_ok()));
     if !ok {
         std::process::exit(EXIT_PARENT_GONE);
     }
 }
 
-fn cut(mut s: String, max: usize) -> String {
+pub(super) fn cut(mut s: String, max: usize) -> String {
     if s.len() > max {
         let mut i = max;
         while !s.is_char_boundary(i) {
@@ -82,11 +84,19 @@ pub fn main() -> i32 {
         }
     };
     // `JV_JQ_STACK` (bytes): override for measuring the stack need per nesting level.
-    let stack = std::env::var("JV_JQ_STACK")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(STACK);
-    if let Err(e) = sandbox::limit_self(job.limits.memory, stack as u64) {
+    let (stack, stacks) = if job.mode.is_stream() {
+        // The run thread reads and splits; every jq thread gets its own (smaller) stack.
+        let threads = (job.limits.threads as u64).clamp(1, 64);
+        let s = stream::STREAM_STACK;
+        (s, (threads + 1) * s as u64)
+    } else {
+        let s = std::env::var("JV_JQ_STACK")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(STACK);
+        (s, s as u64)
+    };
+    if let Err(e) = sandbox::limit_self(job.limits.memory, stacks) {
         eprintln!("jq worker: cannot apply the limits: {e}");
         return EXIT_NO_SANDBOX;
     }
@@ -174,6 +184,7 @@ fn execute(job: &Job, out: &Out, stats: &Stats) -> Msg {
     send(out, &Msg::Compiled { micros }, true);
 
     match job.mode {
+        Mode::Lines | Mode::Elements => stream::run(job, out, stats),
         Mode::Single => {
             let len = job.len();
             if len > job.limits.input {
@@ -200,7 +211,27 @@ fn execute(job: &Job, out: &Out, stats: &Stats) -> Msg {
             };
             drop(bytes);
             stats.records.store(1, Ordering::Relaxed);
-            let end = run_one(job, &program, value, job.offset, out, stats);
+            let mut sink = match &job.sink {
+                Some(p) => match std::fs::File::create(p) {
+                    Ok(f) => Some(BufWriter::with_capacity(1 << 20, f)),
+                    Err(e) => return done_error(format!("cannot create {}: {e}", p.display())),
+                },
+                None => None,
+            };
+            let mut sink_error = None;
+            let end = run_one(job, &program, value, out, stats, &mut sink, &mut sink_error);
+            if let Some(e) = sink_error {
+                return done_error(format!("cannot write the export: {e}"));
+            }
+            if let Some(w) = sink {
+                let synced = w
+                    .into_inner()
+                    .map_err(|e| e.into_error())
+                    .and_then(|f| f.sync_all());
+                if let Err(e) = synced {
+                    return done_error(format!("cannot write the export: {e}"));
+                }
+            }
             match end {
                 RunEnd::Finished | RunEnd::Stopped => Msg::Done {
                     halt: None,
@@ -230,23 +261,36 @@ fn read_all(job: &Job, len: u64) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// Runs the program on one record; sends the first `max_outputs` outputs with their text.
+/// Runs the program on the selected node; sends the first `max_outputs` outputs with their
+/// text and writes every output to the sink, if any.
 fn run_one(
     job: &Job,
     program: &Program,
     input: jaq_json::Val,
-    offset: u64,
     out: &Out,
     stats: &Stats,
+    sink: &mut Option<BufWriter<std::fs::File>>,
+    sink_error: &mut Option<io::Error>,
 ) -> RunEnd {
+    let offset = job.offset;
     let style = if job.pretty {
         write::Style::PRETTY
     } else {
         write::Style::COMPACT
     };
     let preview = (job.limits.preview as usize).min(proto::MAX_FRAME - 1024);
+    let mut full = Vec::new();
     program.run(input, |v| {
         let n = stats.outputs.fetch_add(1, Ordering::Relaxed);
+        if let Some(w) = sink {
+            full.clear();
+            write::write(&v, style, usize::MAX, &mut full);
+            full.push(b'\n');
+            if let Err(e) = w.write_all(&full) {
+                *sink_error = Some(e);
+                return false;
+            }
+        }
         if n < job.limits.max_outputs {
             let mut text = Vec::new();
             let complete = write::write(&v, style, preview, &mut text);

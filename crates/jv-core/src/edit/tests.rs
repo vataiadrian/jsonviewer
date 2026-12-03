@@ -384,7 +384,10 @@ fn snapshot_of_a_range_reads_the_edited_bytes() {
     }
     for (a, b) in ranges {
         let (pieces, add) = c.src.snapshot(a, b);
-        assert!(add.len() as u64 <= b - a, "only add bytes inside the range travel");
+        assert!(
+            add.len() as u64 <= b - a,
+            "only add bytes inside the range travel"
+        );
         let mut r = PieceReader::from_parts(std::fs::File::open(&c.path).unwrap(), pieces, add);
         assert_eq!(r.total(), b - a);
         let mut got = Vec::new();

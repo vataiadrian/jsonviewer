@@ -91,7 +91,7 @@ default (smaller, faster start); `--features wgpu` is available. `serde_json` is
 | `jv-watch` | Change detection (§9.4) |
 | `jv-unmap` | Drops the old `Mmap` during an in-place commit; joined only when the file shrinks (Windows cannot truncate a mapped file) |
 | `jv-export`, `jv-shift` | Export of the logical document; tail shift (§11.5) |
-| `jv-jq`, `jv-jq-send`, `jv-jq-err` | jq worker process: reads its messages, sends the job then holds stdin open, collects stderr (§16). The worker itself runs jaq on a 64 MiB-stack thread |
+| `jv-jq`, `jv-jq-send`, `jv-jq-err` | jq worker process: reads its messages, sends the job then holds stdin open, collects stderr (§16). The worker itself runs jaq on a 64 MiB-stack thread (node query), or reads on its run thread and runs jaq on `jv-jq-0..N` (8 MiB stacks) with `jv-jq-emit` restoring file order (stream, §16.5) |
 
 - **Wake-ups:** background threads call `notify` (`request_repaint`) per event — no polling. While
   work runs, a 250 ms safety heartbeat; while a view restore is pending, 100 ms. Idle: 0 % CPU.
@@ -710,7 +710,12 @@ cache pages, and the first commit's flush writes out the whole copy (seconds).
   and pretty), escapes and surrogates, 100,000-level input, `env` / `$ENV` / imports refused, `halt`
   and errors, protocol round trip with a > 1 MiB add buffer, snapshot of random edited ranges; with
   the real binary: Cancel, stack overflow, memory limit, deep input, output caps, the edited view;
-  `measure_stack_per_level` (ignored) bisects the stack need.
+  `measure_stack_per_level` (ignored) bisects the stack need. Stream (`jq/stream_tests.rs`,
+  `tests/jq_worker.rs`): the prefilter never drops a match (proptest against jaq, escaped keys and
+  values), escape decoding ≡ the parser, the literal derivation's accepted and refused shapes,
+  splitting at every chunk boundary; with the real binary: identical ordered outputs for 1, 4 and
+  15 threads, array elements, prefilter skip counts, record errors, `halt`, export (and no file
+  after Cancel), the edited view; `measure_stream_throughput` (ignored) on `log_1g.jsonl`.
 - **Benchmarks:** `benches/index.rs`, `benches/editmap.rs`; app scenarios via `--measure`.
 
 ## 15. Known limitations
@@ -738,6 +743,9 @@ cache pages, and the first commit's flush writes out the whole copy (seconds).
 - jq: the worker's memory limit is soft on macOS (RSS watchdog); the Linux / macOS limits are
   compiled and clippy-checked but were run only on Windows so far. A filter that recurses (or an
   input nested) past the 64 MiB stack ends the worker, not the app.
+- jq stream: records up to 8 MiB; the filter sees one record at a time (no `sort` or `reduce`
+  across records — use the node scope up to 8 MiB). A record the prefilter skips is not checked
+  for validity.
 
 ## 16. jq queries
 
@@ -755,7 +763,8 @@ parser (all measured). A killed process is the only reliable Cancel.
 | `write.rs` | `Val` → JSON, iterative, compact or pretty, cut at a byte limit on a UTF-8 boundary. Always valid JSON: NaN → `null`, ±Infinity → ±1.7976931348623157e+308 (as jq) |
 | `engine.rs` | Compile and run. Full `jaq-std` (regex, time, math, formats) **without `env`**; `$ENV` is not bound; module and data imports (`import`, `include`, `import … as $x`) are refused, so a filter cannot read files; `input` / `inputs` do not exist. Exceptions go through `Exn::get_err` / `get_halt` — never `unwrap_valr`, which calls `process::exit` on `halt` (a test scans the sources) |
 | `proto.rs` | Frames `[u32 len][u8 kind][payload]` ≤ 1 MiB, hand-encoded |
-| `worker.rs`, `client.rs`, `sandbox.rs` | The worker process; the parent side; limits |
+| `worker.rs`, `client.rs`, `sandbox.rs` | The worker process; the parent side (export file rename); limits |
+| `split.rs`, `stream.rs`, `prefilter.rs` | Stream modes (§16.5): record splitter, the multi-threaded pipeline, the byte prefilter |
 
 Full `jaq-std` vs a slim build (core natives + a reduced `defs.jq`, no `jiff`), measured on the
 release binary: +2.21 MiB vs +1.30 MiB; the 0.92 MiB difference buys regex, dates, `@base64` /
@@ -764,10 +773,11 @@ same 22 system DLLs (`tools/pe_imports.py`). Linux size not measured yet.
 
 ### 16.2 Worker protocol
 
-Parent → worker: a `Job` frame (base path, logical offset, mode, filter, limits, snapshot sizes),
-then the snapshot in 512 KiB `Pieces` / `Add` frames, then `End`; stdin then stays open and EOF
+Parent → worker: a `Job` frame (base path, logical offset, mode — `Single`, `Lines` or
+`Elements` —, filter, limits, thread count, prefilter, export file, snapshot sizes), then the
+snapshot in 512 KiB `Pieces` / `Add` frames, then `End`; stdin then stays open and EOF
 means the parent is gone. Worker → parent: `Compiled` / `CompileError`, `Progress` every 100 ms
-(bytes, records, outputs, errors, the worker's own RSS), `Output` (record offset, ordinal, text
+(bytes, records, outputs, record errors, records skipped by the prefilter, the worker's own RSS), `Output` (record offset, ordinal, text
 preview, truncated flag), `RecordError`, `Done` (halt code or error).
 
 - **The worker reads the file itself.** The job carries a snapshot of the logical range: the
@@ -785,11 +795,15 @@ preview, truncated flag), `RecordError`, `Done` (halt code or error).
 
 | Limit | Value | Where |
 |---|---|---|
-| Worker memory | 256 MiB | Windows: Job Object (`PROCESS_MEMORY`, `KILL_ON_JOB_CLOSE`, `DIE_ON_UNHANDLED_EXCEPTION`, one process), assigned before the job is sent (the worker blocks on reading it). Linux: the worker sets `RLIMIT_DATA` (memory + stack + 32 MiB; not `RLIMIT_AS`, which malloc arenas and stack reservations would trip), `RLIMIT_CORE = 0`, `PR_SET_PDEATHSIG`; `MALLOC_ARENA_MAX=2`. macOS: `RLIMIT_DATA` is not enforced; the parent kills on reported RSS > limit + 64 MiB (soft) |
-| Input value | 8 MiB (node query) | `Val` takes ≈ 16× the JSON size |
+| Worker memory | 256 MiB | Windows: Job Object (`PROCESS_MEMORY`, `KILL_ON_JOB_CLOSE`, `DIE_ON_UNHANDLED_EXCEPTION`, one process), assigned before the job is sent (the worker blocks on reading it). Linux: the worker sets `RLIMIT_DATA` (memory + the sum of the jq thread stacks + 32 MiB; not `RLIMIT_AS`, which malloc arenas and stack reservations would trip), `RLIMIT_CORE = 0`, `PR_SET_PDEATHSIG`; `MALLOC_ARENA_MAX=2`. macOS: `RLIMIT_DATA` is not enforced; the parent kills on reported RSS > limit + 64 MiB (soft) |
+| Input value | 8 MiB: the node (node query), one record (stream) | `Val` takes ≈ 16× the JSON size; a larger record is a record error |
 | Nesting | 1024 levels | `val.rs` |
-| Worker thread stack | 64 MiB, reserved | see below |
-| Outputs with text | 10,000, ≤ 64 KiB each, ≤ 16 MiB in total | worker cuts the text; the parent enforces both caps and counts the rest |
+| jq thread stack | node query: one thread, 64 MiB; stream: (threads + 1) × 8 MiB | reserved, committed as used; see below. `RLIMIT_DATA` counts stacks at full size: 15 stream threads → 256 + 128 + 32 = 416 MiB, where 64 MiB each would have added 960 MiB |
+| Stream threads | cores − 1, 1–15 | `jq::default_threads` |
+| Stream parse budget | half the memory limit | a record > 64 KiB first takes 16 × its size; large records queue instead of exhausting the worker together |
+| Stream batches in flight | 2 × threads + 2, ~1 MiB each | the reader waits for a token the emitter returns |
+| Outputs with text | 10,000; ≤ 64 KiB each (node), ≤ 1 KiB (stream); ≤ 16 MiB in total; ≤ 1 MiB of text per stream batch | worker cuts the text; the parent enforces both caps and counts the rest. An export file has no cap |
+| Record errors with text | 1,000 (100 per batch), 1 KiB each | the rest are counted |
 | Frame | 1 MiB | a larger or malformed frame kills the worker |
 
 **Stack per level** (release, `jq_worker::measure_stack_per_level`, 1024-deep input): parse +
@@ -797,7 +811,8 @@ drop + write 143 B, `[paths]` 463 B, `walk(.)` 911 B, `tojson` 1,103 B (jaq's re
 `Display`), a jq-defined recursive function 3.5 KB per call. 1024 levels of `tojson` need
 ~1.1 MiB — more than a default 1 MiB Windows thread — so the jaq thread gets 64 MiB: ~58× margin
 for data recursion, ~18,000 calls of user recursion, and a runaway recursion overflows it well
-below the memory limit.
+below the memory limit. A stream thread's 8 MiB still covers 1024 levels 7×, and ~2,000 calls of
+user recursion per record.
 
 **Outcome classification** (parent): `Done` → done / `halt n`; no `Done` and the stream ended:
 Cancel → *cancelled*; "has overflowed its stack" on stderr or `STATUS_STACK_OVERFLOW` → *stack
@@ -813,15 +828,73 @@ Measured with the real binary (`tests/jq_worker.rs`, release; debug in parenthes
 A bottom panel, **Query (jq)** in the toolbar or Ctrl/Cmd+J; Ctrl+Enter runs, Esc closes.
 
 - Scope: **Selected node** (the selection, or the root): its logical byte range is the input, up
-  to 8 MiB; a larger node disables Run with the reason. **Stream** (every NDJSON record / array
-  element) is shown disabled until it exists.
-- Templates: filter by field, count by field with `reduce`, group and count, extract fields.
-- Live line while running: elapsed time, bytes read and MiB/s, records, outputs, worker RSS.
-  Afterwards: output count, time, compile time, worker peak; jq errors, compile errors, stack
-  overflow, memory limit and crashes in red, each stating that the document is unaffected.
+  to 8 MiB; a larger node disables Run with the reason. **Stream** (§16.5): every element of the
+  selected array, or of the nearest array around the selection (so jumping to a result keeps the
+  target); in NDJSON, without an array inside a record, every record.
+- Stream adds a **Prefilter** field: empty means automatic (its hint shows the literal taken from
+  `select(.field == "text")`, or "none"); typed text is a manual prefilter.
+- Templates per scope: filter by field, count by field with `reduce`, group and count, extract
+  fields (node); filter by field, filter and extract, regex match, extract fields (stream).
+- **Export…** asks for a file (default `<name>.jq.jsonl`, never the open document) and runs the
+  filter with every output written there, one per line, without the 10,000 cap. The worker
+  writes and syncs `<file>.tmp`; the parent renames it only after `Done` and deletes it on
+  Cancel or failure.
+- Live line while running: elapsed time, bytes read and MiB/s, records (skipped by the
+  prefilter), record errors, outputs, worker RSS. Afterwards: output count, time, compile time,
+  worker peak; jq errors, compile errors, stack overflow, memory limit and crashes in red, each
+  stating that the document is unaffected. The first record error is shown with a Go button.
 - Results: a virtualized list (one line per output, compact) and the selected output
   pretty-printed beside it (computed once per selection); Copy, Copy all (when nothing was cut or
   dropped). Clicking an output jumps to its input record (`locate` → `reveal`).
 - Any edit, undo, redo, commit, reload or open stops a running query and marks its results
   stale. While the filter field has focus, the tree, undo / redo / save and F3 keys stay with it.
 - The UI thread only drains a channel; the worker wakes it per event.
+
+### 16.5 Stream mode (`split.rs`, `stream.rs`, `prefilter.rs`)
+
+The filter runs once per record: `Lines` (every non-blank NDJSON line) or `Elements` (every
+element of one array). The input of a run is a record, so there is no size limit for the whole
+range and the memory stays per record; jq programs that need all records at once (`sort_by`
+across records, a `reduce` over everything) belong to the node scope.
+
+- **Reader** (the worker's run thread): reads the logical range with `PieceReader` in 1 MiB
+  chunks and splits it. Lines: `memchr` for `\n`, leading whitespace skipped (the record offset is
+  its first byte). Elements: a string-aware depth scanner (`memchr2` over string bodies); a `,` or
+  the closing `]` at element level ends a record. Records go into ~1 MiB batches; a record over
+  8 MiB keeps no bytes and becomes a record error. Shipping a batch needs a token.
+- **jq threads** `jv-jq-0..N` (8 MiB stack): each compiles its own filter (`Val` is `Rc`-based, not
+  `Send`), prefilters, parses and runs every record of a batch. A jq error or an invalid record is
+  a record error and the run goes on (as jq does with several inputs); `halt` ends the run at that
+  record. A panic inside jaq becomes a record error instead of a lost batch.
+- **Emitter** `jv-jq-emit`: puts batch results back into file order (a `BTreeMap` by sequence
+  number), numbers the outputs, sends the first 10,000 with text, writes the export file, and
+  returns the token. So the outputs, their order, which of them keep their text and where a
+  `halt` cuts are the same for 1 or 15 threads (tested); once 10,000 are out, the jq threads stop
+  writing text and only count.
+
+**Prefilter.** A string value `v` appears in a record either verbatim or with a backslash
+somewhere in its JSON text. So a record runs when its raw bytes contain `v` (`memmem`), or when it
+contains a backslash and its escape-decoded bytes contain `v`, decoded exactly as `val.rs` does
+(surrogate pairs, lone surrogates → U+FFFD); an escape the decoder does not know lets the record
+through. This keeps the prefilter a necessary condition for escaped keys and values alike
+(proptest: random literals and keys, every character raw, short-escaped or `\uXXXX` in either
+case, checked against jaq's own result). The literal is taken automatically only from
+`select(PATH == "lit" [and …]) [| rest]` (`PATH` a plain path; the longest literal of a
+conjunction); `or`, `!=`, `,` / `//` / `|=` / `as` / `?` after the select, interpolation, a
+leading `def` and anything else get no automatic prefilter. A skipped record yields neither
+outputs nor errors (an invalid record that cannot match is not reported). A manual prefilter
+uses the same test with the typed text.
+
+Measured on `testdata/log_1g.jsonl` (1 GiB, ~5 M records of ~200 B, every one containing an
+escaped `\"`; release, 16 logical cores, page cache warm, `jq_worker::measure_stream_throughput`):
+
+| Filter | Outputs | 1 thread | 1 thread + prefilter | 15 threads | 15 threads + prefilter |
+|---|---|---|---|---|---|
+| `select(.level == "error") \| .msg` (25 % match) | 1,265,006 | 35 MiB/s | 131 MiB/s | 219 MiB/s | 795 MiB/s |
+| `select(.user == "u2530000@pelda.hu") \| .ts` (1 match) | 1 | 35 MiB/s | 2,189 MiB/s | 232 MiB/s | 2,190 MiB/s |
+| `{ts, city}` (every record) | 5,060,024 | 31 MiB/s | — | 209 MiB/s | — |
+
+15 threads on 8 physical cores (SMT) give 6.3–6.6×; the prefilter adds 3.7× at 25 % selectivity
+and ~60× for a rare value. With one match the run is bound by the prefilter itself: every record
+of this file holds a backslash, so each one is escape-decoded once (~2.2 GiB/s); a file without
+escapes would be bound by `memmem`. Peak worker RSS: 13–18 MiB with one thread, 56–58 MiB with 15.

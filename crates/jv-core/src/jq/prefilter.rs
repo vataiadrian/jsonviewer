@@ -1,0 +1,300 @@
+//! Byte prefilter of the stream mode: a record that cannot produce an output is skipped
+//! before it is parsed (`docs/JQ-RESEARCH.md` §3.3: 4× at 25 % selectivity, ~200× for rare
+//! matches).
+//!
+//! It must stay a **necessary condition**, or results silently go missing. A string value `v`
+//! appears in a record's JSON text either verbatim (no escape used) or with at least one
+//! backslash in it. So a record passes when its raw bytes contain `v`, or when it contains a
+//! backslash and its escape-decoded bytes contain `v` (decoded exactly as [`super::val`] does).
+//! Anything the decoder does not understand lets the record through.
+//!
+//! [`derive`] takes the literal automatically, only from the shape
+//! `select(PATH == "literal" [and …]) [| rest]`: there every output needs that string in the
+//! record. Any other shape gets no automatic prefilter.
+
+use memchr::memmem;
+
+pub struct Prefilter {
+    finder: memmem::Finder<'static>,
+}
+
+impl Prefilter {
+    /// `None` for an empty pattern (it would match everything).
+    pub fn new(pattern: &[u8]) -> Option<Self> {
+        (!pattern.is_empty()).then(|| Self {
+            finder: memmem::Finder::new(pattern).into_owned(),
+        })
+    }
+
+    pub fn pattern(&self) -> &[u8] {
+        self.finder.needle()
+    }
+
+    /// Whether the record can contain the pattern as (part of) a decoded string. `scratch` is
+    /// reused between calls.
+    pub fn may_match(&self, record: &[u8], scratch: &mut Vec<u8>) -> bool {
+        if self.finder.find(record).is_some() {
+            return true;
+        }
+        if memchr::memchr(b'\\', record).is_none() {
+            return false;
+        }
+        if !unescape_into(record, scratch) {
+            return true; // an escape we do not decode: let the parser decide
+        }
+        self.finder.find(scratch).is_some()
+    }
+}
+
+/// Decodes every JSON escape in `b` into `out` (the bytes between escapes are copied as is).
+/// Matches [`super::val`]: surrogate pairs combine, a lone surrogate becomes U+FFFD. Returns
+/// false on an escape that is not valid JSON.
+pub fn unescape_into(b: &[u8], out: &mut Vec<u8>) -> bool {
+    out.clear();
+    out.reserve(b.len());
+    let mut i = 0;
+    while let Some(k) = memchr::memchr(b'\\', b.get(i..).unwrap_or(&[])) {
+        out.extend_from_slice(b.get(i..i + k).unwrap_or(&[]));
+        i += k + 1;
+        let Some(&e) = b.get(i) else { return false };
+        i += 1;
+        let c = match e {
+            b'"' => '"',
+            b'\\' => '\\',
+            b'/' => '/',
+            b'b' => '\u{8}',
+            b'f' => '\u{c}',
+            b'n' => '\n',
+            b'r' => '\r',
+            b't' => '\t',
+            b'u' => {
+                let Some(hi) = hex4(b, i) else { return false };
+                i += 4;
+                let cp = if (0xD800..0xDC00).contains(&hi) && b.get(i..i + 2) == Some(b"\\u") {
+                    match hex4(b, i + 2) {
+                        Some(lo) if (0xDC00..0xE000).contains(&lo) => {
+                            i += 6;
+                            0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
+                        }
+                        Some(_) => 0xFFFD, // the next escape stands alone
+                        None => return false,
+                    }
+                } else {
+                    hi
+                };
+                char::from_u32(cp).unwrap_or('\u{FFFD}')
+            }
+            _ => return false,
+        };
+        let mut buf = [0u8; 4];
+        out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+    }
+    out.extend_from_slice(b.get(i..).unwrap_or(&[]));
+    true
+}
+
+fn hex4(b: &[u8], i: usize) -> Option<u32> {
+    let s = b.get(i..i + 4)?;
+    let s = std::str::from_utf8(s).ok()?;
+    if !s.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(s, 16).ok()
+}
+
+/// The literal of `select(PATH == "literal" [and PATH == "literal" …]) [| rest]` (either side
+/// of `==`), the longest one of a conjunction. `None` for any other shape.
+pub fn derive(filter: &str) -> Option<Vec<u8>> {
+    let mut p = Lex {
+        s: filter.as_bytes(),
+        i: 0,
+    };
+    p.ws();
+    p.word("select")?;
+    p.ws();
+    p.eat(b'(')?;
+    let mut best: Option<Vec<u8>> = None;
+    loop {
+        p.ws();
+        let lit = p.equality()?;
+        if best.as_ref().is_none_or(|b| lit.len() > b.len()) {
+            best = Some(lit);
+        }
+        p.ws();
+        if p.word("and").is_none() {
+            break;
+        }
+    }
+    p.ws();
+    p.eat(b')')?;
+    p.ws();
+    // Only the end, or a pipe: `select(c) , x`, `select(c) // x`, `select(c) |= x`,
+    // `select(c) as $x` and `select(c)?` all have other meanings.
+    match (p.peek(), p.s.get(p.i + 1)) {
+        (None, _) => {}
+        (Some(b'|'), next) if next != Some(&b'=') => {}
+        _ => return None,
+    }
+    best.filter(|b| !b.is_empty())
+}
+
+struct Lex<'a> {
+    s: &'a [u8],
+    i: usize,
+}
+
+impl Lex<'_> {
+    fn peek(&self) -> Option<u8> {
+        self.s.get(self.i).copied()
+    }
+
+    fn ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            self.i += 1;
+        }
+    }
+
+    fn eat(&mut self, c: u8) -> Option<()> {
+        (self.peek() == Some(c)).then(|| self.i += 1)
+    }
+
+    fn is_ident(c: u8) -> bool {
+        c.is_ascii_alphanumeric() || c == b'_'
+    }
+
+    fn word(&mut self, w: &str) -> Option<()> {
+        let end = self.i + w.len();
+        if self.s.get(self.i..end) != Some(w.as_bytes())
+            || self.s.get(end).is_some_and(|&c| Self::is_ident(c))
+        {
+            return None;
+        }
+        self.i = end;
+        Some(())
+    }
+
+    fn ident(&mut self) -> Option<()> {
+        let start = self.i;
+        if !self
+            .peek()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+        {
+            return None;
+        }
+        while self.peek().is_some_and(Self::is_ident) {
+            self.i += 1;
+        }
+        (self.i > start).then_some(())
+    }
+
+    /// `[ "key" ]` or `[ 12 ]`.
+    fn bracket(&mut self) -> Option<()> {
+        self.eat(b'[')?;
+        self.ws();
+        if self.peek() == Some(b'"') {
+            self.string()?;
+        } else {
+            let start = self.i;
+            while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                self.i += 1;
+            }
+            if self.i == start {
+                return None;
+            }
+        }
+        self.ws();
+        self.eat(b']')
+    }
+
+    fn segment(&mut self) -> Option<()> {
+        match self.peek() {
+            Some(b'"') => self.string().map(|_| ()),
+            Some(b'[') => self.bracket(),
+            _ => self.ident(),
+        }
+    }
+
+    /// `.a.b`, `."a b"`, `.["a"]`, `.a[0]`: a path that reads a value of the record.
+    fn path(&mut self) -> Option<()> {
+        self.eat(b'.')?;
+        self.segment()?;
+        loop {
+            match self.peek() {
+                Some(b'.') => {
+                    self.i += 1;
+                    self.segment()?;
+                }
+                Some(b'[') => self.bracket()?,
+                _ => return Some(()),
+            }
+        }
+    }
+
+    fn equality(&mut self) -> Option<Vec<u8>> {
+        if self.peek() == Some(b'"') {
+            let lit = self.string()?;
+            self.ws();
+            self.eat(b'=')?;
+            self.eat(b'=')?;
+            self.ws();
+            self.path()?;
+            Some(lit)
+        } else {
+            self.path()?;
+            self.ws();
+            self.eat(b'=')?;
+            self.eat(b'=')?;
+            self.ws();
+            self.string()
+        }
+    }
+
+    /// A jq string literal without interpolation, decoded to UTF-8.
+    fn string(&mut self) -> Option<Vec<u8>> {
+        self.eat(b'"')?;
+        let mut out = Vec::new();
+        loop {
+            let c = self.peek()?;
+            self.i += 1;
+            match c {
+                b'"' => return Some(out),
+                b'\\' => {
+                    let e = self.peek()?;
+                    self.i += 1;
+                    let ch = match e {
+                        b'"' => '"',
+                        b'\\' => '\\',
+                        b'/' => '/',
+                        b'b' => '\u{8}',
+                        b'f' => '\u{c}',
+                        b'n' => '\n',
+                        b'r' => '\r',
+                        b't' => '\t',
+                        b'u' => {
+                            let hi = hex4(self.s, self.i)?;
+                            self.i += 4;
+                            let cp = if (0xD800..0xDC00).contains(&hi) {
+                                if self.s.get(self.i..self.i + 2) != Some(b"\\u") {
+                                    return None;
+                                }
+                                let lo = hex4(self.s, self.i + 2)?;
+                                if !(0xDC00..0xE000).contains(&lo) {
+                                    return None;
+                                }
+                                self.i += 6;
+                                0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
+                            } else {
+                                hi
+                            };
+                            char::from_u32(cp)? // a lone low surrogate: no prefilter
+                        }
+                        _ => return None, // `\(` interpolation or unknown
+                    };
+                    let mut buf = [0u8; 4];
+                    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                }
+                c => out.push(c),
+            }
+        }
+    }
+}

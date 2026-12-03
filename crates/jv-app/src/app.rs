@@ -598,14 +598,25 @@ impl App {
 
     fn query_panel(&mut self, ui: &mut egui::Ui) {
         let Some(d) = &self.doc else { return };
-        let target = QueryUi::target(d);
+        let target = QueryUi::target(d, self.query.scope);
         let act = self.query.panel(ui, &target);
-        if act.run
+        // The scope may have changed in the panel: the run uses the current one.
+        let target = QueryUi::target(d, self.query.scope);
+        let export = if act.export && target.is_ok() {
+            match self.query_export_target() {
+                Some(p) => Some(p),
+                None => return,
+            }
+        } else {
+            None
+        };
+        if (act.run || export.is_some())
             && let Ok(t) = target
             && let Some(d) = &self.doc
         {
             let ctx = self.ctx.clone();
-            self.query.start(d, t, move || ctx.request_repaint());
+            self.query
+                .start(d, t, export, move || ctx.request_repaint());
         }
         if let Some(off) = act.jump
             && let Some(d) = &mut self.doc
@@ -617,6 +628,30 @@ impl App {
             self.query.open = false;
             self.query.has_focus = false;
         }
+    }
+
+    /// Asks where a query export goes; never onto the open document.
+    fn query_export_target(&mut self) -> Option<std::path::PathBuf> {
+        let d = self.doc.as_ref()?;
+        let stem = d
+            .path
+            .file_stem()
+            .map_or_else(|| "query".to_owned(), |s| s.to_string_lossy().into_owned());
+        let target = rfd::FileDialog::new()
+            .set_file_name(format!("{stem}.jq.jsonl"))
+            .save_file()?;
+        let same = match (
+            std::fs::canonicalize(&target),
+            std::fs::canonicalize(&d.path),
+        ) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => target == d.path,
+        };
+        if same {
+            self.flash("You cannot export onto the open file — choose another name");
+            return None;
+        }
+        Some(target)
     }
 
     fn handle_actions(&mut self, ctx: &egui::Context, actions: Vec<TreeAction>) {
@@ -1373,7 +1408,10 @@ impl App {
                 self.search.focus = true;
             }
             if ui
-                .add_enabled(has_doc, egui::Button::selectable(self.query.open, "Query (jq)"))
+                .add_enabled(
+                    has_doc,
+                    egui::Button::selectable(self.query.open, "Query (jq)"),
+                )
                 .on_hover_text("Ctrl/Cmd + J — run a jq filter on the selected node")
                 .clicked()
             {

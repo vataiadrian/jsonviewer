@@ -12,7 +12,7 @@ use crate::edit::{Buf, Piece};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 /// Upper bound of one frame (kind byte + payload).
 pub const MAX_FRAME: usize = 1 << 20;
 /// Snapshot chunk size (pieces or add-buffer bytes per frame).
@@ -34,13 +34,32 @@ const K_DONE: u8 = 15;
 pub enum Mode {
     /// The whole range is one JSON value (the selected node).
     Single,
+    /// Every non-blank line is a record (NDJSON).
+    Lines,
+    /// The range is one array; every element is a record.
+    Elements,
+}
+
+impl Mode {
+    pub fn is_stream(self) -> bool {
+        self != Self::Single
+    }
+
+    fn code(self) -> u8 {
+        match self {
+            Self::Single => 0,
+            Self::Lines => 1,
+            Self::Elements => 2,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Limits {
     /// Hard memory limit of the worker process (Job Object / `RLIMIT_DATA`).
     pub memory: u64,
-    /// Largest input value converted to `Val` (≈ 16× in memory).
+    /// Largest input value converted to `Val` (≈ 16× in memory): the whole range in `Single`
+    /// mode, one record in the stream modes (a larger record is a record error).
     pub input: u64,
     /// Outputs sent with their text; the rest are only counted.
     pub max_outputs: u64,
@@ -48,6 +67,8 @@ pub struct Limits {
     pub preview: u32,
     /// Nesting limit of the input converter.
     pub depth: u32,
+    /// jq threads of the stream modes (`Single` uses one).
+    pub threads: u32,
 }
 
 /// One query job. `pieces` / `add` are the snapshot of the logical range: pieces whose logical
@@ -61,6 +82,12 @@ pub struct Job {
     pub filter: String,
     pub pretty: bool,
     pub limits: Limits,
+    /// Stream modes: skip records whose decoded text cannot contain these bytes
+    /// ([`super::prefilter`]).
+    pub prefilter: Option<Vec<u8>>,
+    /// Every output, complete and one per line, also goes into this file (created, flushed and
+    /// synced by the worker; the parent renames it when the run succeeded).
+    pub sink: Option<PathBuf>,
     pub pieces: Vec<Piece>,
     pub add: Vec<u8>,
 }
@@ -81,6 +108,8 @@ pub struct Progress {
     pub records: u64,
     pub outputs: u64,
     pub errors: u64,
+    /// Records the prefilter skipped (counted in `records` too).
+    pub skipped: u64,
     /// Worker resident memory (working set / RSS).
     pub rss: u64,
 }
@@ -97,12 +126,20 @@ pub struct Output {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Msg {
-    Compiled { micros: u64 },
+    Compiled {
+        micros: u64,
+    },
     CompileError(String),
     Progress(Progress),
     Output(Output),
-    RecordError { offset: u64, msg: String },
-    Done { halt: Option<i32>, error: Option<String> },
+    RecordError {
+        offset: u64,
+        msg: String,
+    },
+    Done {
+        halt: Option<i32>,
+        error: Option<String>,
+    },
 }
 
 // ---------------- encoding ----------------
@@ -237,9 +274,7 @@ pub fn write_job(w: &mut impl Write, job: &Job) -> io::Result<()> {
     e.u32(VERSION)
         .bytes(&path_bytes(&job.base))
         .u64(job.offset)
-        .u8(match job.mode {
-            Mode::Single => 0,
-        })
+        .u8(job.mode.code())
         .bytes(job.filter.as_bytes())
         .u8(u8::from(job.pretty))
         .u64(job.limits.memory)
@@ -247,8 +282,16 @@ pub fn write_job(w: &mut impl Write, job: &Job) -> io::Result<()> {
         .u64(job.limits.max_outputs)
         .u32(job.limits.preview)
         .u32(job.limits.depth)
-        .u64(job.pieces.len() as u64)
-        .u64(job.add.len() as u64);
+        .u32(job.limits.threads);
+    match &job.prefilter {
+        Some(p) => e.u8(1).bytes(p),
+        None => e.u8(0),
+    };
+    match &job.sink {
+        Some(p) => e.u8(1).bytes(&path_bytes(p)),
+        None => e.u8(0),
+    };
+    e.u64(job.pieces.len() as u64).u64(job.add.len() as u64);
     frame(w, K_JOB, &e.0)?;
     const PIECE: usize = 17;
     for chunk in job.pieces.chunks(CHUNK / PIECE) {
@@ -284,6 +327,8 @@ pub fn read_job(r: &mut impl Read) -> io::Result<Job> {
     let offset = d.u64()?;
     let mode = match d.u8()? {
         0 => Mode::Single,
+        1 => Mode::Lines,
+        2 => Mode::Elements,
         _ => return Err(bad("mode")),
     };
     let filter = d.string()?;
@@ -294,6 +339,15 @@ pub fn read_job(r: &mut impl Read) -> io::Result<Job> {
         max_outputs: d.u64()?,
         preview: d.u32()?,
         depth: d.u32()?,
+        threads: d.u32()?,
+    };
+    let prefilter = match d.u8()? {
+        0 => None,
+        _ => Some(d.bytes()?.to_vec()),
+    };
+    let sink = match d.u8()? {
+        0 => None,
+        _ => Some(path_from(d.bytes()?)),
     };
     let n_pieces = usize::try_from(d.u64()?).map_err(|_| bad("piece count"))?;
     let n_add = usize::try_from(d.u64()?).map_err(|_| bad("add length"))?;
@@ -329,10 +383,11 @@ pub fn read_job(r: &mut impl Read) -> io::Result<Job> {
     if pieces.len() != n_pieces || add.len() != n_add {
         return Err(bad("snapshot incomplete"));
     }
-    let add_ok = pieces
-        .iter()
-        .filter(|p| p.buf == Buf::Add)
-        .all(|p| p.start.checked_add(p.len).is_some_and(|e| e <= add.len() as u64));
+    let add_ok = pieces.iter().filter(|p| p.buf == Buf::Add).all(|p| {
+        p.start
+            .checked_add(p.len)
+            .is_some_and(|e| e <= add.len() as u64)
+    });
     if !add_ok {
         return Err(bad("an add piece points outside the add buffer"));
     }
@@ -343,6 +398,8 @@ pub fn read_job(r: &mut impl Read) -> io::Result<Job> {
         filter,
         pretty,
         limits,
+        prefilter,
+        sink,
         pieces,
         add,
     })
@@ -364,6 +421,7 @@ pub fn write_msg(w: &mut impl Write, m: &Msg) -> io::Result<()> {
                 .u64(p.records)
                 .u64(p.outputs)
                 .u64(p.errors)
+                .u64(p.skipped)
                 .u64(p.rss);
             K_PROGRESS
         }
@@ -399,6 +457,7 @@ pub fn decode_msg(kind: u8, payload: &[u8]) -> io::Result<Msg> {
             records: d.u64()?,
             outputs: d.u64()?,
             errors: d.u64()?,
+            skipped: d.u64()?,
             rss: d.u64()?,
         }),
         K_OUTPUT => Msg::Output(Output {

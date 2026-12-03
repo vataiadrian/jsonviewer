@@ -72,7 +72,10 @@ fn parse_args() -> Result<Args, String> {
 fn main() -> eframe::Result {
     let t0 = Instant::now();
     // jq worker process (ARCHITECTURE.md §16): no GUI, one job over stdin / stdout.
-    if std::env::args_os().nth(1).is_some_and(|a| a == "--jq-worker") {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|a| a == "--jq-worker")
+    {
         std::process::exit(jv_core::jq::worker::main());
     }
     let mut args = match parse_args() {
