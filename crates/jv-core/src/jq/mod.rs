@@ -5,15 +5,19 @@
 //! - [`write`]: `Val` → JSON text, iterative.
 //! - [`engine`]: compile (full `jaq-std` without `env`) and run.
 //! - [`proto`]: parent ↔ worker frames; the job carries a snapshot of the logical (edited) range.
+//! - [`layout`]: compact / pretty layout of a result written into a document or an export;
+//!   `sink`: the output file (JSON Lines, one array, or one replacement value).
 //! - [`worker`]: the worker process; [`client`]: the parent side; [`sandbox`]: limits.
 //! - [`stream`]: per-record mode on several threads; [`split`]: NDJSON lines / array elements;
 //!   [`prefilter`]: byte prefilter.
 
 pub mod client;
 pub mod engine;
+pub mod layout;
 pub mod prefilter;
 pub mod proto;
 pub mod sandbox;
+mod sink;
 pub mod split;
 pub mod stream;
 pub mod val;

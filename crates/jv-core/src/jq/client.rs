@@ -4,7 +4,7 @@
 //! Threads: `jv-jq-send` writes the job and then holds stdin open (dropping the handle closes
 //! it); `jv-jq` reads stdout; `jv-jq-err` collects the start of stderr.
 
-use super::proto::{self, Job, Msg, Output, Progress};
+use super::proto::{self, Job, Msg, Output, Progress, Sink, SinkFormat};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -108,8 +108,11 @@ pub fn export_tmp(target: &Path) -> PathBuf {
 }
 
 /// Starts the worker (`exe --jq-worker`) for `job`. `notify` is called after every event.
-/// With `export`, every output is also written to that file, one per line: the worker writes and
-/// syncs [`export_tmp`], which is renamed to `export` only when the run ends with `Done`.
+///
+/// The worker writes and syncs `job.sink`, if any. With `export`, the sink goes to
+/// [`export_tmp`] (JSON Lines if the job has no sink format) and is renamed to `export` only when
+/// the run ends with `Done`. Without it the sink file is the caller's after `Done` (it reads and
+/// removes it). Either way the file is removed when the run ends any other way.
 pub fn spawn(
     exe: &Path,
     mut job: Job,
@@ -117,8 +120,14 @@ pub fn spawn(
     export: Option<PathBuf>,
     notify: impl Fn() + Send + Sync + 'static,
 ) -> io::Result<QueryHandle> {
-    let export = export.map(|target| (export_tmp(&target), target));
-    job.sink = export.as_ref().map(|(tmp, _)| tmp.clone());
+    if let Some(target) = &export {
+        let format = job.sink.take().map_or(SinkFormat::Lines, |s| s.format);
+        job.sink = Some(Sink {
+            path: export_tmp(target),
+            format,
+        });
+    }
+    let sink_file = job.sink.as_ref().map(|s| s.path.clone());
     let mut cmd = Command::new(exe);
     cmd.arg("--jq-worker")
         .stdin(Stdio::piped())
@@ -197,17 +206,18 @@ pub fn spawn(
                     .unwrap_or_default();
                 let mut outcome =
                     classify(end, reason.load(Ordering::SeqCst), memory, status, &stderr);
-                if let Some((tmp, target)) = &export {
-                    if matches!(outcome, Outcome::Done { .. }) {
-                        if let Err(e) = std::fs::rename(tmp, target) {
-                            let _ = std::fs::remove_file(tmp);
-                            outcome = Outcome::Error(format!(
-                                "cannot rename the export to {}: {e}",
-                                target.display()
-                            ));
-                        }
-                    } else {
+                // The worker has exited: nothing holds the file any more.
+                if let Some(tmp) = &sink_file {
+                    if !matches!(outcome, Outcome::Done { .. }) {
                         let _ = std::fs::remove_file(tmp);
+                    } else if let Some(target) = &export
+                        && let Err(e) = std::fs::rename(tmp, target)
+                    {
+                        let _ = std::fs::remove_file(tmp);
+                        outcome = Outcome::Error(format!(
+                            "cannot rename the export to {}: {e}",
+                            target.display()
+                        ));
                     }
                 }
                 send(QueryEvent::Finished(outcome));

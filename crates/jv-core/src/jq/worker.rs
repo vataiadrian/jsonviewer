@@ -4,6 +4,7 @@
 
 use super::engine::{Program, RunEnd};
 use super::proto::{self, Job, Mode, Msg, Output, Progress};
+use super::sink::SinkWriter;
 use super::{sandbox, stream, val, write};
 use crate::edit::reader::PieceReader;
 use std::io::{self, BufWriter, Read, Write};
@@ -211,26 +212,21 @@ fn execute(job: &Job, out: &Out, stats: &Stats) -> Msg {
             };
             drop(bytes);
             stats.records.store(1, Ordering::Relaxed);
-            let mut sink = match &job.sink {
-                Some(p) => match std::fs::File::create(p) {
-                    Ok(f) => Some(BufWriter::with_capacity(1 << 20, f)),
-                    Err(e) => return done_error(format!("cannot create {}: {e}", p.display())),
-                },
-                None => None,
+            let mut sink = match job.sink.as_ref().map(SinkWriter::create).transpose() {
+                Ok(s) => s,
+                Err(e) => return done_error(e),
             };
             let mut sink_error = None;
             let end = run_one(job, &program, value, out, stats, &mut sink, &mut sink_error);
             if let Some(e) = sink_error {
-                return done_error(format!("cannot write the export: {e}"));
+                return done_error(e);
             }
-            if let Some(w) = sink {
-                let synced = w
-                    .into_inner()
-                    .map_err(|e| e.into_error())
-                    .and_then(|f| f.sync_all());
-                if let Err(e) = synced {
-                    return done_error(format!("cannot write the export: {e}"));
-                }
+            // After a jq error the run is not `Done`: the parent removes the file.
+            if !matches!(end, RunEnd::Error(_))
+                && let Some(w) = sink
+                && let Err(e) = w.finish()
+            {
+                return done_error(e);
             }
             match end {
                 RunEnd::Finished | RunEnd::Stopped => Msg::Done {
@@ -269,8 +265,8 @@ fn run_one(
     input: jaq_json::Val,
     out: &Out,
     stats: &Stats,
-    sink: &mut Option<BufWriter<std::fs::File>>,
-    sink_error: &mut Option<io::Error>,
+    sink: &mut Option<SinkWriter>,
+    sink_error: &mut Option<String>,
 ) -> RunEnd {
     let offset = job.offset;
     let style = if job.pretty {
@@ -279,14 +275,16 @@ fn run_one(
         write::Style::COMPACT
     };
     let preview = (job.limits.preview as usize).min(proto::MAX_FRAME - 1024);
+    let format = job.sink.as_ref().map(|s| &s.format);
+    let sink_layout = format.map(SinkWriter::item_layout);
+    let sink_limit = format.map_or(usize::MAX, SinkWriter::text_limit);
     let mut full = Vec::new();
     program.run(input, |v| {
         let n = stats.outputs.fetch_add(1, Ordering::Relaxed);
-        if let Some(w) = sink {
+        if let (Some(w), Some(layout)) = (sink.as_mut(), &sink_layout) {
             full.clear();
-            write::write(&v, style, usize::MAX, &mut full);
-            full.push(b'\n');
-            if let Err(e) = w.write_all(&full) {
+            let complete = write::write_layout(&v, layout, sink_limit, &mut full);
+            if let Err(e) = w.put(&full, complete) {
                 *sink_error = Some(e);
                 return false;
             }

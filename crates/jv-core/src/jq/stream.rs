@@ -16,13 +16,14 @@
 use super::engine::{Program, RunEnd};
 use super::prefilter::Prefilter;
 use super::proto::{self, Job, Mode, Msg, Output};
+use super::sink::SinkWriter;
 use super::split::{self, Splitter};
 use super::worker::{Out, Stats, cut, send};
 use super::{val, write};
 use crate::edit::reader::PieceReader;
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use std::collections::BTreeMap;
-use std::io::{BufWriter, Read, Write};
+use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 
@@ -335,6 +336,9 @@ fn eval(
     let preview = (job.limits.preview as usize).min(proto::MAX_FRAME - 1024);
     let depth = job.limits.depth as usize;
     let sink = job.sink.is_some();
+    let format = job.sink.as_ref().map(|s| &s.format);
+    let sink_layout = format.map(SinkWriter::item_layout).unwrap_or_default();
+    let sink_limit = format.map_or(usize::MAX, SinkWriter::text_limit);
     let mut scratch = Vec::new();
     for b in batches {
         let mut d = Done {
@@ -392,12 +396,12 @@ fn eval(
                             && kept < job.limits.max_outputs);
                     if keep_text {
                         let mut text = Vec::new();
-                        let complete = write::write(
-                            &o,
-                            style,
-                            if sink { usize::MAX } else { preview },
-                            &mut text,
-                        );
+                        // With a sink the text is the sink's (its preview is cut from it).
+                        let complete = if sink {
+                            write::write_layout(&o, &sink_layout, sink_limit, &mut text)
+                        } else {
+                            write::write(&o, style, preview, &mut text)
+                        };
                         kept_text += text.len();
                         kept += 1;
                         items.push(Item::Out {
@@ -459,19 +463,16 @@ fn emit(
     stop: &AtomicBool,
     full: &AtomicBool,
 ) -> Result<Option<i32>, String> {
-    let mut sink = match &job.sink {
-        Some(p) => match std::fs::File::create(p) {
-            Ok(f) => Some(BufWriter::with_capacity(1 << 20, f)),
-            Err(e) => {
-                stop.store(true, Ordering::Relaxed);
-                // Drain, so the reader and the jq threads can finish.
-                for _ in results.iter() {
-                    let _ = tokens.try_send(());
-                }
-                return Err(format!("cannot create {}: {e}", p.display()));
+    let mut sink = match job.sink.as_ref().map(SinkWriter::create).transpose() {
+        Ok(s) => s,
+        Err(e) => {
+            stop.store(true, Ordering::Relaxed);
+            // Drain, so the reader and the jq threads can finish.
+            for _ in results.iter() {
+                let _ = tokens.try_send(());
             }
-        },
-        None => None,
+            return Err(e);
+        }
     };
     let preview = (job.limits.preview as usize).min(proto::MAX_FRAME - 1024);
     let max = job.limits.max_outputs;
@@ -495,9 +496,9 @@ fn emit(
                         truncated,
                     } => {
                         if let Some(w) = &mut sink
-                            && let Err(e) = w.write_all(&text).and_then(|()| w.write_all(b"\n"))
+                            && let Err(e) = w.put(&text, !truncated)
                         {
-                            failed = Some(format!("cannot write the export: {e}"));
+                            failed = Some(e);
                             stop.store(true, Ordering::Relaxed);
                             break;
                         }
@@ -543,11 +544,7 @@ fn emit(
         return Err(e);
     }
     if let Some(w) = sink {
-        let f = w
-            .into_inner()
-            .map_err(|e| format!("cannot write the export: {}", e.error()))?;
-        f.sync_all()
-            .map_err(|e| format!("cannot write the export: {e}"))?;
+        w.finish()?;
     }
     Ok(halt)
 }

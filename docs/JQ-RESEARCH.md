@@ -4,8 +4,10 @@ Do not start with a full lazy value type. Start with stock `jaq_json::Val` in a 
 process, with two scopes (selected subtree, per-element stream); a lazy, provenance-tracking value
 type is needed only for mutations, and there it works.
 
-Status: research only, nothing is implemented. Architecture background: `docs/ARCHITECTURE.md`;
-editing background: `docs/EDITING-RESEARCH.md`.
+Status: F0–F3 of §9 are implemented (worker process and limits, node queries, parallel stream
+mode with prefilter and export, node replacement as one `Op::Replace` and the streamed
+transformed export); the design as built is `docs/ARCHITECTURE.md` §16. F4 is not started. The
+study below is kept as written; editing background: `docs/EDITING-RESEARCH.md`.
 
 ## 1. Scope and method
 

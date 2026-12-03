@@ -716,6 +716,15 @@ cache pages, and the first commit's flush writes out the whole copy (seconds).
   splitting at every chunk boundary; with the real binary: identical ordered outputs for 1, 4 and
   15 threads, array elements, prefilter skip counts, record errors, `halt`, export (and no file
   after Cancel), the edited view; `measure_stream_throughput` (ignored) on `log_1g.jsonl`.
+  Replacement and transformed export (`jq/tests.rs`, `tests/jq_worker.rs`, `query.rs`): layout
+  detection (unit, base, tabs, CRLF, BOM, NDJSON, fallbacks) and writing; with the real binary:
+  the replacement text keeps the layout and number literals (2-space pretty, tab + CRLF, NDJSON
+  line), applied as one `Op::Replace` it is undone (and redone) byte for byte; 0 / 2+ outputs,
+  a > 16 MiB result, a jq error and Cancel are refused and leave no file; an array export is one
+  valid array (0 / N outputs per element, same bytes on 1 and 15 threads, compact source → compact
+  file, `[]`, `halt` closes it, Cancel leaves no file or `.tmp`); an NDJSON export gives one valid
+  line per output. On the `OpenDoc`: commit + `undo_edit` (Ctrl+Z) restores every byte and
+  deletes the sidecar, the `.json` is never written, an older result no longer matches.
 - **Benchmarks:** `benches/index.rs`, `benches/editmap.rs`; app scenarios via `--measure`.
 
 ## 15. Known limitations
@@ -746,6 +755,10 @@ cache pages, and the first commit's flush writes out the whole copy (seconds).
 - jq stream: records up to 8 MiB; the filter sees one record at a time (no `sort` or `reduce`
   across records — use the node scope up to 8 MiB). A record the prefilter skips is not checked
   for validity.
+- jq replacement: the node is rewritten in jq's own spacing (`"k": v` pretty, no spaces compact):
+  a single-line container written as `{"a": 1}` comes back as `{"a":1}`, and duplicate keys inside
+  the node collapse to the last one (jq semantics). A transformed export leaves out the elements
+  / records that had a record error (they are counted and the first is shown).
 
 ## 16. jq queries
 
@@ -760,7 +773,8 @@ parser (all measured). A killed process is the only reliable Cancel.
 | Module | Content |
 |---|---|
 | `val.rs` | Bytes → `jaq_json::Val`: strict RFC 8259, iterative, nesting limit 1024 (deeper = error, not a crash); the limit also bounds the recursive `Drop` / `Display` of `Val`. Numbers keep their literal (`Num::Dec`: `1.10` stays `1.10`, big integers exact); invalid UTF-8 is kept; lone surrogates → U+FFFD |
-| `write.rs` | `Val` → JSON, iterative, compact or pretty, cut at a byte limit on a UTF-8 boundary. Always valid JSON: NaN → `null`, ±Infinity → ±1.7976931348623157e+308 (as jq) |
+| `write.rs` | `Val` → JSON, iterative, compact or pretty, cut at a byte limit on a UTF-8 boundary. Always valid JSON: NaN → `null`, ±Infinity → ±1.7976931348623157e+308 (as jq). `write_layout` writes with a `Layout` (§16.6) |
+| `layout.rs`, `sink.rs` | The layout of a result written into the document or an export (§16.6); the worker's output file: JSON Lines, one array, or exactly one value |
 | `engine.rs` | Compile and run. Full `jaq-std` (regex, time, math, formats) **without `env`**; `$ENV` is not bound; module and data imports (`import`, `include`, `import … as $x`) are refused, so a filter cannot read files; `input` / `inputs` do not exist. Exceptions go through `Exn::get_err` / `get_halt` — never `unwrap_valr`, which calls `process::exit` on `halt` (a test scans the sources) |
 | `proto.rs` | Frames `[u32 len][u8 kind][payload]` ≤ 1 MiB, hand-encoded |
 | `worker.rs`, `client.rs`, `sandbox.rs` | The worker process; the parent side (export file rename); limits |
@@ -774,7 +788,8 @@ same 22 system DLLs (`tools/pe_imports.py`). Linux size not measured yet.
 ### 16.2 Worker protocol
 
 Parent → worker: a `Job` frame (base path, logical offset, mode — `Single`, `Lines` or
-`Elements` —, filter, limits, thread count, prefilter, export file, snapshot sizes), then the
+`Elements` —, filter, limits, thread count, prefilter, output file and its format — JSON Lines,
+array or value, with a layout —, snapshot sizes; protocol version 3), then the
 snapshot in 512 KiB `Pieces` / `Add` frames, then `End`; stdin then stays open and EOF
 means the parent is gone. Worker → parent: `Compiled` / `CompileError`, `Progress` every 100 ms
 (bytes, records, outputs, record errors, records skipped by the prefilter, the worker's own RSS), `Output` (record offset, ordinal, text
@@ -835,10 +850,13 @@ A bottom panel, **Query (jq)** in the toolbar or Ctrl/Cmd+J; Ctrl+Enter runs, Es
   `select(.field == "text")`, or "none"); typed text is a manual prefilter.
 - Templates per scope: filter by field, count by field with `reduce`, group and count, extract
   fields (node); filter by field, filter and extract, regex match, extract fields (stream).
-- **Export…** asks for a file (default `<name>.jq.jsonl`, never the open document) and runs the
-  filter with every output written there, one per line, without the 10,000 cap. The worker
-  writes and syncs `<file>.tmp`; the parent renames it only after `Done` and deletes it on
+- **Export…** (node) / **Transformed export…** (stream) asks for a file (default
+  `<name>.jq.jsonl`, for a stream over an array `<name>.jq.json`; never the open document) and runs
+  the filter with every output written there, without the 10,000 cap (formats in §16.6). The
+  worker writes and syncs `<file>.tmp`; the parent renames it only after `Done` and deletes it on
   Cancel or failure.
+- **Replace node…** (node scope, editing mode only; otherwise disabled with the reason): runs the
+  filter, shows a preview and on Apply replaces the node (§16.6).
 - Live line while running: elapsed time, bytes read and MiB/s, records (skipped by the
   prefilter), record errors, outputs, worker RSS. Afterwards: output count, time, compile time,
   worker peak; jq errors, compile errors, stack overflow, memory limit and crashes in red, each
@@ -898,3 +916,40 @@ escaped `\"`; release, 16 logical cores, page cache warm, `jq_worker::measure_st
 and ~60× for a rare value. With one match the run is bound by the prefilter itself: every record
 of this file holds a backslash, so each one is escape-decoded once (~2.2 GiB/s); a file without
 escapes would be bound by `memmem`. Peak worker RSS: 13–18 MiB with one thread, 56–58 MiB with 15.
+
+### 16.6 Replacing a node, transformed export (`layout.rs`, `sink.rs`)
+
+The worker writes every output of a run with an output file into it (`SinkWriter`, the same
+code for the node run and the stream emitter, which hands outputs over in file order). Formats:
+
+| Format | Content | Used by |
+|---|---|---|
+| JSON Lines | every output compact, one per line | Export… of a node; Transformed export… of NDJSON records (a record without output is left out, N outputs give N lines); an array stream into a `.jsonl` / `.ndjson` name |
+| Array | `[`, the outputs in order separated by `,`, `]` and a line break; pretty elements are one level deep from no indentation, in the source array's layout | Transformed export… of an array stream. 0 outputs → `[]`; `halt` closes the array where the run stopped |
+| Value | exactly one output, ≤ 16 MiB, in the layout of the replaced node | Replace node… A second output stops the run at once; none, a larger one or a jq error fails it |
+
+**Layout** (`Layout::detect`, from at most 64 KiB of the value, 64 KiB before it and the
+document's first 64 KiB; `Layout::of_range` reads them from the edited view):
+
+- A value spanning lines stays pretty: the base is the indentation of the line it starts on, the
+  unit is its second line's indentation beyond the base (else the document's, else 2 spaces), the
+  line breaks are its own (`\n` or `\r\n`). Tabs work as units.
+- A non-empty container on one line stays compact.
+- A scalar or an empty container follows the document: pretty with the root's unit (the
+  indentation after the root's opening bracket, BOM skipped) if the root's first member is on its
+  own line, compact otherwise (NDJSON, minified JSON).
+- A root NDJSON line is always compact (the edit would flatten line breaks anyway).
+- Number literals stay as written (`1.10`, big integers) unless the filter computes them; key
+  order is jaq's (insertion order).
+
+**Replace node…** (`query.rs`): editing mode, node ≤ 8 MiB. The run is a normal node run whose
+output file is a fresh temporary (`jsonviewer-jq-<pid>-<n>.json`; the client removes it unless the
+run ends with `Done`, the UI removes it after reading or when the run is dropped). After `Done`
+the parent reads it (≤ 16 MiB) and validates it with `check_draft` — exactly as `Op::Replace`
+will — then a preview shows `old → new size (± delta) · layout` and the first 32 KiB of the
+current and the new text side by side. Apply commits **one `Op::Replace`** through
+`OpenDoc::commit` (one sidecar transaction; Ctrl+Z undoes it, byte for byte). The preview is
+modal; any change of the document drops it, and Apply refuses a result whose run started on
+other edits (`edit_key`: the applied transactions' count and last sequence number). `halt` or a
+failed run replaces nothing; the status line says why ("Not replaced: the filter produced more
+than one output …").

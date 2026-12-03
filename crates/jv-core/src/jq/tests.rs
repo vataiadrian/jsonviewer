@@ -1,4 +1,5 @@
 use super::engine::{Program, RunEnd};
+use super::layout::Layout;
 use super::proto::{self, Job, Limits, Mode, Msg, Output, Progress};
 use super::write::Style;
 use super::{val, write};
@@ -157,6 +158,97 @@ fn pretty_layout() {
         String::from_utf8(o).unwrap(),
         "{\n  \"a\": [\n    1,\n    {\n      \"b\": null\n    }\n  ],\n  \"c\": {},\n  \"d\": []\n}"
     );
+}
+
+fn laid_out(json: &str, layout: &Layout) -> String {
+    let v = val::parse(json.as_bytes(), 64).unwrap();
+    let mut o = Vec::new();
+    assert!(write::write_layout(&v, layout, usize::MAX, &mut o));
+    String::from_utf8(o).unwrap()
+}
+
+/// A replacement keeps the document's unit (spaces or tabs), the indentation of its line and
+/// its line breaks; numbers keep their literal.
+#[test]
+fn layout_writes_unit_base_and_line_breaks() {
+    let json = r#"{"a":[1.10,{}],"b":"x"}"#;
+    assert_eq!(laid_out(json, &Layout::compact()), json);
+    assert_eq!(
+        laid_out(json, &Layout::pretty(b"\t", b"\t", false)),
+        "{\n\t\t\"a\": [\n\t\t\t1.10,\n\t\t\t{}\n\t\t],\n\t\t\"b\": \"x\"\n\t}"
+    );
+    assert_eq!(
+        laid_out("[1,[2]]", &Layout::pretty(b"    ", b"  ", true)),
+        "[\r\n      1,\r\n      [\r\n          2\r\n      ]\r\n  ]"
+    );
+    assert_eq!(laid_out("7", &Layout::pretty(b"  ", b"    ", false)), "7");
+    assert_eq!(
+        Layout::pretty(b"  ", b"", false).element(),
+        Layout::pretty(b"  ", b"  ", false)
+    );
+    assert_eq!(Layout::compact().element(), Layout::compact());
+}
+
+#[test]
+fn layout_is_detected_from_the_surrounding_bytes() {
+    let pretty = |u: &[u8], b: &[u8], crlf| Layout::pretty(u, b, crlf);
+    let doc2 = b"{\n  \"a\": 1\n}";
+    let doc_tab = b"[\r\n\t{\"x\": 1}\r\n]";
+    let ndjson = b"{\"a\":1}\n{\"a\":2}\n";
+    // A value over several lines: its own unit beyond the base, its own line breaks.
+    assert_eq!(
+        Layout::detect(
+            b"{\n      \"b\": 1\n    }",
+            b"{\n  \"x\": {\n    \"a\": ",
+            doc2
+        ),
+        pretty(b"  ", b"    ", false)
+    );
+    assert_eq!(
+        Layout::detect(b"[\r\n\t\t1\r\n\t]", b"[\r\n\t", doc_tab),
+        pretty(b"\t", b"\t", true)
+    );
+    assert_eq!(
+        Layout::detect(b"[\n    1\n]", b"", b"[\n    1\n]"),
+        pretty(b"    ", b"", false),
+        "the root"
+    );
+    // A non-empty container on one line stays compact, even in a pretty document.
+    assert_eq!(
+        Layout::detect(br#"{"b": 1}"#, b"{\n  \"a\": ", doc2),
+        Layout::compact()
+    );
+    // A scalar or an empty container follows the document.
+    assert_eq!(
+        Layout::detect(b"1", b"{\n  \"a\": ", doc2),
+        pretty(b"  ", b"  ", false)
+    );
+    assert_eq!(
+        Layout::detect(b"[ ]", b"[\r\n\t", doc_tab),
+        pretty(b"\t", b"\t", true)
+    );
+    assert_eq!(
+        Layout::detect(b"1", b"{\"a\":", ndjson),
+        Layout::compact(),
+        "NDJSON"
+    );
+    assert_eq!(
+        Layout::detect(b"\"x\"", b"", b"\xEF\xBB\xBF[\n   \"x\"\n]"),
+        pretty(b"   ", b"", false),
+        "BOM"
+    );
+    // A second line indented no deeper than the base: the document's unit, else 2 spaces.
+    assert_eq!(
+        Layout::detect(b"[\n1\n]", b"  \"k\": ", doc_tab),
+        pretty(b"\t", b"  ", false)
+    );
+    assert_eq!(
+        Layout::detect(b"[\n1\n]", b"", b"[1]"),
+        pretty(b"  ", b"", false)
+    );
+    assert_eq!(Layout::compact().describe(), "compact");
+    assert_eq!(pretty(b"\t", b"", true).describe(), "pretty, tab, CRLF");
+    assert_eq!(pretty(b"    ", b"", false).describe(), "pretty, 4 spaces");
 }
 
 #[test]
@@ -342,10 +434,27 @@ fn a_job_with_a_large_snapshot_travels_in_chunks() {
         pretty: true,
         limits: limits(),
         prefilter: Some("é".as_bytes().to_vec()),
-        sink: Some(std::path::PathBuf::from("D:/out/ő.jsonl.tmp")),
+        sink: Some(proto::Sink {
+            path: std::path::PathBuf::from("D:/out/ő.json.tmp"),
+            format: proto::SinkFormat::Array(Layout::pretty(b"\t", b"  ", true)),
+        }),
         pieces,
         add,
     };
+    for format in [
+        proto::SinkFormat::Lines,
+        proto::SinkFormat::Array(Layout::compact()),
+        proto::SinkFormat::Value(Layout::pretty(b"    ", b"\t\t", false)),
+    ] {
+        let mut other = job.clone();
+        other.sink = Some(proto::Sink {
+            path: "x.tmp".into(),
+            format,
+        });
+        let mut buf = Vec::new();
+        proto::write_job(&mut buf, &other).unwrap();
+        assert_eq!(proto::read_job(&mut &buf[..]).unwrap(), other);
+    }
     let mut buf = Vec::new();
     proto::write_job(&mut buf, &job).unwrap();
     let f = frames(&buf);

@@ -1,5 +1,6 @@
 //! The `--jq-worker` process with the real binary: results, Cancel, contained crashes (stack
-//! overflow, memory limit), deep input, output caps, and the logical (edited) view.
+//! overflow, memory limit), deep input, output caps, the logical (edited) view, stream mode,
+//! exports and node replacement.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -7,10 +8,11 @@
     clippy::panic
 )]
 
-use jv_core::edit::ops::Op;
+use jv_core::edit::ops::{Op, check_draft};
 use jv_core::edit::{Buf, EditedSource, Piece};
 use jv_core::jq::client::{self, Caps, Outcome, QueryEvent};
-use jv_core::jq::proto::{Job, Limits, MAX_FRAME, Mode, Progress};
+use jv_core::jq::layout::Layout;
+use jv_core::jq::proto::{Job, Limits, MAX_FRAME, Mode, Progress, Sink, SinkFormat};
 use jv_core::jq::{DEPTH_LIMIT, MEMORY_LIMIT, NODE_LIMIT};
 use jv_core::source::{Mode as SrcMode, Source};
 use jv_core::{Format, IndexConfig};
@@ -620,6 +622,403 @@ fn a_stream_sees_the_edited_view() {
     assert_eq!(r.outcome, Some(Outcome::Done { halt: None }));
     assert_eq!(r.outputs, ["5", "10"]);
     assert_eq!(r.progress.records, 1_999);
+}
+
+// ---------------- replacing a node, transformed export ----------------
+
+/// A path in the test directory with nothing at it.
+fn fresh(name: &str) -> PathBuf {
+    let p = tmp(name, b"");
+    std::fs::remove_file(&p).unwrap();
+    p
+}
+
+fn open_edited(
+    path: &Path,
+    text: &str,
+    format: Format,
+) -> (EditedSource, jv_core::index::Skeleton, IndexConfig) {
+    let cfg = IndexConfig::new(format);
+    let skel = jv_core::index::index_slice(text.as_bytes(), &cfg).unwrap();
+    let src = EditedSource::new(Source::open(path, SrcMode::Pread).unwrap());
+    (src, skel, cfg)
+}
+
+fn all(src: &EditedSource) -> Vec<u8> {
+    src.read_range(0, src.len()).into_owned()
+}
+
+/// A replacement run over `[a, b)` of the edited view: the single output goes into `file`.
+fn replace_job(
+    path: &Path,
+    src: &EditedSource,
+    (a, b): (u64, u64),
+    filter: &str,
+    file: &Path,
+    layout: Layout,
+) -> Job {
+    let (pieces, add) = src.snapshot(a, b);
+    Job {
+        pieces,
+        add,
+        sink: Some(Sink {
+            path: file.to_owned(),
+            format: SinkFormat::Value(layout),
+        }),
+        ..job(path, a, b, filter)
+    }
+}
+
+/// Runs a replacement and returns its text (the file is the caller's after `Done`).
+fn replacement(job: Job) -> String {
+    let file = job.sink.as_ref().unwrap().path.clone();
+    let r = run(job);
+    assert_eq!(r.outcome, Some(Outcome::Done { halt: None }));
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    text
+}
+
+/// (file name, text, start of the value, its end, format, path, filter, layout, result)
+type ReplaceCase = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    Format,
+    Vec<u64>,
+    &'static str,
+    Layout,
+    &'static str,
+);
+
+/// The replacement keeps the document's layout (unit, base indentation, line breaks) and the
+/// number literals; it is one edit, and undo restores every byte (redo and undo again too).
+#[test]
+fn a_replacement_keeps_the_layout_and_undo_restores_every_byte() {
+    let cases: [ReplaceCase; 3] = [
+        (
+            "repl-pretty.json",
+            "{\n  \"a\": {\n    \"n\": 1.10,\n    \"list\": [1, 2, 3]\n  },\n  \"b\": \"x\"\n}\n",
+            "{\n    \"n\"",
+            "\n  }",
+            Format::Json,
+            vec![0, 0],
+            ".list |= map(. * 10) | .extra = {k: [true]}",
+            Layout::pretty(b"  ", b"  ", false),
+            "{\n    \"n\": 1.10,\n    \"list\": [\n      10,\n      20,\n      30\n    ],\n    \"extra\": {\n      \"k\": [\n        true\n      ]\n    }\n  }",
+        ),
+        (
+            "repl-tabs.json",
+            "[\r\n\t{\r\n\t\t\"x\": 1\r\n\t},\r\n\t2\r\n]",
+            "{\r\n\t\t",
+            "\r\n\t}",
+            Format::Json,
+            vec![0, 0],
+            ".y = [2.50]",
+            Layout::pretty(b"\t", b"\t", true),
+            "{\r\n\t\t\"x\": 1,\r\n\t\t\"y\": [\r\n\t\t\t2.50\r\n\t\t]\r\n\t}",
+        ),
+        (
+            "repl-lines.jsonl",
+            "{\"a\":1}\n{\"a\":2,\"n\":100000000000000000001}\n{\"a\":3}\n",
+            "{\"a\":2",
+            "01}",
+            Format::Ndjson,
+            vec![1],
+            ".b = {c: [1]}",
+            Layout::compact(),
+            "{\"a\":2,\"n\":100000000000000000001,\"b\":{\"c\":[1]}}",
+        ),
+    ];
+    for (name, text, start, end, format, node, filter, layout, want) in cases {
+        let path = tmp(name, text.as_bytes());
+        let (mut src, skel, cfg) = open_edited(&path, text, format);
+        let a = text.find(start).unwrap() as u64;
+        let b = a + (text[a as usize..].find(end).unwrap() + end.len()) as u64;
+        let detected = Layout::of_range(&src, a, b);
+        assert_eq!(detected, layout, "{name}");
+        let file = fresh(&format!("{name}.out"));
+        let got = replacement(replace_job(&path, &src, (a, b), filter, &file, layout));
+        assert_eq!(got, want, "{name}");
+        let ndjson_line = format == Format::Ndjson && node.len() == 1;
+        let (checked, _) = check_draft(&got, ndjson_line).unwrap();
+        assert_eq!(checked, got, "{name}: validated as is");
+
+        let before = all(&src);
+        assert_eq!(before, text.as_bytes());
+        src.edit(
+            &skel,
+            &cfg,
+            &Op::Replace {
+                path: node,
+                value: checked,
+            },
+        )
+        .unwrap();
+        assert_eq!(src.map.applied().len(), 1, "{name}: one transaction");
+        let after = all(&src);
+        let expected = format!("{}{want}{}", &text[..a as usize], &text[b as usize..]);
+        assert_eq!(
+            String::from_utf8(after.clone()).unwrap(),
+            expected,
+            "{name}"
+        );
+        for line in expected.split('\n').filter(|_| format == Format::Ndjson) {
+            if !line.is_empty() {
+                serde_json::from_str::<serde_json::Value>(line).unwrap();
+            }
+        }
+        if format == Format::Json {
+            serde_json::from_slice::<serde_json::Value>(&after).unwrap();
+        }
+        assert!(src.undo().is_some());
+        assert_eq!(all(&src), before, "{name}: undo restores every byte");
+        assert!(src.redo().is_some());
+        assert_eq!(all(&src), after, "{name}: redo");
+        assert!(src.undo().is_some());
+        assert_eq!(all(&src), before, "{name}: undo again");
+    }
+}
+
+/// 0 or 2+ outputs, or a result over 16 MiB, fail the run with a clear message, and the
+/// output file is gone.
+#[test]
+fn a_replacement_needs_exactly_one_output() {
+    let json = r#"{"a":[1,2,3]}"#;
+    let path = tmp("one.json", json.as_bytes());
+    let (src, _, _) = open_edited(&path, json, Format::Json);
+    for (filter, want) in [
+        ("empty", "no output"),
+        (".a[] | select(. > 5)", "no output"),
+        (".a[]", "more than one output"),
+        (". , .", "more than one output"),
+        (
+            r#"reduce range(25) as $i ("x"; . + .)"#,
+            "larger than 16 MiB",
+        ),
+        ("error(\"boom\")", "boom"),
+    ] {
+        let file = fresh("one.out");
+        let r = run(replace_job(
+            &path,
+            &src,
+            (0, json.len() as u64),
+            filter,
+            &file,
+            Layout::compact(),
+        ));
+        match &r.outcome {
+            Some(Outcome::Error(e)) => assert!(e.contains(want), "{filter}: {e}"),
+            o => panic!("{filter}: {o:?}"),
+        }
+        assert!(!file.exists(), "{filter}: the output file is removed");
+    }
+    // Cancelled: the output file is gone too.
+    let file = fresh("one.out");
+    let mut cancelled = false;
+    let r = run_with(
+        replace_job(
+            &path,
+            &src,
+            (0, json.len() as u64),
+            "def f: f; f",
+            &file,
+            Layout::compact(),
+        ),
+        CAPS,
+        |ev, h| {
+            if matches!(ev, QueryEvent::Progress(_)) && !cancelled {
+                cancelled = true;
+                h.cancel();
+            }
+        },
+    );
+    assert_eq!(r.outcome, Some(Outcome::Cancelled));
+    assert!(!file.exists());
+
+    let file = fresh("one.out");
+    assert_eq!(
+        replacement(replace_job(
+            &path,
+            &src,
+            (0, json.len() as u64),
+            "first(.a[])",
+            &file,
+            Layout::compact()
+        )),
+        "1"
+    );
+}
+
+fn read(p: &Path) -> String {
+    std::fs::read_to_string(p).unwrap()
+}
+
+/// A stream over an array exports one array: in order, 0 or N outputs per element, in the
+/// array's layout, the same on 1 and 15 threads; a compact array gives a compact file; no
+/// outputs give `[]`; Cancel leaves neither the file nor its temporary.
+#[test]
+fn transformed_export_of_an_array_is_one_valid_array() {
+    let n = 3_000;
+    let mut json = String::from("{\n  \"items\": [\n");
+    for i in 0..n {
+        let sep = if i + 1 < n { "," } else { "" };
+        json.push_str(&format!("    {{\"id\": {i}, \"v\": 1.50}}{sep}\n"));
+    }
+    json.push_str("  ]\n}\n");
+    let path = tmp("arr.json", json.as_bytes());
+    let (src, _, _) = open_edited(&path, &json, Format::Json);
+    let a = json.find('[').unwrap() as u64;
+    let b = json.rfind(']').unwrap() as u64 + 1;
+    let layout = Layout::of_range(&src, a, b);
+    assert_eq!(layout, Layout::pretty(b"  ", b"  ", false));
+    let array_job = |filter: &str, threads: u32, layout: &Layout| Job {
+        offset: a,
+        pieces: vec![Piece {
+            buf: Buf::Orig,
+            start: a,
+            len: b - a,
+        }],
+        sink: Some(Sink {
+            path: PathBuf::new(),
+            format: SinkFormat::Array(layout.clone()),
+        }),
+        ..stream_job(&path, b, Mode::Elements, filter, threads)
+    };
+    let filter =
+        "if .id % 2 == 1 then empty elif .id % 3 == 0 then ({id}, {v}) else {id, w: [.v]} end";
+    let mut want = Vec::new();
+    for i in 0..n {
+        if i % 2 == 1 {
+        } else if i % 3 == 0 {
+            want.push(serde_json::json!({"id": i}));
+            want.push(serde_json::json!({"v": 1.5}));
+        } else {
+            want.push(serde_json::json!({"id": i, "w": [1.5]}));
+        }
+    }
+    let mut first: Option<String> = None;
+    for threads in [1, 15] {
+        let out = fresh(&format!("arr.out{threads}.json"));
+        let r = run_full(
+            array_job(filter, threads, &layout),
+            CAPS,
+            Some(out.clone()),
+            |_, _| {},
+        );
+        assert_eq!(r.outcome, Some(Outcome::Done { halt: None }));
+        let text = read(&out);
+        assert!(
+            text.starts_with(
+                "[\n  {\n    \"id\": 0\n  },\n  {\n    \"v\": 1.50\n  },\n  {\n    \"id\": 2,\n    \"w\": [\n      1.50\n    ]\n  },"
+            ),
+            "{}",
+            &text[..200]
+        );
+        assert!(text.ends_with("\n  }\n]\n"));
+        let got: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
+        assert_eq!(got, want, "threads {threads}");
+        assert!(!client::export_tmp(&out).exists());
+        match &first {
+            Some(f) => assert_eq!(&text, f, "the same bytes on every thread count"),
+            None => first = Some(text),
+        }
+    }
+
+    // A compact array gives a compact file; no outputs give an empty array.
+    let compact = r#"[{"id":1},{"id":2,"x":[true]},{"id":3}]"#;
+    let cpath = tmp("carr.json", compact.as_bytes());
+    let (csrc, _, _) = open_edited(&cpath, compact, Format::Json);
+    let clayout = Layout::of_range(&csrc, 0, compact.len() as u64);
+    assert_eq!(clayout, Layout::compact());
+    for (filter, want) in [
+        (".id", "[1,2,3]\n"),
+        ("select(.x) | ., .x", "[{\"id\":2,\"x\":[true]},[true]]\n"),
+        ("empty", "[]\n"),
+    ] {
+        let out = fresh("carr.out.json");
+        let mut j = stream_job(&cpath, compact.len() as u64, Mode::Elements, filter, 3);
+        j.sink = Some(Sink {
+            path: PathBuf::new(),
+            format: SinkFormat::Array(clayout.clone()),
+        });
+        let r = run_full(j, CAPS, Some(out.clone()), |_, _| {});
+        assert_eq!(r.outcome, Some(Outcome::Done { halt: None }), "{filter}");
+        assert_eq!(read(&out), want, "{filter}");
+        std::fs::remove_file(&out).unwrap();
+    }
+
+    // An empty pretty array export: `[]` too.
+    let out = fresh("arr.empty.json");
+    let r = run_full(
+        array_job("empty", 2, &layout),
+        CAPS,
+        Some(out.clone()),
+        |_, _| {},
+    );
+    assert_eq!(r.outcome, Some(Outcome::Done { halt: None }));
+    assert_eq!(read(&out), "[]\n");
+
+    // Cancelled: neither the file nor its temporary remains.
+    let out = fresh("arr.cancel.json");
+    let mut cancelled = false;
+    let r = run_full(
+        array_job("def f: f; f", 2, &layout),
+        CAPS,
+        Some(out.clone()),
+        |ev, h| {
+            if matches!(ev, QueryEvent::Progress(_)) && !cancelled {
+                cancelled = true;
+                h.cancel();
+            }
+        },
+    );
+    assert_eq!(r.outcome, Some(Outcome::Cancelled));
+    assert!(!out.exists() && !client::export_tmp(&out).exists());
+
+    // halt: the array is closed where the run stopped.
+    let out = fresh("arr.halt.json");
+    let r = run_full(
+        array_job("if .id == 4 then halt else .id end", 4, &layout),
+        CAPS,
+        Some(out.clone()),
+        |_, _| {},
+    );
+    assert_eq!(r.outcome, Some(Outcome::Done { halt: Some(0) }));
+    assert_eq!(read(&out), "[\n  0,\n  1,\n  2,\n  3\n]\n");
+}
+
+/// A transformed NDJSON export: one line per output; a record without output is left out, one
+/// with N outputs gives N lines; every line is valid JSON.
+#[test]
+fn transformed_export_of_ndjson_is_one_line_per_output() {
+    let (text, _) = ndjson(20_000);
+    let p = tmp("tr.jsonl", text.as_bytes());
+    let out = fresh("tr.out.jsonl");
+    let filter = r#"if .level == "debug" then empty elif .level == "error" then {i}, {i, again: true} else {i} end"#;
+    let r = run_full(
+        stream_job(&p, text.len() as u64, Mode::Lines, filter, 6),
+        CAPS,
+        Some(out.clone()),
+        |_, _| {},
+    );
+    assert_eq!(r.outcome, Some(Outcome::Done { halt: None }));
+    let mut want = String::new();
+    for i in 0..20_000 {
+        match i % 4 {
+            3 => {}
+            2 => want.push_str(&format!("{{\"i\":{i}}}\n{{\"i\":{i},\"again\":true}}\n")),
+            _ => want.push_str(&format!("{{\"i\":{i}}}\n")),
+        }
+    }
+    let got = read(&out);
+    assert_eq!(got, want);
+    assert_eq!(got.lines().count(), 20_000);
+    for line in got.lines() {
+        serde_json::from_str::<serde_json::Value>(line).unwrap();
+    }
+    assert!(!client::export_tmp(&out).exists());
 }
 
 /// Throughput on `testdata/log_1g.jsonl` (run with `--ignored --nocapture`, release): 1 thread

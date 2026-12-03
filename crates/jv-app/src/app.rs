@@ -2,7 +2,7 @@ use crate::doc::{CLIPBOARD_LIMIT, OpenDoc};
 use crate::edit_ui::{DialogResult, EditDialog};
 use crate::finalize::{OfferChoice, ShiftJob, ShiftOffer};
 use crate::measure::Measure;
-use crate::query::QueryUi;
+use crate::query::{Purpose, QueryUi, Replacement, edit_key};
 use crate::restore::Snapshot;
 use crate::tree::{TreeAction, palette};
 use crate::util::{count, group, human_bytes, memory};
@@ -10,6 +10,7 @@ use crate::watch::{FileState, FileWatch, WATCH_INTERVAL};
 use eframe::egui::{self, Key, Modifiers, RichText, ThemePreference};
 use jv_core::CoreError;
 use jv_core::edit::ops::Op;
+use jv_core::jq::proto::Mode as JqMode;
 use jv_core::search::{
     Scope, SearchEvent, SearchHandle, SearchQuery, spawn_search, spawn_search_in,
 };
@@ -599,24 +600,37 @@ impl App {
     fn query_panel(&mut self, ui: &mut egui::Ui) {
         let Some(d) = &self.doc else { return };
         let target = QueryUi::target(d, self.query.scope);
-        let act = self.query.panel(ui, &target);
+        let can_replace = if !self.editing {
+            Err("Turn on editing first (Ctrl+E)")
+        } else {
+            d.edit_blocker().map_or(Ok(()), Err)
+        };
+        let act = self.query.panel(ui, &target, can_replace);
         // The scope may have changed in the panel: the run uses the current one.
         let target = QueryUi::target(d, self.query.scope);
-        let export = if act.export && target.is_ok() {
-            match self.query_export_target() {
-                Some(p) => Some(p),
-                None => return,
-            }
+        let purpose = if act.export
+            && let Ok(t) = &target
+        {
+            let Some(path) = self.query_export_target(t.mode) else {
+                return;
+            };
+            let Some(d) = &self.doc else { return };
+            let format = QueryUi::export_format(d, t, &path);
+            Some(Purpose::Export { path, format })
+        } else if act.replace {
+            Some(Purpose::Replace)
+        } else if act.run {
+            Some(Purpose::Show)
         } else {
             None
         };
-        if (act.run || export.is_some())
+        if let Some(purpose) = purpose
             && let Ok(t) = target
             && let Some(d) = &self.doc
         {
             let ctx = self.ctx.clone();
             self.query
-                .start(d, t, export, move || ctx.request_repaint());
+                .start(d, t, purpose, move || ctx.request_repaint());
         }
         if let Some(off) = act.jump
             && let Some(d) = &mut self.doc
@@ -630,15 +644,21 @@ impl App {
         }
     }
 
-    /// Asks where a query export goes; never onto the open document.
-    fn query_export_target(&mut self) -> Option<std::path::PathBuf> {
+    /// Asks where a query export goes; never onto the open document. A stream over an array
+    /// suggests `.json` (one array), the rest `.jsonl`.
+    fn query_export_target(&mut self, mode: JqMode) -> Option<std::path::PathBuf> {
         let d = self.doc.as_ref()?;
         let stem = d
             .path
             .file_stem()
             .map_or_else(|| "query".to_owned(), |s| s.to_string_lossy().into_owned());
+        let ext = if mode == JqMode::Elements {
+            "json"
+        } else {
+            "jsonl"
+        };
         let target = rfd::FileDialog::new()
-            .set_file_name(format!("{stem}.jq.jsonl"))
+            .set_file_name(format!("{stem}.jq.{ext}"))
             .save_file()?;
         let same = match (
             std::fs::canonicalize(&target),
@@ -1294,7 +1314,34 @@ impl App {
         }
     }
 
+    /// Commits an approved jq replacement as one edit, unless the document changed since its run.
+    fn apply_replacement(&mut self, r: Replacement) {
+        let Some(d) = &mut self.doc else { return };
+        let refused = if !self.editing || d.edit_blocker().is_some() {
+            "Not replaced: editing is off".to_owned()
+        } else if edit_key(d) != r.key {
+            "Not replaced: the document changed since the run — run it again".to_owned()
+        } else {
+            match d.commit(&Op::Replace {
+                path: r.path,
+                value: r.text,
+            }) {
+                Ok(o) => {
+                    self.mark_search_stale();
+                    self.flash(format!("{} — Ctrl+Z: undo", o.label));
+                    return;
+                }
+                Err(e) => format!("Not replaced: {e}"),
+            }
+        };
+        self.query.message = Some(refused.clone());
+        self.flash(refused);
+    }
+
     fn show_dialogs(&mut self, ctx: &egui::Context) {
+        if let Some(r) = self.query.show_replacement(ctx) {
+            self.apply_replacement(r);
+        }
         if let (Some(dlg), Some(d)) = (&mut self.dialog, &mut self.doc) {
             match dlg.show(ctx, d) {
                 DialogResult::Open => {}
@@ -1788,6 +1835,7 @@ impl eframe::App for App {
             self.reload();
         }
         let modal = self.dialog.is_some()
+            || self.query.replacement.is_some()
             || self.confirm_discard
             || self.shift_offer.is_some()
             || self.shift_job.is_some();

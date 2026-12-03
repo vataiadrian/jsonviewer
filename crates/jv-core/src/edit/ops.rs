@@ -71,7 +71,10 @@ struct Plan {
 
 type D<'a> = Doc<'a, EditedSource>;
 
-fn check_draft(text: &str, ndjson_line: bool) -> Result<(String, VKind), String> {
+/// Validates a draft the way [`Op::Replace`] / [`Op::Insert`] will: size, strict JSON
+/// ([`super::validate`]), newlines flattened in an NDJSON line. Returns the value's text without
+/// surrounding whitespace.
+pub fn check_draft(text: &str, ndjson_line: bool) -> Result<(String, VKind), String> {
     if text.len() > MAX_DRAFT {
         return Err(format!(
             "draft too large ({} MiB > {} MiB)",

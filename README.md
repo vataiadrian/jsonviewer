@@ -43,8 +43,11 @@ details in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)):
   process: Cancel is instant, and a runaway filter cannot freeze or crash the viewer. Either on the
   selected node (up to 8 MiB), or **streamed** over every NDJSON record / array element on all
   cores (~200 MiB/s, ~800 MiB/s with the automatic prefilter of `select(.field == "text")`).
-  Pending edits are part of the input; click a result to jump to its record; **Export…** writes
-  every output to a JSON Lines file.
+  Pending edits are part of the input; click a result to jump to its record. **Export…** writes
+  every output to a JSON Lines file; a stream over an array exports one JSON array in the
+  array's own layout. In editing mode, **Replace node…** rewrites the selected node with the
+  filter's result (exactly one output, in the document's indentation, numbers as written) after a
+  preview, as one edit that Ctrl+Z undoes.
 - **Robust input:** tolerant parser for broken / truncated files, UTF-8 BOM, UTF-16 and binary
   detection, very long strings (50 MiB tested), megabytes of whitespace, deep nesting.
 - **Editing** (off by default — the app starts read-only):

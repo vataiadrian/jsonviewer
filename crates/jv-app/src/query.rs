@@ -1,18 +1,22 @@
 //! "Query (jq)" panel (ARCHITECTURE.md §16): a jq filter on the selected node, or on every
 //! NDJSON record / array element (stream), run in the `--jq-worker` process. The UI only drains
-//! events; Cancel kills the worker.
+//! events; Cancel kills the worker. A run can also export its outputs (JSON Lines, or one array
+//! for a stream over an array) or replace the selected node with its single output, after a
+//! preview, as one undoable edit.
 
 use crate::doc::OpenDoc;
 use crate::util::{count, group, human_bytes};
 use eframe::egui::{self, Key, Modifiers, RichText};
 use jv_core::Format;
+use jv_core::edit::ops::{MAX_DRAFT, check_draft};
 use jv_core::jq::client::{self, Caps, Outcome, QueryEvent, QueryHandle};
-use jv_core::jq::proto::{Job, Limits, Mode, Progress};
+use jv_core::jq::layout::Layout;
+use jv_core::jq::proto::{Job, Limits, Mode, Progress, Sink, SinkFormat};
 use jv_core::jq::{
     DEPTH_LIMIT, MEMORY_LIMIT, NODE_LIMIT, RECORD_LIMIT, STREAM_PREVIEW, default_threads, prefilter,
 };
 use jv_core::window::Kind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Outputs kept with their text (the rest are counted).
@@ -25,6 +29,8 @@ const TEXT_CAP: u64 = 16 << 20;
 const ROW_CHARS: usize = 240;
 /// Record errors kept with their message.
 const MAX_ERRORS: usize = 100;
+/// Text of the current and the new value shown in the replacement preview.
+const REPLACE_PREVIEW: usize = 32 << 10;
 
 /// Quick templates of a node query: (menu label, filter).
 pub const TEMPLATES: &[(&str, &str)] = &[
@@ -73,9 +79,122 @@ pub struct OutputRow {
 #[derive(Clone, Debug)]
 pub struct Target {
     pub label: String,
+    /// The node (or the array of a stream); empty for every NDJSON record.
+    pub path: Vec<u64>,
     pub offset: u64,
     pub size: u64,
     pub mode: Mode,
+}
+
+/// What a run is for, besides showing its outputs.
+#[derive(Clone, Debug)]
+pub enum Purpose {
+    Show,
+    /// Every output also goes into this file.
+    Export {
+        path: PathBuf,
+        format: SinkFormat,
+    },
+    /// The single output replaces the node (after [`QueryUi::show_replacement`]).
+    Replace,
+}
+
+/// The edits a document had: a replacement prepared on another state is refused.
+pub fn edit_key(d: &OpenDoc) -> (usize, Option<u64>) {
+    let applied = d.src.map.applied();
+    (applied.len(), applied.last().map(|t| t.seq))
+}
+
+/// A file removed when dropped (the worker's output of a replacement run).
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn scratch_path() -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    std::env::temp_dir().join(format!(
+        "jsonviewer-jq-{}-{}.json",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+/// A replacement run in progress.
+struct Replacing {
+    path: Vec<u64>,
+    label: String,
+    file: Scratch,
+    ndjson_line: bool,
+    old_size: u64,
+    old_head: String,
+    layout: Layout,
+    key: (usize, Option<u64>),
+}
+
+/// The checked result of a replacement run, waiting for approval.
+pub struct Replacement {
+    pub path: Vec<u64>,
+    pub label: String,
+    pub old_size: u64,
+    /// The start of the current value (lossy UTF-8, at most [`REPLACE_PREVIEW`]).
+    pub old_head: String,
+    /// The new value, validated as the edit will be.
+    pub text: String,
+    pub layout: Layout,
+    /// [`edit_key`] when the run started.
+    pub key: (usize, Option<u64>),
+}
+
+/// An output on one line (a pretty export's text is the preview): every line break goes with
+/// the indentation after it. JSON strings hold no raw line break, so the text stays the same JSON.
+fn one_line(text: String) -> String {
+    if !text.contains('\n') {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut skip = false;
+    for c in text.chars() {
+        match c {
+            '\n' => skip = true,
+            '\r' => {}
+            ' ' | '\t' if skip => {}
+            _ => {
+                skip = false;
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
+/// `s` cut to at most `max` bytes on a character boundary: (text, cut).
+fn head_of(s: &str, max: usize) -> (&str, bool) {
+    if s.len() <= max {
+        return (s, false);
+    }
+    let mut i = max;
+    while !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    (s.get(..i).unwrap_or(""), true)
+}
+
+/// Reads and checks the output of a replacement run.
+fn read_replacement(file: &Path, ndjson_line: bool) -> Result<String, String> {
+    let len = std::fs::metadata(file)
+        .map_err(|e| format!("cannot read the result: {e}"))?
+        .len();
+    if len > MAX_DRAFT as u64 {
+        return Err(format!("the result is larger than {} MiB", MAX_DRAFT >> 20));
+    }
+    let bytes = std::fs::read(file).map_err(|e| format!("cannot read the result: {e}"))?;
+    let text = String::from_utf8(bytes).map_err(|_| "the result is not valid UTF-8".to_owned())?;
+    check_draft(&text, ndjson_line).map(|(t, _)| t)
 }
 
 #[derive(Default)]
@@ -109,6 +228,11 @@ pub struct QueryUi {
     /// The document changed after the run: offsets may point elsewhere.
     pub stale: bool,
     pub message: Option<String>,
+    /// The run is a replacement (its errors say "Not replaced").
+    pub replace_run: bool,
+    replacing: Option<Replacing>,
+    /// A replacement waiting for approval in its preview.
+    pub replacement: Option<Replacement>,
     /// Pretty text of the selected output: (index, text, cut).
     detail: Option<(usize, String, bool)>,
 }
@@ -119,6 +243,8 @@ pub struct PanelAction {
     pub run: bool,
     /// Run with every output written to a file (the app asks where).
     pub export: bool,
+    /// Run to replace the selected node with the single output.
+    pub replace: bool,
     pub jump: Option<u64>,
     pub close: bool,
 }
@@ -135,9 +261,12 @@ impl QueryUi {
         }
     }
 
-    /// The document changed: stop a run; results stay visible but are marked stale.
+    /// The document changed: stop a run; results stay visible but are marked stale. A pending
+    /// replacement is dropped (it was made for the old content).
     pub fn invalidate(&mut self) {
         self.handle = None; // Drop → kill
+        self.replacing = None;
+        self.replacement = None;
         if self.outcome.is_some() || !self.outputs.is_empty() {
             self.stale = true;
         }
@@ -169,6 +298,7 @@ impl QueryUi {
                 if ndjson {
                     return Ok(Target {
                         label: "every NDJSON record".into(),
+                        path: Vec::new(),
                         offset: 0,
                         size: d.src.len(),
                         mode: Mode::Lines,
@@ -189,12 +319,14 @@ impl QueryUi {
         match scope {
             Scope::Node => Ok(Target {
                 label,
+                path,
                 offset: a,
                 size: b - a,
                 mode: Mode::Single,
             }),
             Scope::Stream => Ok(Target {
                 label: format!("{label}[*]"),
+                path,
                 offset: a,
                 size: b - a,
                 mode: Mode::Elements,
@@ -210,13 +342,31 @@ impl QueryUi {
         prefilter::derive(&self.text).map(|p| (p, true))
     }
 
-    /// Starts the filter on `target` (the logical bytes of an edited document); with `export`
-    /// every output also goes into that file.
+    /// The file format of a transformed export of `target` into `path`: one array in the
+    /// array's own layout for a stream over an array (unless the name ends in `.jsonl` /
+    /// `.ndjson`), JSON Lines otherwise.
+    pub fn export_format(d: &OpenDoc, target: &Target, path: &Path) -> SinkFormat {
+        let lines = path.extension().is_some_and(|e| {
+            let e = e.to_string_lossy().to_ascii_lowercase();
+            e == "jsonl" || e == "ndjson"
+        });
+        if target.mode == Mode::Elements && !lines {
+            SinkFormat::Array(Layout::of_range(
+                &d.src,
+                target.offset,
+                target.offset + target.size,
+            ))
+        } else {
+            SinkFormat::Lines
+        }
+    }
+
+    /// Starts the filter on `target` (the logical bytes of an edited document).
     pub fn start(
         &mut self,
         d: &OpenDoc,
         target: Target,
-        export: Option<PathBuf>,
+        purpose: Purpose,
         notify: impl Fn() + Send + Sync + 'static,
     ) {
         self.handle = None;
@@ -234,6 +384,9 @@ impl QueryUi {
         self.errors.clear();
         self.used_prefilter = None;
         self.export = None;
+        self.replace_run = false;
+        self.replacing = None;
+        self.replacement = None;
         let stream = target.mode.is_stream();
         if !stream && target.size > NODE_LIMIT {
             self.message = Some(format!(
@@ -251,7 +404,49 @@ impl QueryUi {
         self.used_prefilter = prefilter
             .as_ref()
             .map(|(p, auto)| (String::from_utf8_lossy(p).into_owned(), *auto));
-        let (pieces, add) = d.src.snapshot(target.offset, target.offset + target.size);
+        let (a, b) = (target.offset, target.offset + target.size);
+        let (sink, export) = match purpose {
+            Purpose::Show => (None, None),
+            Purpose::Export { path, format } => (
+                Some(Sink {
+                    path: PathBuf::new(), // the client writes beside `path` and renames
+                    format,
+                }),
+                Some(path),
+            ),
+            Purpose::Replace => {
+                if stream {
+                    self.message = Some("Replacing runs on the selected node, not a stream".into());
+                    return;
+                }
+                let ndjson_line = d.skel.format == Format::Ndjson && target.path.len() == 1;
+                // An NDJSON line stays one line.
+                let layout = if ndjson_line {
+                    Layout::compact()
+                } else {
+                    Layout::of_range(&d.src, a, b)
+                };
+                let old = d.src.read_range(a, b.min(a + REPLACE_PREVIEW as u64));
+                let file = Scratch(scratch_path());
+                let sink = Sink {
+                    path: file.0.clone(),
+                    format: SinkFormat::Value(layout.clone()),
+                };
+                self.replacing = Some(Replacing {
+                    path: target.path.clone(),
+                    label: target.label.clone(),
+                    file,
+                    ndjson_line,
+                    old_size: target.size,
+                    old_head: String::from_utf8_lossy(&old).into_owned(),
+                    layout,
+                    key: edit_key(d),
+                });
+                self.replace_run = true;
+                (Some(sink), None)
+            }
+        };
+        let (pieces, add) = d.src.snapshot(a, b);
         let job = Job {
             base: d.path.clone(),
             offset: target.offset,
@@ -267,7 +462,7 @@ impl QueryUi {
                 threads: default_threads(),
             },
             prefilter: prefilter.map(|(p, _)| p),
-            sink: None,
+            sink,
             pieces,
             add,
         };
@@ -284,8 +479,115 @@ impl QueryUi {
                 self.target = Some(target);
                 self.export = export;
             }
-            Err(e) => self.message = Some(format!("Cannot start the jq worker: {e}")),
+            Err(e) => {
+                self.replacing = None;
+                self.message = Some(format!("Cannot start the jq worker: {e}"));
+            }
         }
+    }
+
+    /// A replacement run ended: on success its checked result waits for approval.
+    fn finish_replace(&mut self, r: Replacing, outcome: &Outcome) {
+        match outcome {
+            Outcome::Done { halt: None } => match read_replacement(&r.file.0, r.ndjson_line) {
+                Ok(text) => {
+                    self.replacement = Some(Replacement {
+                        path: r.path,
+                        label: r.label,
+                        old_size: r.old_size,
+                        old_head: r.old_head,
+                        text,
+                        layout: r.layout,
+                        key: r.key,
+                    });
+                }
+                Err(e) => self.message = Some(format!("Not replaced: {e}")),
+            },
+            Outcome::Done { halt: Some(c) } => {
+                self.message = Some(format!(
+                    "Not replaced: the filter stopped with halt (exit code {c})"
+                ));
+            }
+            _ => {} // the status line says why
+        }
+    }
+
+    /// The replacement preview: current → new size and text. `Some` when it is approved (the
+    /// app commits it); Cancel / Esc drops it.
+    pub fn show_replacement(&mut self, ctx: &egui::Context) -> Option<Replacement> {
+        let r = self.replacement.as_ref()?;
+        let (mut apply, mut cancel) = (false, false);
+        let new_size = r.text.len() as u64;
+        let delta = new_size as i64 - r.old_size as i64;
+        egui::Window::new("Replace with the jq result")
+            .collapsible(false)
+            .resizable(true)
+            .default_size([900.0, 480.0])
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{}: {} → {} ({}{}) · {}",
+                        r.label,
+                        human_bytes(r.old_size),
+                        human_bytes(new_size),
+                        if delta >= 0 { "+" } else { "−" },
+                        human_bytes(delta.unsigned_abs()),
+                        r.layout.describe()
+                    ))
+                    .strong(),
+                );
+                let (new_head, new_cut) = head_of(&r.text, REPLACE_PREVIEW);
+                let old_cut = r.old_size > REPLACE_PREVIEW as u64;
+                let max_h = (ui.available_height() - 60.0).max(120.0);
+                ui.columns(2, |cols| {
+                    let [left, right] = cols else { return };
+                    for (ui, title, text, cut, id) in [
+                        (
+                            left,
+                            "Current",
+                            r.old_head.as_str(),
+                            old_cut,
+                            "jq-replace-old",
+                        ),
+                        (right, "Replacement", new_head, new_cut, "jq-replace-new"),
+                    ] {
+                        ui.label(if cut {
+                            format!("{title} (first {})", human_bytes(REPLACE_PREVIEW as u64))
+                        } else {
+                            title.to_owned()
+                        });
+                        egui::ScrollArea::both()
+                            .id_salt(id)
+                            .max_height(max_h)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(RichText::new(text).monospace())
+                                        .selectable(true)
+                                        .extend(),
+                                );
+                            });
+                    }
+                });
+                ui.label("Applied as one edit: Ctrl+Z undoes it.");
+                ui.horizontal(|ui| {
+                    apply = ui.button("Apply").clicked();
+                    cancel = ui.button("Cancel").on_hover_text("Esc").clicked();
+                });
+            });
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            cancel = true;
+        }
+        if cancel {
+            self.replacement = None;
+            self.message = Some("Not replaced (cancelled)".into());
+            return None;
+        }
+        if apply {
+            return self.replacement.take();
+        }
+        None
     }
 
     /// Drains events (non-blocking).
@@ -305,7 +607,7 @@ impl QueryUi {
                     self.total += 1;
                     self.outputs.push(OutputRow {
                         offset: o.offset,
-                        text: o.text,
+                        text: one_line(o.text),
                         truncated: o.truncated,
                     });
                 }
@@ -319,6 +621,9 @@ impl QueryUi {
             }
         }
         if let Some(o) = finished {
+            if let Some(r) = self.replacing.take() {
+                self.finish_replace(r, &o);
+            }
             self.elapsed = self.started.map(|t| t.elapsed());
             // The final progress counts every output (the stored ones are capped).
             self.total = self.total.max(self.progress.outputs);
@@ -343,6 +648,9 @@ impl QueryUi {
         }
         if p.errors > 0 {
             s.push_str(&format!(" · {}", count(p.errors, "record error")));
+            if self.export.is_some() {
+                s.push_str(" (left out of the export)");
+            }
         }
         s
     }
@@ -398,6 +706,7 @@ impl QueryUi {
                 false,
             ),
             Outcome::CompileError(e) => (format!("Compile error: {e}"), true),
+            Outcome::Error(e) if self.replace_run => (format!("Not replaced: {e}"), true),
             Outcome::Error(e) => (format!("jq error after {outs}{counts}: {e}"), true),
             Outcome::Cancelled => (format!("Cancelled after {outs}{kept}{counts}"), false),
             Outcome::StackOverflow => (
@@ -455,7 +764,13 @@ impl QueryUi {
         format!("cut at {}", human_bytes(u64::from(n)))
     }
 
-    pub fn panel(&mut self, ui: &mut egui::Ui, target: &Result<Target, String>) -> PanelAction {
+    /// `can_replace`: whether the document may be edited now (else why not).
+    pub fn panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        target: &Result<Target, String>,
+        can_replace: Result<(), &str>,
+    ) -> PanelAction {
         let mut act = PanelAction::default();
         ui.horizontal(|ui| {
             ui.label(RichText::new("Query (jq)").strong());
@@ -532,15 +847,54 @@ impl QueryUi {
                 {
                     act.run = true;
                 }
-                if ui
-                    .add_enabled(can_run, egui::Button::new("Export…"))
-                    .on_hover_text(
+                let mode = target.as_ref().map_or(Mode::Single, |t| t.mode);
+                let (label, hover) = match mode {
+                    Mode::Single => (
+                        "Export…",
                         "Run and write every output to a file, one per line (JSON Lines) — \
                          no 10,000 limit",
-                    )
+                    ),
+                    Mode::Lines => (
+                        "Transformed export…",
+                        "Run and write the outputs of every record to a file, one per line \
+                         (JSON Lines): a record without output is left out, one with N outputs \
+                         gives N lines",
+                    ),
+                    Mode::Elements => (
+                        "Transformed export…",
+                        "Run and write the outputs of every element as one JSON array, in \
+                         order and in the array's own layout (a .jsonl / .ndjson name gives \
+                         JSON Lines)",
+                    ),
+                };
+                if ui
+                    .add_enabled(can_run, egui::Button::new(label))
+                    .on_hover_text(hover)
                     .clicked()
                 {
                     act.export = true;
+                }
+                if self.scope == Scope::Node {
+                    let blocker = match &can_replace {
+                        Err(e) => Some((*e).to_owned()),
+                        Ok(()) if !can_run => {
+                            Some("Select a node up to 8 MiB and enter a filter".to_owned())
+                        }
+                        Ok(()) => None,
+                    };
+                    let resp = ui
+                        .add_enabled(blocker.is_none(), egui::Button::new("Replace node…"))
+                        .on_hover_text(
+                            "Run and replace the selected node with the filter's single output, \
+                             in the document's layout — after a preview; Ctrl+Z undoes it",
+                        );
+                    let resp = match &blocker {
+                        Some(b) => resp.on_disabled_hover_text(b.as_str()),
+                        None => resp,
+                    };
+                    if resp.clicked() {
+                        act.replace = true;
+                    }
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -700,8 +1054,13 @@ impl QueryUi {
                 .id_salt("jq-detail")
                 .auto_shrink([false, false])
                 .show(right, |ui| {
+                    // No wrapping: a wrapped label drops the indentation of pretty text.
                     if let Some((t, _)) = &detail {
-                        ui.add(egui::Label::new(RichText::new(t).monospace()).selectable(true));
+                        ui.add(
+                            egui::Label::new(RichText::new(t).monospace())
+                                .selectable(true)
+                                .extend(),
+                        );
                     }
                 });
         });
@@ -762,5 +1121,133 @@ mod tests {
             stream_target(&mut d, &[0, 0, 1]).map(|t| t.1),
             Ok(Mode::Elements)
         );
+    }
+
+    /// A pretty export's preview goes into a one-line row as the same JSON.
+    #[test]
+    fn pretty_previews_become_one_line() {
+        let pretty = "{\r\n\t\t\"a b\": [\n    1,\n    \"x  y\"\n  ]\n}";
+        assert_eq!(one_line(pretty.into()), "{\"a b\": [1,\"x  y\"]}");
+        assert_eq!(one_line("\" spaced  \"".into()), "\" spaced  \"");
+    }
+
+    /// A stream over an array exports one array in the array's layout, unless the name ends in
+    /// .jsonl / .ndjson; NDJSON records and node queries export JSON Lines.
+    #[test]
+    fn an_array_stream_exports_an_array_unless_named_json_lines() {
+        let mut d = open("exp.json", "{\n  \"a\": [\n    1,\n    2\n  ]\n}\n");
+        d.view.selected = Some(vec![0, 0]);
+        let t = QueryUi::target(&d, Scope::Stream).unwrap();
+        let fmt = |t: &Target, name: &str| QueryUi::export_format(&d, t, Path::new(name));
+        assert_eq!(
+            fmt(&t, "x.json"),
+            SinkFormat::Array(Layout::pretty(b"  ", b"  ", false))
+        );
+        assert_eq!(
+            fmt(&t, "x.txt"),
+            SinkFormat::Array(Layout::pretty(b"  ", b"  ", false))
+        );
+        assert_eq!(fmt(&t, "x.JSONL"), SinkFormat::Lines);
+        assert_eq!(fmt(&t, "x.ndjson"), SinkFormat::Lines);
+        let node = QueryUi::target(&d, Scope::Node).unwrap();
+        assert_eq!(fmt(&node, "x.json"), SinkFormat::Lines);
+
+        let mut d = open("exp.jsonl", "{\"a\":1}\n{\"a\":2}\n");
+        d.view.selected = Some(vec![0]);
+        let t = QueryUi::target(&d, Scope::Stream).unwrap();
+        assert_eq!(
+            QueryUi::export_format(&d, &t, Path::new("x.json")),
+            SinkFormat::Lines
+        );
+    }
+
+    /// What a replacement run produces: the filter on the node, laid out as detected (the
+    /// worker does the same; `tests/jq_worker.rs` runs the real one).
+    fn result_of(d: &OpenDoc, t: &Target, filter: &str) -> String {
+        let (a, b) = (t.offset, t.offset + t.size);
+        let bytes = d.src.read_range(a, b).into_owned();
+        let layout = Layout::of_range(&d.src, a, b);
+        let p = jv_core::jq::engine::Program::compile(filter).unwrap();
+        let mut out = Vec::new();
+        p.run(jv_core::jq::val::parse(&bytes, 64).unwrap(), |v| {
+            jv_core::jq::write::write_layout(&v, &layout, usize::MAX, &mut out)
+        });
+        String::from_utf8(out).unwrap()
+    }
+
+    /// A replacement is one edit of the open document: Ctrl+Z (`undo_edit`) restores every byte
+    /// and deletes the sidecar, the .json is never written, and a result prepared before an
+    /// edit no longer matches the document.
+    #[test]
+    fn a_replacement_is_one_undoable_edit() {
+        use jv_core::edit::ops::Op;
+        let text = "{\n  \"cfg\": {\n    \"retries\": 3,\n    \"ratio\": 1.10\n  },\n  \"tags\": [\"a\", \"b\"]\n}\n";
+        let mut d = open("replace.json", text);
+        let side = jv_core::edit::sidecar::beside(&d.path);
+        d.view.selected = Some(vec![0, 0]);
+        let t = QueryUi::target(&d, Scope::Node).unwrap();
+        assert_eq!(t.path, [0, 0]);
+        let key = edit_key(&d);
+        let new = result_of(&d, &t, r#".retries += 2 | .modes = ["x"]"#);
+        assert_eq!(
+            new,
+            "{\n    \"retries\": 5,\n    \"ratio\": 1.10,\n    \"modes\": [\n      \"x\"\n    ]\n  }"
+        );
+        let before = d.src.read_range(0, d.src.len()).into_owned();
+        let (value, _) = check_draft(&new, false).unwrap();
+        d.commit(&Op::Replace {
+            path: t.path.clone(),
+            value,
+        })
+        .unwrap();
+        assert_eq!(d.src.map.pending(), 1, "one transaction");
+        assert_ne!(edit_key(&d), key, "an older result is refused now");
+        let after = String::from_utf8(d.src.read_range(0, d.src.len()).into_owned()).unwrap();
+        assert_eq!(
+            after,
+            text.replace("{\n    \"retries\": 3,\n    \"ratio\": 1.10\n  }", &new)
+        );
+        assert!(side.is_file());
+        assert_eq!(
+            std::fs::read_to_string(&d.path).unwrap(),
+            text,
+            "the .json is untouched"
+        );
+
+        assert!(d.undo_edit().is_some());
+        assert_eq!(
+            d.src.read_range(0, d.src.len()).into_owned(),
+            before,
+            "every byte back"
+        );
+        assert_eq!(before, text.as_bytes());
+        assert!(!side.exists(), "nothing left to keep");
+        assert_eq!(edit_key(&d), key);
+    }
+
+    /// The worker's output is checked like a typed draft: invalid JSON, an oversized file and
+    /// (in an NDJSON line) line breaks are handled before the preview.
+    #[test]
+    fn a_replacement_result_is_checked_before_the_preview() {
+        let dir = std::env::temp_dir().join(format!("jv-app-query-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("result.json");
+        std::fs::write(&f, "{\"a\": [1,\n 2]}").unwrap();
+        assert_eq!(read_replacement(&f, false).unwrap(), "{\"a\": [1,\n 2]}");
+        assert!(!read_replacement(&f, true).unwrap().contains('\n'));
+        std::fs::write(&f, "{\"a\": }").unwrap();
+        assert!(
+            read_replacement(&f, false)
+                .unwrap_err()
+                .contains("invalid JSON")
+        );
+        std::fs::write(&f, vec![b' '; MAX_DRAFT + 1]).unwrap();
+        assert!(
+            read_replacement(&f, false)
+                .unwrap_err()
+                .contains("larger than")
+        );
+        std::fs::remove_file(&f).unwrap();
+        assert!(read_replacement(&f, false).is_err());
     }
 }

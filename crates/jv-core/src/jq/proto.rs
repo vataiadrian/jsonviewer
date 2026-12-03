@@ -8,11 +8,12 @@
 //! Worker → parent: `Compiled` or `CompileError`, `Progress` (every 100 ms), `Output`,
 //! `RecordError`, `Done`.
 
+use super::layout::Layout;
 use crate::edit::{Buf, Piece};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 /// Upper bound of one frame (kind byte + payload).
 pub const MAX_FRAME: usize = 1 << 20;
 /// Snapshot chunk size (pieces or add-buffer bytes per frame).
@@ -54,6 +55,26 @@ impl Mode {
     }
 }
 
+/// What the worker writes into a [`Sink`] file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SinkFormat {
+    /// Every output compact, one per line (JSON Lines).
+    Lines,
+    /// One JSON array of every output in order; elements are laid out one level deeper than
+    /// the layout (its `base` is ignored: the array is a file of its own).
+    Array(Layout),
+    /// Exactly one output of at most [`crate::edit::ops::MAX_DRAFT`] bytes, laid out as given
+    /// (the replacement text of a node); 0 or 2+ outputs fail the run.
+    Value(Layout),
+}
+
+/// A file every output also goes into: created, flushed and synced by the worker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sink {
+    pub path: PathBuf,
+    pub format: SinkFormat,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Limits {
     /// Hard memory limit of the worker process (Job Object / `RLIMIT_DATA`).
@@ -85,9 +106,9 @@ pub struct Job {
     /// Stream modes: skip records whose decoded text cannot contain these bytes
     /// ([`super::prefilter`]).
     pub prefilter: Option<Vec<u8>>,
-    /// Every output, complete and one per line, also goes into this file (created, flushed and
-    /// synced by the worker; the parent renames it when the run succeeded).
-    pub sink: Option<PathBuf>,
+    /// Every output, complete, also goes into this file ([`super::client::spawn`] renames or
+    /// removes it).
+    pub sink: Option<Sink>,
     pub pieces: Vec<Piece>,
     pub add: Vec<u8>,
 }
@@ -165,6 +186,13 @@ impl Enc {
         self.0.extend_from_slice(v);
         self
     }
+    fn layout(&mut self, l: &Layout) -> &mut Self {
+        match &l.unit {
+            Some(u) => self.u8(1).bytes(u),
+            None => self.u8(0),
+        };
+        self.bytes(&l.base).u8(u8::from(l.crlf))
+    }
 }
 
 struct Dec<'a>(&'a [u8]);
@@ -201,6 +229,17 @@ impl<'a> Dec<'a> {
     }
     fn string(&mut self) -> io::Result<String> {
         String::from_utf8(self.bytes()?.to_vec()).map_err(|_| bad("utf-8"))
+    }
+    fn layout(&mut self) -> io::Result<Layout> {
+        let unit = match self.u8()? {
+            0 => None,
+            _ => Some(self.bytes()?.to_vec()),
+        };
+        Ok(Layout {
+            unit,
+            base: self.bytes()?.to_vec(),
+            crlf: self.u8()? != 0,
+        })
     }
 }
 
@@ -288,9 +327,18 @@ pub fn write_job(w: &mut impl Write, job: &Job) -> io::Result<()> {
         None => e.u8(0),
     };
     match &job.sink {
-        Some(p) => e.u8(1).bytes(&path_bytes(p)),
-        None => e.u8(0),
-    };
+        Some(s) => {
+            e.u8(1).bytes(&path_bytes(&s.path));
+            match &s.format {
+                SinkFormat::Lines => e.u8(0),
+                SinkFormat::Array(l) => e.u8(1).layout(l),
+                SinkFormat::Value(l) => e.u8(2).layout(l),
+            };
+        }
+        None => {
+            e.u8(0);
+        }
+    }
     e.u64(job.pieces.len() as u64).u64(job.add.len() as u64);
     frame(w, K_JOB, &e.0)?;
     const PIECE: usize = 17;
@@ -347,7 +395,16 @@ pub fn read_job(r: &mut impl Read) -> io::Result<Job> {
     };
     let sink = match d.u8()? {
         0 => None,
-        _ => Some(path_from(d.bytes()?)),
+        _ => {
+            let path = path_from(d.bytes()?);
+            let format = match d.u8()? {
+                0 => SinkFormat::Lines,
+                1 => SinkFormat::Array(d.layout()?),
+                2 => SinkFormat::Value(d.layout()?),
+                _ => return Err(bad("sink format")),
+            };
+            Some(Sink { path, format })
+        }
     };
     let n_pieces = usize::try_from(d.u64()?).map_err(|_| bad("piece count"))?;
     let n_add = usize::try_from(d.u64()?).map_err(|_| bad("add length"))?;

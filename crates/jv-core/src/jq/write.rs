@@ -2,6 +2,7 @@
 //! JSON: NaN → `null`, ±Infinity → ±1.7976931348623157e+308 (as jq), byte strings and invalid
 //! UTF-8 → lossy UTF-8, non-string object keys → their JSON text as a string.
 
+use super::layout::Layout;
 use jaq_json::Val;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,10 +22,46 @@ enum Item<'a> {
     Obj(indexmap::map::Iter<'a, Val, Val>, bool),
 }
 
-fn newline(out: &mut Vec<u8>, style: Style, level: usize) {
-    if let Some(n) = style.indent {
-        out.push(b'\n');
-        out.resize(out.len() + n * level, b' ');
+/// How line breaks and indentation are written.
+struct Fmt<'a> {
+    /// One level; `None`: compact.
+    unit: Option<&'a [u8]>,
+    base: &'a [u8],
+    crlf: bool,
+}
+
+const SPACES: &[u8; 16] = b"                ";
+
+impl<'a> Fmt<'a> {
+    fn of_style(style: Style) -> Self {
+        Self {
+            unit: style
+                .indent
+                .map(|n| SPACES.get(..n).unwrap_or(SPACES.as_slice())),
+            base: b"",
+            crlf: false,
+        }
+    }
+
+    fn of_layout(l: &'a Layout) -> Self {
+        Self {
+            unit: l.unit.as_deref(),
+            base: &l.base,
+            crlf: l.crlf,
+        }
+    }
+
+    fn newline(&self, out: &mut Vec<u8>, level: usize) {
+        if let Some(u) = self.unit {
+            if self.crlf {
+                out.push(b'\r');
+            }
+            out.push(b'\n');
+            out.extend_from_slice(self.base);
+            for _ in 0..level {
+                out.extend_from_slice(u);
+            }
+        }
     }
 }
 
@@ -91,6 +128,16 @@ fn key(out: &mut Vec<u8>, k: &Val) {
 /// Appends `v` to `out`; stops once `out` holds `limit` bytes or more and returns `false`
 /// (truncated, cut back to a UTF-8 boundary at or below `limit`), `true` if complete.
 pub fn write(v: &Val, style: Style, limit: usize, out: &mut Vec<u8>) -> bool {
+    write_fmt(v, &Fmt::of_style(style), limit, out)
+}
+
+/// [`write`] with a [`Layout`]: the indentation unit, the base indentation after every line
+/// break and the line breaks of the document the text goes into.
+pub fn write_layout(v: &Val, layout: &Layout, limit: usize, out: &mut Vec<u8>) -> bool {
+    write_fmt(v, &Fmt::of_layout(layout), limit, out)
+}
+
+fn write_fmt(v: &Val, fmt: &Fmt<'_>, limit: usize, out: &mut Vec<u8>) -> bool {
     let mut stack = vec![Item::Val(v)];
     while let Some(level) = stack.len().checked_sub(1) {
         if out.len() >= limit {
@@ -128,12 +175,12 @@ pub fn write(v: &Val, style: Style, limit: usize, out: &mut Vec<u8>) -> bool {
                         out.push(b',');
                     }
                     *first = false;
-                    newline(out, style, level + 1);
+                    fmt.newline(out, level + 1);
                     stack.push(Item::Val(x));
                 }
                 None => {
                     stack.pop();
-                    newline(out, style, level);
+                    fmt.newline(out, level);
                     out.push(b']');
                 }
             },
@@ -143,17 +190,17 @@ pub fn write(v: &Val, style: Style, limit: usize, out: &mut Vec<u8>) -> bool {
                         out.push(b',');
                     }
                     *first = false;
-                    newline(out, style, level + 1);
+                    fmt.newline(out, level + 1);
                     key(out, k);
                     out.push(b':');
-                    if style.indent.is_some() {
+                    if fmt.unit.is_some() {
                         out.push(b' ');
                     }
                     stack.push(Item::Val(x));
                 }
                 None => {
                     stack.pop();
-                    newline(out, style, level);
+                    fmt.newline(out, level);
                     out.push(b'}');
                 }
             },
