@@ -19,12 +19,42 @@ pub struct RowSplice {
     pub collapse: Option<Vec<u64>>,
 }
 
+/// One splice of a transaction: `[at, at + removed_len)` became `inserted`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Txn {
-    pub seq: u64,
+pub struct Splice {
     pub at: u64,
     pub removed: Vec<Piece>,
     pub inserted: Vec<Piece>,
+}
+
+impl Splice {
+    pub fn removed_len(&self) -> u64 {
+        self.removed.iter().map(|p| p.len).sum()
+    }
+    pub fn inserted_len(&self) -> u64 {
+        self.inserted.iter().map(|p| p.len).sum()
+    }
+    fn delta(&self) -> i64 {
+        self.inserted_len() as i64 - self.removed_len() as i64
+    }
+}
+
+/// A splice to commit: `[at, at + remove)` → `insert` (coordinates before the transaction).
+#[derive(Clone, Debug)]
+pub struct Step {
+    pub at: u64,
+    pub remove: u64,
+    pub insert: Vec<Piece>,
+}
+
+/// One undoable change: a single edit, or a batch of non-overlapping edits (one Ctrl+Z).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Txn {
+    pub seq: u64,
+    /// In the order of application: descending `at`, non-overlapping. Each `at` is valid both
+    /// before the transaction and at the time of its own application (only higher splices ran
+    /// before it).
+    pub splices: Vec<Splice>,
     /// (index into `deltas`, old, new): re-binding of deltas whose anchor was removed.
     pub reanchored: Vec<(u32, ChildDelta, ChildDelta)>,
     /// (index into the PRE-edit `extras`, ascending): extra checkpoints whose anchor was removed.
@@ -35,20 +65,51 @@ pub struct Txn {
     pub deltas: Vec<ChildDelta>,
     pub extras: Vec<ExtraCheckpoint>,
     pub overlays: Vec<OverlayContainer>,
-    pub rows: RowSplice,
+    /// Row-model adjustments in the order of application (undo: inverses in reverse).
+    pub rows: Vec<RowSplice>,
     pub label: String,
 }
 
 impl Txn {
-    pub fn removed_len(&self) -> u64 {
-        self.removed.iter().map(|p| p.len).sum()
+    /// More than one splice (a `K_BATCH` record in the sidecar).
+    pub fn is_batch(&self) -> bool {
+        self.splices.len() != 1 || self.rows.len() != 1
     }
-    pub fn inserted_len(&self) -> u64 {
-        self.inserted.iter().map(|p| p.len).sum()
+
+    /// The splices in ascending order, in coordinates BEFORE the transaction:
+    /// `(at, removed_len, inserted)`.
+    fn forward(&self) -> Vec<(u64, u64, &[Piece])> {
+        self.splices
+            .iter()
+            .rev()
+            .map(|s| (s.at, s.removed_len(), s.inserted.as_slice()))
+            .collect()
+    }
+
+    /// The inverse splices in ascending order, in coordinates AFTER the transaction:
+    /// `(at, inserted_len, removed)`.
+    fn backward(&self) -> Vec<(u64, u64, &[Piece])> {
+        let mut shift = 0i64;
+        let mut out = Vec::with_capacity(self.splices.len());
+        for s in self.splices.iter().rev() {
+            let at = u64::try_from(i64::try_from(s.at).unwrap_or(i64::MAX) + shift).unwrap_or(0);
+            out.push((at, s.inserted_len(), s.removed.as_slice()));
+            shift += s.delta();
+        }
+        out
+    }
+
+    /// Whether the splices are in descending order and do not overlap.
+    fn well_ordered(&self) -> bool {
+        self.splices
+            .windows(2)
+            .all(|w| matches!(w, [hi, lo] if lo.at + lo.removed_len() <= hi.at))
     }
 }
 
-/// Structural facts of a new edit, in logical coordinates AFTER the splice.
+/// Structural facts of a new edit, in logical coordinates AFTER the splice (of a batch: after
+/// ALL its splices). An extra checkpoint's ordinal is the logical one in the state right after its
+/// own splice, plus the child-count deltas of the batch's lower splices in the same container.
 #[derive(Clone, Debug, Default)]
 pub struct Facts {
     /// (container, position, inclusive, delta)
@@ -196,41 +257,96 @@ impl EditMap {
         rows: RowSplice,
         label: String,
     ) -> u64 {
-        let removed = self.pieces.splice(at, remove, &insert);
-        let ins_len: u64 = insert.iter().map(|p| p.len).sum();
-        let after = self.pieces.anchor(at + ins_len);
-        // Re-bind deltas whose anchor was removed to the first byte after the removed range
-        // (inclusive).
+        self.commit_batch(vec![Step { at, remove, insert }], facts, vec![rows], label)
+    }
+
+    /// New transaction of one or more splices (one undo step). `steps`: non-overlapping, in
+    /// coordinates before the transaction, any order (applied back to front); `facts`: in
+    /// coordinates after ALL splices; `rows`: in the order of application. Equivalent to
+    /// committing the steps one by one back to front: a delta whose anchor a splice removes is
+    /// re-bound (inclusive) to the first byte after that splice's insertion. Clears the redo
+    /// stack.
+    pub fn commit_batch(
+        &mut self,
+        mut steps: Vec<Step>,
+        facts: &Facts,
+        rows: Vec<RowSplice>,
+        label: String,
+    ) -> u64 {
+        steps.sort_by_key(|s| s.at);
+        // Which splice removes a (live, pre-transaction) position; a dead anchor counts as
+        // removed by the first applied (highest) splice, as a one-by-one commit would see it.
+        let ranges: Vec<(u64, u64)> = steps.iter().map(|s| (s.at, s.at + s.remove)).collect();
+        let killer = |p: Option<u64>| -> Option<usize> {
+            let Some(p) = p else {
+                return ranges.len().checked_sub(1);
+            };
+            let j = ranges.partition_point(|r| r.1 <= p);
+            ranges.get(j).filter(|r| r.0 <= p).map(|_| j)
+        };
         let pieces = &self.pieces;
-        let reanchor = |v: &mut Vec<ChildDelta>| {
-            let mut out = Vec::new();
-            for (i, d) in v.iter_mut().enumerate() {
-                if pieces.logical(d.at).is_none() {
+        let dead_deltas = |v: &[ChildDelta]| -> Vec<(usize, usize)> {
+            v.iter()
+                .enumerate()
+                .filter_map(|(i, d)| killer(pieces.logical(d.at)).map(|j| (i, j)))
+                .collect()
+        };
+        let dead_extras = |v: &[ExtraCheckpoint]| -> Vec<usize> {
+            v.iter()
+                .enumerate()
+                .filter_map(|(i, e)| killer(pieces.logical(e.at)).map(|_| i))
+                .collect()
+        };
+        let pend_dead = dead_deltas(&self.patch.deltas);
+        let comm_dead = dead_deltas(&self.patch.committed_deltas);
+        let pend_xdead = dead_extras(&self.patch.extras);
+        let comm_xdead = dead_extras(&self.patch.committed_extras);
+        // The first byte after each splice's insertion, in final coordinates.
+        let mut after_pos = Vec::with_capacity(steps.len());
+        let mut shift = 0i64;
+        for s in &steps {
+            let ins: u64 = s.insert.iter().map(|p| p.len).sum();
+            let at = i64::try_from(s.at).unwrap_or(i64::MAX) + shift;
+            after_pos.push(u64::try_from(at).unwrap_or(0) + ins);
+            shift += ins as i64 - s.remove as i64;
+        }
+        let edits: Vec<(u64, u64, &[Piece])> = steps
+            .iter()
+            .map(|s| (s.at, s.remove, s.insert.as_slice()))
+            .collect();
+        let removed = self.pieces.splice_many(&edits);
+        let after: Vec<Anchor> = after_pos.iter().map(|&p| self.pieces.anchor(p)).collect();
+        let reanchor = |v: &mut Vec<ChildDelta>, dead: &[(usize, usize)]| {
+            let mut out = Vec::with_capacity(dead.len());
+            for &(i, j) in dead {
+                if let (Some(d), Some(&a)) = (v.get_mut(i), after.get(j)) {
                     let old = *d;
-                    d.at = after;
+                    d.at = a;
                     d.inclusive = true;
                     out.push((u32::try_from(i).unwrap_or(u32::MAX), old, *d));
                 }
             }
             out
         };
-        let reanchored = reanchor(&mut self.patch.deltas);
-        let committed_reanchored = reanchor(&mut self.patch.committed_deltas);
-        let prune = |v: &mut Vec<ExtraCheckpoint>| {
-            let mut removed = Vec::new();
+        let reanchored = reanchor(&mut self.patch.deltas, &pend_dead);
+        let committed_reanchored = reanchor(&mut self.patch.committed_deltas, &comm_dead);
+        let prune = |v: &mut Vec<ExtraCheckpoint>, dead: &[usize]| {
+            let mut removed = Vec::with_capacity(dead.len());
             let mut kept = Vec::with_capacity(v.len());
+            let mut d = dead.iter().peekable();
             for (i, e) in std::mem::take(v).into_iter().enumerate() {
-                if pieces.logical(e.at).is_some() {
-                    kept.push(e);
-                } else {
+                if d.peek() == Some(&&i) {
+                    d.next();
                     removed.push((u32::try_from(i).unwrap_or(u32::MAX), e));
+                } else {
+                    kept.push(e);
                 }
             }
             *v = kept;
             removed
         };
-        let extras_removed = prune(&mut self.patch.extras);
-        let committed_extras_removed = prune(&mut self.patch.committed_extras);
+        let extras_removed = prune(&mut self.patch.extras, &pend_xdead);
+        let committed_extras_removed = prune(&mut self.patch.committed_extras, &comm_xdead);
         let deltas: Vec<ChildDelta> = facts
             .deltas
             .iter()
@@ -255,11 +371,19 @@ impl EditMap {
             .collect();
         self.patch.extras.extend_from_slice(&extras);
         self.patch.resolve(&self.pieces);
+        let splices: Vec<Splice> = steps
+            .into_iter()
+            .zip(removed)
+            .rev()
+            .map(|(s, removed)| Splice {
+                at: s.at,
+                removed,
+                inserted: s.insert,
+            })
+            .collect();
         let txn = Txn {
             seq: self.next_seq,
-            at,
-            removed,
-            inserted: insert,
+            splices,
             reanchored,
             extras_removed,
             committed_reanchored,
@@ -291,16 +415,26 @@ impl EditMap {
         }
     }
 
-    /// Apply a stored transaction (redo, sidecar replay). `Err`: it does not fit.
+    /// Apply a stored transaction (redo, sidecar replay). `Err`: it does not fit (nothing is
+    /// changed then).
     pub fn apply_forward(&mut self, txn: &Txn) -> Result<(), String> {
-        if txn.at > self.len() || txn.at + txn.removed_len() > self.len() {
+        let len = self.len();
+        if txn.splices.is_empty()
+            || !txn.well_ordered()
+            || txn.splices.iter().any(|s| s.at + s.removed_len() > len)
+        {
             return Err(format!(
                 "transaction {} falls outside the document",
                 txn.seq
             ));
         }
-        let removed = self.pieces.splice(txn.at, txn.removed_len(), &txn.inserted);
-        if removed != txn.removed {
+        let before = self.pieces.clone();
+        let removed = self.pieces.splice_many(&txn.forward());
+        if !removed
+            .iter()
+            .eq(txn.splices.iter().rev().map(|s| &s.removed))
+        {
+            self.pieces = before;
             return Err(format!(
                 "the removed pieces of transaction {} differ",
                 txn.seq
@@ -376,7 +510,7 @@ impl EditMap {
                 }
             }
         }
-        self.pieces.splice(t.at, t.inserted_len(), &t.removed);
+        self.pieces.splice_many(&t.backward());
         self.patch.resolve(&self.pieces);
         self.version += 1;
         self.redo.push(t);

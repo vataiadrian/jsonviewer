@@ -1,7 +1,8 @@
 //! EditMap microbenchmark (results: ARCHITECTURE.md §12):
-//! - logical ↔ anchor translation with 1,000 and 10,000 pieces;
+//! - logical ↔ anchor translation with 1,000 to 30,000 pieces;
 //! - the core of one scroll frame (`children(…, 50)` in a large edited array), mmap and pread;
-//! - materializing a 704 KiB window that spans a piece boundary.
+//! - materializing a 704 KiB window that spans a piece boundary;
+//! - one 10,000-op batch (`edit_many`) and its undo.
 //!
 //! Run: `cargo bench -p jv-core --bench editmap`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
@@ -40,6 +41,16 @@ fn gen_json(target: usize) -> (Vec<u8>, u64) {
     (s.into_bytes(), i)
 }
 
+/// `edits` email replacements spread evenly over `users`.
+fn spread_replaces(users: u64, edits: u64, tag: &str) -> Vec<Op> {
+    (0..edits)
+        .map(|k| Op::Replace {
+            path: vec![0, 1, (k * users) / edits.max(1), 1],
+            value: format!("\"{tag}-{k}@pelda.hu\""),
+        })
+        .collect()
+}
+
 struct Fixture {
     src: EditedSource,
     skel: Skeleton,
@@ -54,17 +65,10 @@ fn fixture(path: &PathBuf, users: u64, mode: Mode, edits: u64) -> Fixture {
     let skel = index_slice(&bytes, &cfg).unwrap();
     let mut src = EditedSource::new(Source::open(path, mode).unwrap());
     // Evenly spread value replacements: each adds 2 pieces (the old piece splits + the new one).
-    for k in 0..edits {
-        let i = (k * users) / edits.max(1);
-        src.edit(
-            &skel,
-            &cfg,
-            &Op::Replace {
-                path: vec![0, 1, i, 1],
-                value: format!("\"szerkesztett-{k}@pelda.hu\""),
-            },
-        )
-        .unwrap();
+    // Applied as batches of at most MAX_BATCH (the pieces are the same as one by one).
+    let ops = spread_replaces(users, edits, "szerkesztett");
+    for chunk in ops.chunks(jv_core::edit::ops::MAX_BATCH) {
+        src.edit_many(&skel, &cfg, chunk, "bench").unwrap();
     }
     let users_ref = {
         let doc = Doc::with_index(&src, src.index(&skel), &cfg);
@@ -88,7 +92,7 @@ fn editmap_benches(c: &mut Criterion) {
     // 1) Translation.
     {
         let mut g = c.benchmark_group("editmap/translate");
-        for edits in [500u64, 5000] {
+        for edits in [500u64, 5000, 10_000, 15_000] {
             let f = fixture(&path, users, Mode::Mmap, edits);
             let pieces = f.src.map.pieces.pieces().len();
             let len = f.src.len();
@@ -118,7 +122,7 @@ fn editmap_benches(c: &mut Criterion) {
         let mut g = c.benchmark_group("editmap/children50");
         g.measurement_time(Duration::from_secs(4));
         for mode in [Mode::Mmap, Mode::Pread] {
-            for edits in [0u64, 500, 5000] {
+            for edits in [0u64, 500, 5000, 10_000, 15_000] {
                 let f = fixture(&path, users, mode, edits);
                 let pieces = f.src.map.pieces.pieces().len();
                 let id = format!("{mode:?}/{pieces}pieces");
@@ -161,9 +165,42 @@ fn editmap_benches(c: &mut Criterion) {
         }
         g.finish();
     }
+    // 4) One 10,000-op batch (the jq whole-file mutation's worst case) and its undo.
+    {
+        let mut g = c.benchmark_group("editmap/batch10k");
+        g.sample_size(10);
+        g.measurement_time(Duration::from_secs(10));
+        let mut f = fixture(&path, users, Mode::Mmap, 0);
+        let ops = spread_replaces(f.users, jv_core::edit::ops::MAX_BATCH as u64, "kotegelt");
+        g.bench_function("edit_many", |b| {
+            b.iter_custom(|n| {
+                let mut t = Duration::ZERO;
+                for _ in 0..n {
+                    let s = std::time::Instant::now();
+                    black_box(f.src.edit_many(&f.skel, &f.cfg, &ops, "bench").unwrap());
+                    t += s.elapsed();
+                    f.src.undo().unwrap();
+                }
+                t
+            })
+        });
+        g.bench_function("undo", |b| {
+            b.iter_custom(|n| {
+                let mut t = Duration::ZERO;
+                for _ in 0..n {
+                    f.src.edit_many(&f.skel, &f.cfg, &ops, "bench").unwrap();
+                    let s = std::time::Instant::now();
+                    black_box(f.src.undo().unwrap());
+                    t += s.elapsed();
+                }
+                t
+            })
+        });
+        g.finish();
+    }
     let _ = std::fs::remove_file(&path);
 
-    // 4) Draft validation: synchronous time of the largest allowed (16 MiB) draft.
+    // 5) Draft validation: synchronous time of the largest allowed (16 MiB) draft.
     {
         let (draft, _) = gen_json(16 * MIB);
         let mut g = c.benchmark_group("editmap/validate");

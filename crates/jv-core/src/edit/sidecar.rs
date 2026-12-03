@@ -6,7 +6,7 @@
 //! from byte 8192: `[u32 len][u8 kind][payload][u32 crc32(kind ‖ payload)]`.
 
 use super::inplace::{Block, Intent};
-use super::map::{EditMap, RowSplice, Snapshot, Txn};
+use super::map::{EditMap, RowSplice, Snapshot, Splice, Txn};
 use super::patch::{ChildDelta, ContainerId, ExtraCheckpoint, OverlayContainer};
 use super::pieces::{Anchor, Buf, Piece};
 use super::shift::{ShiftPlan, Step};
@@ -19,20 +19,27 @@ use std::time::UNIX_EPOCH;
 
 pub const MAGIC: [u8; 8] = *b"JVEDIT\0\x1A";
 /// 2: the container id is the base container's start offset (E2). Version 1 (E1) stored the
-/// index, which would not survive the reindex after an in-place write.
-pub const VERSION: u16 = 2;
+/// index, which would not survive the reindex after an in-place write. 3: may contain `K_BATCH`
+/// records. A sidecar is written as version 2 until its first batch, so a journal without
+/// batches stays readable by older builds; both versions are read.
+pub const VERSION: u16 = 3;
+const VERSION_PLAIN: u16 = 2;
 const SLOT: usize = 4096;
 const RECORDS_AT: u64 = 2 * SLOT as u64;
 pub const SAMPLES: usize = 64;
 const SAMPLE_LEN: usize = 4096;
 /// Upper limit for one record (a 16 MiB draft + headroom).
 const MAX_RECORD: u32 = 64 * 1024 * 1024;
+/// New add-buffer bytes are journaled in records of at most this size.
+const ADD_CHUNK: usize = 32 * 1024 * 1024;
 
 const K_ADD: u8 = 1;
 const K_TXN: u8 = 2;
 const K_UNDO: u8 = 3;
 const K_REDO: u8 = 4;
 const K_SNAPSHOT: u8 = 5;
+/// A transaction of several splices (a batch; version 3).
+const K_BATCH: u8 = 6;
 const K_INTENT: u8 = 10;
 const K_SHIFT: u8 = 20;
 const K_STEP: u8 = 21;
@@ -162,11 +169,11 @@ pub struct Header {
 }
 
 impl Header {
-    fn encode(&self) -> Vec<u8> {
+    fn encode(&self, version: u16) -> Vec<u8> {
         let mut b = vec![0u8; SLOT];
         let mut w = W(Vec::with_capacity(SLOT));
         w.0.extend_from_slice(&MAGIC);
-        w.u16(VERSION);
+        w.u16(version);
         w.u16(self.flags);
         w.u32(0);
         w.u64(self.seq);
@@ -189,14 +196,16 @@ impl Header {
         b
     }
 
-    fn decode(b: &[u8]) -> Option<Self> {
+    /// The header of a slot and its version.
+    fn decode(b: &[u8]) -> Option<(Self, u16)> {
         let body = b.get(..SLOT - 4)?;
         let crc = u32::from_le_bytes(b.get(SLOT - 4..SLOT)?.try_into().ok()?);
         if crc32fast::hash(body) != crc || body.get(..8)? != MAGIC {
             return None;
         }
         let mut r = R { b: body, i: 8 };
-        if r.u16()? != VERSION {
+        let version = r.u16()?;
+        if !(VERSION_PLAIN..=VERSION).contains(&version) {
             return None;
         }
         let flags = r.u16()?;
@@ -215,18 +224,35 @@ impl Header {
         } else {
             Format::Json
         };
-        Some(Self {
-            seq,
-            flags,
-            format,
-            base: Fingerprint {
-                len,
-                mtime_ns,
-                volume,
-                file_id,
-                samples,
+        Some((
+            Self {
+                seq,
+                flags,
+                format,
+                base: Fingerprint {
+                    len,
+                    mtime_ns,
+                    volume,
+                    file_id,
+                    samples,
+                },
             },
-        })
+            version,
+        ))
+    }
+
+    /// The valid header of a sidecar's two slots (the higher `seq` wins), its version and slot.
+    fn best(data: &[u8]) -> Option<(Self, u16, usize)> {
+        let slot = |i: usize| {
+            data.get(i * SLOT..(i + 1) * SLOT)
+                .and_then(Self::decode)
+                .map(|(h, v)| (h, v, i))
+        };
+        match (slot(0), slot(1)) {
+            (Some(a), Some(b)) => Some(if b.0.seq > a.0.seq { b } else { a }),
+            (Some(h), None) | (None, Some(h)) => Some(h),
+            (None, None) => None,
+        }
     }
 }
 
@@ -364,11 +390,51 @@ impl W {
             self.u64(x);
         }
     }
+    fn splice(&mut self, s: &Splice) {
+        self.u64(s.at);
+        self.pieces(&s.removed);
+        self.pieces(&s.inserted);
+    }
+    fn rows(&mut self, r: &RowSplice) {
+        self.path(&r.parent);
+        self.u64(r.at);
+        self.u64(r.removed);
+        self.u64(r.inserted);
+        match &r.collapse {
+            Some(p) => {
+                self.u8(1);
+                self.path(p);
+            }
+            None => self.u8(0),
+        }
+    }
+    /// `K_TXN`: one splice, one row splice.
     fn txn(&mut self, t: &Txn) {
         self.u64(t.seq);
-        self.u64(t.at);
-        self.pieces(&t.removed);
-        self.pieces(&t.inserted);
+        if let Some(s) = t.splices.first() {
+            self.splice(s);
+        }
+        self.facts(t);
+        if let Some(r) = t.rows.first() {
+            self.rows(r);
+        }
+        self.bytes(t.label.as_bytes());
+    }
+    /// `K_BATCH`: the splices and row splices in the order of application.
+    fn batch(&mut self, t: &Txn) {
+        self.u64(t.seq);
+        self.u64(t.splices.len() as u64);
+        for s in &t.splices {
+            self.splice(s);
+        }
+        self.facts(t);
+        self.u64(t.rows.len() as u64);
+        for r in &t.rows {
+            self.rows(r);
+        }
+        self.bytes(t.label.as_bytes());
+    }
+    fn facts(&mut self, t: &Txn) {
         self.u64(t.reanchored.len() as u64);
         for (i, a, b) in &t.reanchored {
             self.u32(*i);
@@ -392,18 +458,6 @@ impl W {
         for o in &t.overlays {
             self.overlay(o);
         }
-        self.path(&t.rows.parent);
-        self.u64(t.rows.at);
-        self.u64(t.rows.removed);
-        self.u64(t.rows.inserted);
-        match &t.rows.collapse {
-            Some(p) => {
-                self.u8(1);
-                self.path(p);
-            }
-            None => self.u8(0),
-        }
-        self.bytes(t.label.as_bytes());
     }
 }
 
@@ -557,30 +611,47 @@ impl R<'_> {
     fn path(&mut self) -> Option<Vec<u64>> {
         self.vec(|r| r.u64())
     }
-    fn txn(&mut self) -> Option<Txn> {
+    fn splice(&mut self) -> Option<Splice> {
+        Some(Splice {
+            at: self.u64()?,
+            removed: self.vec(|r| r.piece())?,
+            inserted: self.vec(|r| r.piece())?,
+        })
+    }
+    fn rows(&mut self) -> Option<RowSplice> {
+        Some(RowSplice {
+            parent: self.path()?,
+            at: self.u64()?,
+            removed: self.u64()?,
+            inserted: self.u64()?,
+            collapse: match self.u8()? {
+                1 => Some(self.path()?),
+                _ => None,
+            },
+        })
+    }
+    /// `K_TXN` (`batch: false`) or `K_BATCH`.
+    fn txn(&mut self, batch: bool) -> Option<Txn> {
         let seq = self.u64()?;
-        let at = self.u64()?;
-        let removed = self.vec(|r| r.piece())?;
-        let inserted = self.vec(|r| r.piece())?;
+        let splices = if batch {
+            self.vec(|r| r.splice())?
+        } else {
+            vec![self.splice()?]
+        };
         let reanchored = self.vec(|r| Some((r.u32()?, r.delta()?, r.delta()?)))?;
         let extras_removed = self.vec(|r| Some((r.u32()?, r.extra()?)))?;
         let deltas = self.vec(|r| r.delta())?;
         let extras = self.vec(|r| r.extra())?;
         let overlays = self.vec(|r| r.overlay())?;
-        let parent = self.path()?;
-        let rat = self.u64()?;
-        let rremoved = self.u64()?;
-        let rinserted = self.u64()?;
-        let collapse = match self.u8()? {
-            1 => Some(self.path()?),
-            _ => None,
+        let rows = if batch {
+            self.vec(|r| r.rows())?
+        } else {
+            vec![self.rows()?]
         };
         let label = String::from_utf8(self.bytes()?).ok()?;
         Some(Txn {
             seq,
-            at,
-            removed,
-            inserted,
+            splices,
             reanchored,
             extras_removed,
             // Committed facts live only for the session: they don't exist on replay.
@@ -589,13 +660,7 @@ impl R<'_> {
             deltas,
             extras,
             overlays,
-            rows: RowSplice {
-                parent,
-                at: rat,
-                removed: rremoved,
-                inserted: rinserted,
-                collapse,
-            },
+            rows,
             label,
         })
     }
@@ -647,7 +712,8 @@ fn decode_record(kind: u8, p: &[u8]) -> Option<Record> {
             off: r.u64()?,
             bytes: r.bytes()?,
         },
-        K_TXN => Record::Txn(Box::new(r.txn()?)),
+        K_TXN => Record::Txn(Box::new(r.txn(false)?)),
+        K_BATCH => Record::Txn(Box::new(r.txn(true)?)),
         K_UNDO => Record::Undo(r.u64()?),
         K_REDO => Record::Redo(r.u64()?),
         K_SNAPSHOT => Record::Snapshot(Box::new(r.snapshot()?)),
@@ -664,6 +730,8 @@ fn decode_record(kind: u8, p: &[u8]) -> Option<Record> {
 #[derive(Debug)]
 pub struct Loaded {
     pub header: Header,
+    /// 2, or 3 if it may contain `K_BATCH` records.
+    pub version: u16,
     pub records: Vec<Record>,
     /// End (byte offset) of each record; on partial replay we truncate here.
     pub ends: Vec<u64>,
@@ -677,17 +745,8 @@ pub fn read(path: &Path) -> io::Result<Option<Loaded>> {
     let mut f = File::open(path)?;
     let mut data = Vec::new();
     f.read_to_end(&mut data)?;
-    let slot = |i: usize| data.get(i * SLOT..(i + 1) * SLOT).and_then(Header::decode);
-    let header = match (slot(0), slot(1)) {
-        (Some(a), Some(b)) => {
-            if b.seq > a.seq {
-                b
-            } else {
-                a
-            }
-        }
-        (Some(h), None) | (None, Some(h)) => h,
-        (None, None) => return Ok(None),
+    let Some((header, version, _)) = Header::best(&data) else {
+        return Ok(None);
     };
     let mut records = Vec::new();
     let mut ends = Vec::new();
@@ -725,6 +784,7 @@ pub fn read(path: &Path) -> io::Result<Option<Loaded>> {
     }
     Ok(Some(Loaded {
         header,
+        version,
         records,
         ends,
         valid_end: i.min(data.len()).max(RECORDS_AT as usize) as u64,
@@ -794,6 +854,8 @@ pub struct SidecarWriter {
     path: PathBuf,
     /// This many add-buffer bytes are already in the journal.
     add_logged: u64,
+    /// Version in the header (`VERSION_PLAIN` until the first batch).
+    version: u16,
 }
 
 impl SidecarWriter {
@@ -808,7 +870,7 @@ impl SidecarWriter {
             .create(true)
             .truncate(true)
             .open(path)?;
-        file.write_all(&header.encode())?;
+        file.write_all(&header.encode(VERSION_PLAIN))?;
         file.write_all(&[0u8; SLOT])?;
         file.sync_all()?;
         sync_dir(path);
@@ -816,19 +878,50 @@ impl SidecarWriter {
             file,
             path: path.to_path_buf(),
             add_logged: 0,
+            version: VERSION_PLAIN,
         })
     }
 
     /// Continue an existing sidecar after the last intact record (the corrupt tail is cut off).
     pub fn resume(path: &Path, valid_end: u64, add_logged: u64) -> io::Result<Self> {
         let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+        let version = Self::header_of(&mut file)?.map_or(VERSION_PLAIN, |h| h.1);
         file.set_len(valid_end)?;
         file.seek(SeekFrom::Start(valid_end))?;
         Ok(Self {
             file,
             path: path.to_path_buf(),
             add_logged,
+            version,
         })
+    }
+
+    /// The valid header of the file and its version (the position is left at the slots' end).
+    fn header_of(file: &mut File) -> io::Result<Option<(Header, u16, usize)>> {
+        let mut slots = Vec::with_capacity(2 * SLOT);
+        file.seek(SeekFrom::Start(0))?;
+        (&mut *file).take(2 * SLOT as u64).read_to_end(&mut slots)?;
+        Ok(Header::best(&slots))
+    }
+
+    /// Version 3 in the header before the first `K_BATCH` record (new slot, flushed): an older
+    /// build then refuses the journal instead of cutting it at the unknown record.
+    fn allow_batches(&mut self) -> io::Result<()> {
+        if self.version >= VERSION {
+            return Ok(());
+        }
+        let end = self.file.stream_position()?;
+        let header = Self::header_of(&mut self.file)?;
+        self.file.seek(SeekFrom::Start(end))?;
+        let Some((mut h, _, _)) = header else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the sidecar header is unreadable",
+            ));
+        };
+        h.seq += 1;
+        self.version = VERSION;
+        self.update_header(&h)
     }
 
     pub fn path(&self) -> &Path {
@@ -839,22 +932,31 @@ impl SidecarWriter {
         self.file.write_all(&encode_record(kind, payload))
     }
 
-    /// The not-yet-journaled part of the add buffer + the transaction. Survives a process crash
-    /// (OS cache); [`Self::sync`] (Ctrl+S) protects against power loss.
+    /// The not-yet-journaled part of the add buffer (in records of at most 32 MiB) + the
+    /// transaction (`K_TXN`, or `K_BATCH` for several splices). Survives a process crash (OS
+    /// cache); [`Self::sync`] (Ctrl+S) protects against power loss.
     pub fn log_txn(&mut self, add: &[u8], t: &Txn) -> io::Result<()> {
+        if t.is_batch() {
+            self.allow_batches()?;
+        }
         let from = usize::try_from(self.add_logged).unwrap_or(usize::MAX);
-        if let Some(new) = add.get(from..)
-            && !new.is_empty()
-        {
-            let mut w = W(Vec::with_capacity(new.len() + 16));
-            w.u64(self.add_logged);
-            w.bytes(new);
-            self.put(K_ADD, &w.0)?;
-            self.add_logged = add.len() as u64;
+        if let Some(new) = add.get(from..) {
+            for chunk in new.chunks(ADD_CHUNK) {
+                let mut w = W(Vec::with_capacity(chunk.len() + 16));
+                w.u64(self.add_logged);
+                w.bytes(chunk);
+                self.put(K_ADD, &w.0)?;
+                self.add_logged += chunk.len() as u64;
+            }
         }
         let mut w = W(Vec::new());
-        w.txn(t);
-        self.put(K_TXN, &w.0)
+        if t.is_batch() {
+            w.batch(t);
+            self.put(K_BATCH, &w.0)
+        } else {
+            w.txn(t);
+            self.put(K_TXN, &w.0)
+        }
     }
 
     pub fn log_undo(&mut self, seq: u64) -> io::Result<()> {
@@ -907,9 +1009,14 @@ impl SidecarWriter {
     /// New header into the OTHER slot (the old one stays intact until the new one is durable).
     pub fn update_header(&mut self, header: &Header) -> io::Result<()> {
         let end = self.file.stream_position()?;
-        let slot = (header.seq % 2) * SLOT as u64;
+        // The slot NOT holding the current header (`create` writes slot A whatever the seq).
+        let slot = match Self::header_of(&mut self.file)? {
+            Some((_, _, 0)) => 1,
+            Some(_) => 0,
+            None => header.seq % 2,
+        } * SLOT as u64;
         self.file.seek(SeekFrom::Start(slot))?;
-        self.file.write_all(&header.encode())?;
+        self.file.write_all(&header.encode(self.version))?;
         self.file.sync_data()?;
         self.file.seek(SeekFrom::Start(end))?;
         Ok(())
@@ -923,11 +1030,13 @@ impl SidecarWriter {
         tmp.push(".tmp");
         let tmp = PathBuf::from(tmp);
         let mut w = Self::create(&tmp, header)?;
-        if !add.is_empty() {
-            let mut a = W(Vec::with_capacity(add.len() + 16));
-            a.u64(0);
-            a.bytes(add);
+        let mut off = 0u64;
+        for chunk in add.chunks(ADD_CHUNK) {
+            let mut a = W(Vec::with_capacity(chunk.len() + 16));
+            a.u64(off);
+            a.bytes(chunk);
             w.put(K_ADD, &a.0)?;
+            off += chunk.len() as u64;
         }
         let mut s = W(Vec::new());
         s.snapshot(snap);

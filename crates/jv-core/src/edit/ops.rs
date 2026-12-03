@@ -4,7 +4,7 @@
 //! checkpoints stay valid. Drafts go through the strict [`super::validate`]; numbers and strings
 //! are kept byte-for-byte.
 
-use super::map::{Facts, RowSplice};
+use super::map::{Facts, RowSplice, Step};
 use super::patch::{ContainerId, OverlayContainer};
 use super::validate::{VKind, encode_key, flatten_newlines, validate_value};
 use super::view::EditedSource;
@@ -14,6 +14,7 @@ use crate::index::{OPEN_END, Skeleton, index_slice};
 use crate::nav::{ChildInfo, Doc, NodeRef};
 use crate::text::decode_string;
 use crate::window::Kind;
+use std::collections::HashMap;
 
 /// Upper limit for a draft (ARCHITECTURE.md §10.6).
 pub const MAX_DRAFT: usize = 16 * 1024 * 1024;
@@ -56,17 +57,90 @@ pub struct Outcome {
     pub select: Vec<u64>,
 }
 
+/// Result of a batch ([`EditedSource::edit_many`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchOutcome {
+    pub seq: u64,
+    pub label: String,
+    /// Distinct warnings of the edits (e.g. duplicate keys not checked).
+    pub warnings: Vec<String>,
+    /// Row-model adjustments in the order of application.
+    pub rows: Vec<RowSplice>,
+}
+
+/// Upper limit of the edits in one batch (one undo step).
+pub const MAX_BATCH: usize = 10_000;
+/// Upper limit of the new bytes of one batch.
+pub const MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
+
 struct Plan {
     at: u64,
     remove: u64,
     insert: Vec<u8>,
+    /// In coordinates right after this plan's own splice.
     facts: Facts,
+    /// Index (into `facts.extras`) of the checkpoint on the NEXT sibling (Replace / Rename): in a
+    /// batch it is dropped or moved if that sibling is deleted.
+    next_extra: Option<usize>,
     rows: RowSplice,
     label: String,
     warning: Option<String>,
-    /// Region to promote AFTER the splice: (logical start, length).
-    promote: Option<(u64, u64)>,
+    /// Small (non-big) ancestors, from the parent up: (value start, old length), before the
+    /// splice. Promoted after the splice if they reach `T`.
+    smalls: Vec<(u64, u64)>,
+    /// A ≥ `T` container value inserted by this plan: (start, length) after its own splice.
+    big_value: Option<(u64, u64)>,
+    /// Parent path and the key this plan adds to it (Insert / Rename into an object).
+    parent: Vec<u64>,
+    claim: Option<String>,
+    is_delete: bool,
     select: Vec<u64>,
+}
+
+/// What a plan must know about the rest of its batch.
+#[derive(Default)]
+struct BatchCtx {
+    /// Deleted ordinals per parent path, sorted.
+    deleted: HashMap<Vec<u64>, Vec<u64>>,
+}
+
+impl BatchCtx {
+    fn new(ops: &[Op]) -> Self {
+        let mut deleted: HashMap<Vec<u64>, Vec<u64>> = HashMap::new();
+        for op in ops {
+            if let Op::Delete { path } = op
+                && let Some((&k, parent)) = path.split_last()
+            {
+                deleted.entry(parent.to_vec()).or_default().push(k);
+            }
+        }
+        for v in deleted.values_mut() {
+            v.sort_unstable();
+            v.dedup();
+        }
+        Self { deleted }
+    }
+
+    /// Whether every child after `k` (of `count`) is deleted by the batch: then the k-th child is
+    /// the last one when its own delete runs (the batch applies back to front).
+    fn rest_deleted(&self, parent: &[u64], k: u64, count: u64) -> bool {
+        let Some(v) = self.deleted.get(parent) else {
+            return k + 1 >= count;
+        };
+        let lo = v.partition_point(|&x| x <= k);
+        let hi = v.partition_point(|&x| x < count).max(lo);
+        (hi - lo) as u64 == count.saturating_sub(k + 1)
+    }
+
+    /// Whether the batch deletes every child of a non-empty container.
+    fn deletes_all(&self, parent: &[u64], count: u64) -> bool {
+        count > 0
+            && self
+                .deleted
+                .get(parent)
+                .is_some_and(|v| v.first() == Some(&0))
+            && self.rest_deleted(parent, 0, count)
+    }
 }
 
 type D<'a> = Doc<'a, EditedSource>;
@@ -263,7 +337,7 @@ fn label(doc: &D<'_>, path: &[u64], what: &str) -> String {
     }
 }
 
-fn plan(doc: &D<'_>, op: &Op, t: u64) -> Result<Plan, String> {
+fn plan(doc: &D<'_>, op: &Op, t: u64, ctx: &BatchCtx) -> Result<Plan, String> {
     let ndjson = doc.ix.format() == Format::Ndjson;
     match op {
         Op::Replace { path, value } => {
@@ -275,6 +349,7 @@ fn plan(doc: &D<'_>, op: &Op, t: u64) -> Result<Plan, String> {
             ensure_indexed(doc, end)?;
             let delta = text.len() as i64 - (end - c.value) as i64;
             let mut facts = Facts::default();
+            let mut next_extra = None;
             if let Some(id) = p.id {
                 // For an object member the key (and with it the child checkpoint) survives; an
                 // extra is only needed for an array element / NDJSON line, where the child starts
@@ -283,16 +358,26 @@ fn plan(doc: &D<'_>, op: &Op, t: u64) -> Result<Plan, String> {
                 if c.key.is_none() {
                     facts.extras.push((id, c.start, k));
                 }
-                if let Some(n) = doc.child(p.node, k + 1) {
+                if !ctx.rest_deleted(parent_path, k, p.count)
+                    && let Some(n) = doc.child(p.node, k + 1)
+                {
+                    next_extra = Some(facts.extras.len());
                     facts.extras.push((id, shift(n.start, delta), k + 1));
                 }
             }
-            let promote = promote_region(t, &p, delta, (c.value, text.len() as u64, kind));
+            let big_value = (kind.is_container() && text.len() as u64 >= t)
+                .then_some((c.value, text.len() as u64));
             Ok(Plan {
                 at: c.value,
                 remove: end - c.value,
                 insert: text.into_bytes(),
                 facts,
+                next_extra,
+                smalls: p.smalls.clone(),
+                big_value,
+                parent: p.path.clone(),
+                claim: None,
+                is_delete: false,
                 rows: RowSplice {
                     parent: p.path.clone(),
                     at: k,
@@ -302,7 +387,6 @@ fn plan(doc: &D<'_>, op: &Op, t: u64) -> Result<Plan, String> {
                 },
                 label: label(doc, path, "rewritten"),
                 warning: None,
-                promote,
                 select: path.clone(),
             })
         }
@@ -320,18 +404,27 @@ fn plan(doc: &D<'_>, op: &Op, t: u64) -> Result<Plan, String> {
             let text = encode_key(key);
             let delta = text.len() as i64 - (kend - kpos) as i64;
             let mut facts = Facts::default();
+            let mut next_extra = None;
             if let Some(id) = p.id {
                 facts.extras.push((id, kpos, k));
-                if let Some(n) = doc.child(p.node, k + 1) {
+                if !ctx.rest_deleted(parent_path, k, p.count)
+                    && let Some(n) = doc.child(p.node, k + 1)
+                {
+                    next_extra = Some(facts.extras.len());
                     facts.extras.push((id, shift(n.start, delta), k + 1));
                 }
             }
-            let promote = promote_region(t, &p, delta, (0, 0, VKind::Null));
             Ok(Plan {
                 at: kpos,
                 remove: kend - kpos,
                 insert: text.into_bytes(),
                 facts,
+                next_extra,
+                smalls: p.smalls.clone(),
+                big_value: None,
+                parent: p.path.clone(),
+                claim: Some(key.clone()),
+                is_delete: false,
                 rows: RowSplice {
                     parent: p.path.clone(),
                     at: k,
@@ -339,7 +432,6 @@ fn plan(doc: &D<'_>, op: &Op, t: u64) -> Result<Plan, String> {
                 },
                 label: label(doc, path, "key renamed"),
                 warning,
-                promote,
                 select: path.clone(),
             })
         }
@@ -423,13 +515,18 @@ fn plan(doc: &D<'_>, op: &Op, t: u64) -> Result<Plan, String> {
                     .ok_or("last child not found")?;
                 let e = doc.value_end(&last);
                 ensure_indexed(doc, e)?;
-                let mut ins = vec![b','];
-                ins.extend_from_slice(&ws_before(doc, last.start));
+                let mut ins = Vec::new();
+                // A batch deleting every child leaves only the whitespace before the first one:
+                // the new child follows it without a separator, as it would one by one (appended
+                // first, then the others deleted with the comma after them).
+                if !ctx.deletes_all(parent, p.count) {
+                    ins.push(b',');
+                    ins.extend_from_slice(&ws_before(doc, last.start));
+                }
                 let pos = e + ins.len() as u64;
                 ins.extend_from_slice(&item);
                 (e, ins, pos)
             };
-            let delta = insert.len() as i64;
             let mut facts = Facts::default();
             if let Some(id) = p.id {
                 facts.deltas.push((id, child_pos, false, 1));
@@ -441,7 +538,8 @@ fn plan(doc: &D<'_>, op: &Op, t: u64) -> Result<Plan, String> {
                 }
             }
             let value_pos = child_pos + key_part.len() as u64;
-            let promote = promote_region(t, &p, delta, (value_pos, text.len() as u64, kind));
+            let big_value = (kind.is_container() && text.len() as u64 >= t)
+                .then_some((value_pos, text.len() as u64));
             let mut sel = parent.clone();
             sel.push(k);
             Ok(Plan {
@@ -449,6 +547,12 @@ fn plan(doc: &D<'_>, op: &Op, t: u64) -> Result<Plan, String> {
                 remove: 0,
                 insert,
                 facts,
+                next_extra: None,
+                smalls: p.smalls.clone(),
+                big_value,
+                parent: p.path.clone(),
+                claim: key.clone().filter(|_| p.is_obj),
+                is_delete: false,
                 rows: RowSplice {
                     parent: p.path.clone(),
                     at: k,
@@ -458,7 +562,6 @@ fn plan(doc: &D<'_>, op: &Op, t: u64) -> Result<Plan, String> {
                 },
                 label: format!("{} inserted", label_child(doc, parent, k)),
                 warning,
-                promote,
                 select: sel,
             })
         }
@@ -473,6 +576,13 @@ fn plan(doc: &D<'_>, op: &Op, t: u64) -> Result<Plan, String> {
             }
             let c = doc.child(p.node, k).ok_or("target not found")?;
             let lbl = label(doc, path, "deleted");
+            // In a batch every later sibling may be deleted too: then this child is the last one
+            // when its own delete runs (back to front), and it takes the comma before it.
+            let count = if ctx.rest_deleted(parent_path, k, p.count) {
+                k + 1
+            } else {
+                p.count
+            };
             let (a, b) = if p.is_root {
                 let e = doc.value_end(&c);
                 let tail = doc.src.read_range(e, e + 4096);
@@ -485,9 +595,9 @@ fn plan(doc: &D<'_>, op: &Op, t: u64) -> Result<Plan, String> {
                 // with the line; otherwise a later delete / append would leave a whitespace-only
                 // line behind.
                 (line_start(doc, c.start), e + nl.unwrap_or(0))
-            } else if p.count == 1 {
+            } else if count == 1 {
                 (c.start, doc.value_end(&c))
-            } else if k + 1 < p.count {
+            } else if k + 1 < count {
                 let n = doc.child(p.node, k + 1).ok_or("next sibling not found")?;
                 (c.start, n.start)
             } else {
@@ -497,15 +607,13 @@ fn plan(doc: &D<'_>, op: &Op, t: u64) -> Result<Plan, String> {
                 (doc.value_end(&prev), doc.value_end(&c))
             };
             ensure_indexed(doc, b)?;
-            let delta = -((b - a) as i64);
             let mut facts = Facts::default();
             if let Some(id) = p.id {
                 facts.deltas.push((id, a, true, -1));
-                if k + 1 < p.count {
+                if k + 1 < count {
                     facts.extras.push((id, a, k));
                 }
             }
-            let promote = promote_region(t, &p, delta, (0, 0, VKind::Null));
             let mut sel = parent_path.to_vec();
             if p.count > 1 {
                 sel.push(k.min(p.count - 2));
@@ -515,6 +623,12 @@ fn plan(doc: &D<'_>, op: &Op, t: u64) -> Result<Plan, String> {
                 remove: b - a,
                 insert: Vec::new(),
                 facts,
+                next_extra: None,
+                smalls: p.smalls.clone(),
+                big_value: None,
+                parent: p.path.clone(),
+                claim: None,
+                is_delete: true,
                 rows: RowSplice {
                     parent: p.path.clone(),
                     at: k,
@@ -524,7 +638,6 @@ fn plan(doc: &D<'_>, op: &Op, t: u64) -> Result<Plan, String> {
                 },
                 label: lbl,
                 warning: None,
-                promote,
                 select: sel,
             })
         }
@@ -550,22 +663,107 @@ fn split(path: &[u64]) -> Result<(&[u64], u64), String> {
     }
 }
 
-/// The region to promote (after the splice): the outermost small ancestor that became ≥ T, or
-/// the inserted big container value itself (ARCHITECTURE.md §10.2).
-fn promote_region(
-    t: u64,
-    p: &Parent,
-    delta: i64,
-    (value_pos, value_len, kind): (u64, u64, VKind),
-) -> Option<(u64, u64)> {
-    let mut best = None;
-    for &(start, span) in &p.smalls {
-        let new = shift(span, delta);
-        if new >= t {
-            best = Some((start, new));
+/// The splices of a transaction in ascending order: maps positions to the coordinates after ALL
+/// of them (ARCHITECTURE.md §10.7).
+struct Layout {
+    at: Vec<u64>,
+    end: Vec<u64>,
+    ins: Vec<u64>,
+    delta: Vec<i64>,
+    /// `prefix[i]` = Σ `delta[..i]`.
+    prefix: Vec<i64>,
+}
+
+/// A mapped position: the final one, or the index of the splice that removes it.
+enum Mapped {
+    At(u64),
+    Dead(usize),
+}
+
+impl Layout {
+    fn new<'a>(plans: impl Iterator<Item = &'a Plan>) -> Self {
+        let mut l = Self {
+            at: Vec::new(),
+            end: Vec::new(),
+            ins: Vec::new(),
+            delta: Vec::new(),
+            prefix: vec![0],
+        };
+        let mut acc = 0i64;
+        for p in plans {
+            let ins = p.insert.len() as u64;
+            let d = ins as i64 - p.remove as i64;
+            l.at.push(p.at);
+            l.end.push(p.at + p.remove);
+            l.ins.push(ins);
+            l.delta.push(d);
+            acc += d;
+            l.prefix.push(acc);
+        }
+        l
+    }
+
+    fn get<T: Copy + Default>(v: &[T], i: usize) -> T {
+        v.get(i).copied().unwrap_or_default()
+    }
+
+    /// Final length of the document of pre-transaction length `len`.
+    fn final_len(&self, len: u64) -> u64 {
+        shift(len, self.prefix.last().copied().unwrap_or(0))
+    }
+
+    /// A pre-transaction position `q` → final. A splice starting at `q` (an insertion there too)
+    /// comes after it: `q` maps to its first new byte, as a child start should. `own` (a splice
+    /// whose insertion lies before `q`) is never treated so; it is not "removing" either.
+    fn map(&self, q: u64, own: Option<usize>) -> Mapped {
+        let j = self.end.partition_point(|&e| e <= q);
+        if let Some(&a) = self.at.get(j)
+            && a < q
+            && Some(j) != own
+        {
+            return Mapped::Dead(j);
+        }
+        let mut s = Self::get(&self.prefix, j);
+        let mut t = j;
+        while t > 0 && Self::get(&self.end, t - 1) == q {
+            t -= 1;
+            if Self::get(&self.at, t) == q && Some(t) != own {
+                s -= Self::get(&self.delta, t);
+            }
+        }
+        Mapped::At(shift(q, s))
+    }
+
+    /// The pre-transaction BYTE at `q` (it survives) → its final position: after any insertion at
+    /// `q`, unlike a child start ([`Self::map`]).
+    fn map_byte(&self, q: u64) -> Option<u64> {
+        let j = self.end.partition_point(|&e| e <= q);
+        match self.at.get(j) {
+            Some(&a) if a <= q => None,
+            _ => Some(shift(q, Self::get(&self.prefix, j))),
         }
     }
-    best.or_else(|| (kind.is_container() && value_len >= t).then_some((value_pos, value_len)))
+
+    /// A position in splice `i`'s own coordinates (right after it alone) → final.
+    fn map_own(&self, i: usize, p: u64) -> Mapped {
+        let (a, n) = (Self::get(&self.at, i), Self::get(&self.ins, i));
+        if p >= a && p < a + n {
+            return Mapped::At(shift(a, Self::get(&self.prefix, i)) + (p - a));
+        }
+        if p < a {
+            return self.map(p, Some(i));
+        }
+        self.map(shift(p, -Self::get(&self.delta, i)), Some(i))
+    }
+
+    /// Net byte change of the splices inside the container value `[start, start + len)`: strictly
+    /// after its opening bracket and before its end (an insertion AT `start` or at `start + len`
+    /// lies outside, before / after the value).
+    fn delta_within(&self, start: u64, len: u64) -> i64 {
+        let lo = self.at.partition_point(|&a| a <= start);
+        let hi = self.end.partition_point(|&e| e < start + len).max(lo);
+        Self::get(&self.prefix, hi) - Self::get(&self.prefix, lo)
+    }
 }
 
 impl EditedSource {
@@ -573,33 +771,207 @@ impl EditedSource {
     pub fn edit(&mut self, skel: &Skeleton, cfg: &IndexConfig, op: &Op) -> Result<Outcome, String> {
         let plan = {
             let doc = Doc::with_index(&*self, self.index(skel), cfg);
-            plan(&doc, op, cfg.big_threshold)?
+            plan(&doc, op, cfg.big_threshold, &BatchCtx::default())?
         };
-        let piece = self.map.push_add(&plan.insert);
-        let insert = if piece.len > 0 {
-            vec![piece]
-        } else {
-            Vec::new()
-        };
-        let seq = self.map.commit(
-            plan.at,
-            plan.remove,
-            insert,
-            &plan.facts,
-            plan.rows.clone(),
+        let out = (
             plan.label.clone(),
+            plan.warning.clone(),
+            plan.rows.clone(),
+            plan.select.clone(),
         );
-        if let Some((start, len)) = plan.promote {
-            let overlays = self.build_overlays(start, len, cfg);
-            self.map.attach_overlays(overlays);
-        }
+        let (seq, _) = self.apply_plans(vec![plan], out.0.clone(), cfg)?;
         Ok(Outcome {
             seq,
-            label: plan.label,
-            warning: plan.warning,
-            rows: plan.rows,
-            select: plan.select,
+            label: out.0,
+            warning: out.1,
+            rows: out.2,
+            select: out.3,
         })
+    }
+
+    /// Several edits as ONE transaction (one undo step), e.g. the leaf edits of a whole-file `jq`
+    /// mutation. Every edit is planned on the document as it is now; they must not overlap (an
+    /// edit inside a replaced / deleted value, two edits at one point and two keys added to one
+    /// object twice are refused). The result equals applying them one by one back to front:
+    /// deleting every child from some ordinal on takes the comma before each, as the last child
+    /// would. At most [`MAX_BATCH`] edits and [`MAX_BATCH_BYTES`] new bytes. On error nothing
+    /// changes.
+    pub fn edit_many(
+        &mut self,
+        skel: &Skeleton,
+        cfg: &IndexConfig,
+        ops: &[Op],
+        label: &str,
+    ) -> Result<BatchOutcome, String> {
+        if ops.is_empty() {
+            return Err("no edits".into());
+        }
+        if ops.len() > MAX_BATCH {
+            return Err(format!(
+                "too many edits in one batch ({} > {MAX_BATCH})",
+                ops.len()
+            ));
+        }
+        let ctx = BatchCtx::new(ops);
+        let plans = {
+            let doc = Doc::with_index(&*self, self.index(skel), cfg);
+            ops.iter()
+                .enumerate()
+                .map(|(i, op)| {
+                    plan(&doc, op, cfg.big_threshold, &ctx)
+                        .map_err(|e| format!("edit {}: {e}", i + 1))
+                })
+                .collect::<Result<Vec<Plan>, String>>()?
+        };
+        let mut warnings: Vec<String> = Vec::new();
+        for w in plans.iter().filter_map(|p| p.warning.clone()) {
+            if !warnings.contains(&w) {
+                warnings.push(w);
+            }
+        }
+        let (seq, rows) = self.apply_plans(plans, label.to_owned(), cfg)?;
+        Ok(BatchOutcome {
+            seq,
+            label: label.to_owned(),
+            warnings,
+            rows,
+        })
+    }
+
+    /// Checks, splices and records planned edits as one transaction. Returns its sequence number
+    /// and the row splices in the order of application.
+    fn apply_plans(
+        &mut self,
+        plans: Vec<Plan>,
+        label: String,
+        cfg: &IndexConfig,
+    ) -> Result<(u64, Vec<RowSplice>), String> {
+        let mut plans: Vec<(usize, Plan)> = plans.into_iter().enumerate().collect();
+        plans.sort_by_key(|(_, p)| p.at);
+        for w in plans.windows(2) {
+            if let [(i, lo), (j, hi)] = w
+                && (lo.at + lo.remove > hi.at || lo.at == hi.at)
+            {
+                let (a, b) = ((*i).min(*j) + 1, (*i).max(*j) + 1);
+                return Err(format!(
+                    "edits {a} and {b} overlap (one is inside the other's value, or both are at \
+                     the same place)"
+                ));
+            }
+        }
+        let mut claims: HashMap<(&[u64], &str), usize> = HashMap::new();
+        for (i, p) in &plans {
+            if let Some(k) = &p.claim
+                && let Some(j) = claims.insert((p.parent.as_slice(), k.as_str()), *i)
+            {
+                return Err(format!(
+                    "edits {} and {} add the key {k:?} to the same object",
+                    j.min(*i) + 1,
+                    j.max(*i) + 1
+                ));
+            }
+        }
+        let new_bytes: usize = plans.iter().map(|(_, p)| p.insert.len()).sum();
+        if new_bytes > MAX_BATCH_BYTES {
+            return Err(format!(
+                "the edits add too much text ({} MiB > {} MiB)",
+                new_bytes >> 20,
+                MAX_BATCH_BYTES >> 20
+            ));
+        }
+        let lay = Layout::new(plans.iter().map(|(_, p)| p));
+        let final_len = lay.final_len(self.len());
+        // Facts in final coordinates. An extra checkpoint's ordinal also gets the child-count
+        // deltas of the LOWER splices in its container (they come after it back to front).
+        let mut lower: HashMap<ContainerId, i64> = HashMap::new();
+        let mut per: Vec<Facts> = Vec::with_capacity(plans.len());
+        for (i, (_, p)) in plans.iter().enumerate() {
+            let mut f = Facts::default();
+            for &(c, pos, incl, d) in &p.facts.deltas {
+                match lay.map_own(i, pos) {
+                    Mapped::At(x) => f.deltas.push((c, x, incl, d)),
+                    Mapped::Dead(_) => {
+                        return Err("internal error: a child delta was removed".into());
+                    }
+                }
+            }
+            for (n, &(c, pos, ord)) in p.facts.extras.iter().enumerate() {
+                let at = match lay.map_own(i, pos) {
+                    Mapped::At(x) => Some(x),
+                    // The next sibling's start inside a deleted sibling (an NDJSON line with
+                    // leading whitespace): the next surviving one starts where that delete ends.
+                    Mapped::Dead(j) if p.next_extra == Some(n) => plans
+                        .get(j)
+                        .filter(|(_, d)| d.is_delete && d.parent == p.parent)
+                        .and_then(|(_, d)| match lay.map(d.at + d.remove, Some(i)) {
+                            Mapped::At(x) => Some(x),
+                            Mapped::Dead(_) => None,
+                        }),
+                    Mapped::Dead(_) => None,
+                };
+                if let Some(x) = at.filter(|&x| x < final_len) {
+                    let base = i64::try_from(ord).unwrap_or(i64::MAX)
+                        + lower.get(&c).copied().unwrap_or(0);
+                    f.extras.push((c, x, u64::try_from(base).unwrap_or(0)));
+                }
+            }
+            for &(c, _, _, d) in &p.facts.deltas {
+                *lower.entry(c).or_default() += d;
+            }
+            per.push(f);
+        }
+        // Promotion: small ancestors that reach T, and big inserted values; the outermost wins.
+        let t = cfg.big_threshold;
+        let mut regions: Vec<(u64, u64)> = Vec::new();
+        for (i, (_, p)) in plans.iter().enumerate() {
+            for &(start, len) in &p.smalls {
+                let new = shift(len, lay.delta_within(start, len));
+                if new >= t
+                    && let Some(s) = lay.map_byte(start)
+                {
+                    regions.push((s, new));
+                }
+            }
+            if let Some((v, n)) = p.big_value
+                && let Mapped::At(s) = lay.map_own(i, v)
+            {
+                regions.push((s, n));
+            }
+        }
+        regions.sort_unstable();
+        let mut outer: Vec<(u64, u64)> = Vec::new();
+        for r in regions {
+            match outer.last() {
+                Some(&(s, n)) if r.0 < s + n => {}
+                _ => outer.push(r),
+            }
+        }
+        // Back to front, as the one-by-one equivalent would: add-buffer order, facts, rows.
+        let mut steps = Vec::with_capacity(plans.len());
+        let mut facts = Facts::default();
+        let mut rows = Vec::with_capacity(plans.len());
+        for ((_, p), f) in plans.into_iter().zip(per).rev() {
+            let piece = self.map.push_add(&p.insert);
+            steps.push(Step {
+                at: p.at,
+                remove: p.remove,
+                insert: if piece.len > 0 {
+                    vec![piece]
+                } else {
+                    Vec::new()
+                },
+            });
+            facts.deltas.extend(f.deltas);
+            facts.extras.extend(f.extras);
+            rows.push(p.rows);
+        }
+        let seq = self.map.commit_batch(steps, &facts, rows.clone(), label);
+        let overlays: Vec<OverlayContainer> = outer
+            .into_iter()
+            .flat_map(|(s, n)| self.build_overlays(s, n, cfg))
+            .collect();
+        self.map.attach_overlays(overlays);
+        Ok((seq, rows))
     }
 
     /// Mini-index of a logical region (a single container value): overlay containers with anchors.
@@ -629,13 +1001,14 @@ impl EditedSource {
             .collect()
     }
 
-    /// Undo: the inverse of the undone transaction's row splice (applied by the caller).
-    pub fn undo(&mut self) -> Option<RowSplice> {
+    /// Undo: the inverses of the undone transaction's row splices, in the order to apply them
+    /// (by the caller).
+    pub fn undo(&mut self) -> Option<Vec<RowSplice>> {
         let t = self.map.undo()?;
-        Some(inverse(&t.rows))
+        Some(t.rows.iter().rev().map(inverse).collect())
     }
 
-    pub fn redo(&mut self) -> Option<RowSplice> {
+    pub fn redo(&mut self) -> Option<Vec<RowSplice>> {
         self.map.redo().map(|t| t.rows.clone())
     }
 }

@@ -6,7 +6,8 @@ type is needed only for mutations, and there it works.
 
 Status: F0–F3 of §9 are implemented (worker process and limits, node queries, parallel stream
 mode with prefilter and export, node replacement as one `Op::Replace` and the streamed
-transformed export); the design as built is `docs/ARCHITECTURE.md` §16. F4 is not started. The
+transformed export); the design as built is `docs/ARCHITECTURE.md` §16. Of F4, the batched `Txn`
+(F4-1) is in (`EditedSource::edit_many`, `docs/ARCHITECTURE.md` §10.7); the jq side is not. The
 study below is kept as written; editing background: `docs/EDITING-RESEARCH.md`.
 
 ## 1. Scope and method

@@ -419,7 +419,7 @@ physical `Source` stay in original coordinates; the logical document is assemble
 |---|---|
 | `pieces.rs` | `PieceTable`: Orig / Add pieces, prefix sums of logical starts; `Anchor` (`Orig(o)`, `Add(o)`, `End`) ↔ logical offset by binary search; `logical_floor_orig` for removed bytes. Adjacent pieces merge, so a full undo is the identity byte for byte |
 | `patch.rs` | `StructPatch`: child-count deltas, extra checkpoints, overlay containers, commit epochs; `resolve()` after every change, O(E log P) |
-| `map.rs` | `EditMap` + `Txn`: a transaction stores the splice **and** its structural facts, so redo and replay recompute nothing; `materialize` folds committed sections into the base |
+| `map.rs` | `EditMap` + `Txn`: a transaction stores its splices (one, or a batch, §10.7) **and** their structural facts, so redo and replay recompute nothing; `materialize` folds committed sections into the base |
 | `view.rs` | `IndexView` (containers, checkpoints, `big_at` in logical coordinates; `BigLookup` for the parser), `EditedSource` (logical `ByteSource`). Without edits both pass through |
 | `validate.rs` | Strict RFC 8259 validator (iterative, independent of the tolerant parser), key encoding, NDJSON newline flattening |
 | `ops.rs` | `Replace`, `Rename`, `Insert`, `Delete`: whole values with their separators, so lexer state and bracket depth are unchanged and existing checkpoints stay valid. Drafts kept byte for byte; indentation and post-`:` style copied from a neighbour |
@@ -469,11 +469,16 @@ byte for byte), but the in-memory Skeleton still describes the old content. Inst
 
 - Location: `<file>.jvedit`; if the directory is not writable, `%LOCALAPPDATA%` / `$XDG_STATE_HOME`
   / `~/.local/state` + `jsonviewer/sidecar/<file id + volume>.jvedit`.
-- Layout (version 2): two 4 KiB header slots, higher `seq` wins (a new header goes to the other slot,
-  so the old stays valid until the new one is durable); records from byte 8192 as
-  `[u32 len][u8 kind][payload][u32 crc32(kind ‖ payload)]`, ≤ 64 MiB each.
-- Records: `Add`, `Txn`, `Undo`, `Redo`, `Snapshot` (pending state after a commit), `Intent`
-  (in-place pre-images), `Shift` (tail-shift plan), `Step`, `Replace` (reflink commit point).
+- Layout: two 4 KiB header slots, higher `seq` wins (a new header always goes to the slot **not**
+  holding the current one, so the old stays valid until the new one is durable); records from byte
+  8192 as `[u32 len][u8 kind][payload][u32 crc32(kind ‖ payload)]`, ≤ 64 MiB each (`Add` payloads
+  are written in 32 MiB chunks).
+- Version: a sidecar is written as version 2 until its first batch; then the header is rewritten as
+  version 3 before the `Batch` record, so an older build refuses the file instead of misreading it.
+  Readers accept 2 and 3.
+- Records: `Add`, `Txn` (one splice), `Batch` (version 3: a `Txn` with n splices and n row splices),
+  `Undo`, `Redo`, `Snapshot` (pending state after a commit), `Intent` (in-place pre-images), `Shift`
+  (tail-shift plan), `Step`, `Replace` (reflink commit point).
 - Fingerprint: size + mtime + volume / file id + CRC32 of 64 × 4 KiB content samples. Open checks
   only the metadata part (~0.2 ms); samples are read only if a sidecar exists. On mismatch the
   sidecar is **not applied** (red notice).
@@ -506,6 +511,32 @@ deliberately not requested: next to a write handle, readers that only allow read
   fsync → rename); it refuses the original as target and files with an interrupted tail shift. `-`
   streams to stdout (also from the GUI-subsystem Windows exe); a closed pipe (`EPIPE` /
   `ERROR_NO_DATA`) ends it quietly with exit 0.
+- A batch (§10.7) holds ≤ 10,000 edits and ≤ 64 MiB of new bytes.
+
+### 10.7 Batches (`EditedSource::edit_many`)
+
+The whole-file jq mutation produces thousands of edits that must be **one** undo step. A batch is
+one `Txn` with n splices; its result is defined as applying the ops one by one **back to front**
+(descending position), every op planned against the pre-batch document. The proptest oracle checks
+exactly this (bytes, structural `check()`, sidecar replay, undo → identity, redo).
+
+- **Planning:** every op is planned on the unchanged `Doc`. A per-parent set of deleted ordinals
+  (`BatchCtx`) fixes the separator choice: a delete whose later siblings all go too takes the comma
+  *before* it (the last-child form), and an append into a parent losing all its children gets no
+  leading comma. A next-sibling extra checkpoint is skipped if that sibling is deleted.
+- **Refusals:** overlapping splices, two splices at one position, and two inserts / renames claiming
+  one key in one object fail the whole batch with nothing changed (`edit N: …` names the op).
+- **`Layout`:** maps a pre-batch position to final coordinates. `map` uses child-start semantics
+  (an insertion exactly at the position is the child starting there), `map_byte` byte semantics
+  (after the insertions; used for promotion region starts); a position strictly inside another
+  splice is dead. `delta_within` counts splices strictly inside a container.
+- **Facts:** child deltas and extras are mapped to final coordinates; an extra's ordinal adds the
+  child-count deltas of lower splices in the same container. Promotion takes the outermost
+  qualifying region; overlays are built once, after the splices.
+- **Pieces:** `PieceTable::splice_many` applies all splices in one pass (one rebuild of the prefix
+  sums); undo and redo use it too, so a 10,000-op batch is O(P + n) instead of O(n · P).
+- **Rows (GUI):** the outcome carries one `RowSplice` per op in application order; undo returns the
+  inverses in reverse order.
 
 ## 11. Committing to the .json
 
@@ -638,7 +669,8 @@ from `testdata/measure.ps1` (`--measure`), library numbers from `cargo bench` /
 | pread, 1 / 5 GiB | first rows 13 / 15 ms, scroll p95 1.21 / 1.09 ms, jump 0.9 / 1.2 ms, memory as mmap |
 | Working set: empty app / after index / peak while indexing | ~84 MiB (egui + GL driver) / 84–98 MiB / 121–127 MiB |
 | Navigation microbench (64 MiB) | 50 children from a checkpoint 126–130 µs, `locate` 0.70 ms, small object 0.50–0.65 µs |
-| Edited navigation (`benches/editmap.rs`, `children(…, 50)`, mmap; 1 / 1,001 / 10,001 pieces) | 89 / 191 / 199 µs; anchor translation 8.7–14.7 ns |
+| Edited navigation (`benches/editmap.rs`, `children(…, 50)`; 1 / 1,001 / 10,001 / 20,001 / 30,001 pieces) | mmap 85 / 135 / 140 / 138 / 142 µs, pread 250 / 211 / 301 / 439 / 523 µs; anchor translation 8.8–18.7 ns (binary search over prefix sums, no further index needed) |
+| One 10,000-op batch (`edit_many`, replaces spread evenly over a 64 MiB array) | 1.44 s, linear (~150 µs / op, about half of it `Doc::resolve` in the big array); its undo 2.2 ms |
 | In-place save, 1 GiB JSON (pread, one value shortened) | **8.3–10.8 ms**, 0 bytes copied |
 | Reflink, 1 GiB on ReFS Dev Drive | **273 ms**, 8.1 KiB written, 1.0 GiB cloned (incl. rename + reopen) |
 | Tail shift, 1 GiB NDJSON on HDD (+395 B, minified) | estimate 21–54 s; actual ~8–9 s (file in page cache) |

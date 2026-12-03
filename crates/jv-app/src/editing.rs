@@ -10,7 +10,7 @@ use crate::doc::OpenDoc;
 use jv_core::edit::guard::{BaseGuard, GuardError};
 use jv_core::edit::inplace::{self, Class, Lock};
 use jv_core::edit::map::RowSplice;
-use jv_core::edit::ops::{Op, Outcome};
+use jv_core::edit::ops::{BatchOutcome, Op, Outcome};
 use jv_core::edit::sidecar::{self, Fingerprint, Header, SidecarWriter};
 use jv_core::nav::NodeRef;
 use std::fs::File;
@@ -213,7 +213,7 @@ impl OpenDoc {
         }
         self.acquire_guard();
         self.edit.loaded = Some((self.src.map.pending(), torn));
-        self.after_edit(None);
+        self.after_edit(&[]);
     }
 
     /// New sidecar with the current state (first commit, or a redo after everything was undone).
@@ -271,9 +271,10 @@ impl OpenDoc {
         });
     }
 
-    /// After every edit: drop the offset-dependent caches, refresh the root child count.
-    fn after_edit(&mut self, rows: Option<&RowSplice>) {
-        if let Some(r) = rows {
+    /// After every edit: apply its row splices (in order), drop the offset-dependent caches,
+    /// refresh the root child count.
+    fn after_edit(&mut self, rows: &[RowSplice]) {
+        for r in rows {
             self.apply_rows(r);
         }
         self.refs.clear();
@@ -304,8 +305,35 @@ impl OpenDoc {
             self.src.map.forget_redo();
             return Err(format!("the sidecar cannot be written: {e}"));
         }
-        self.after_edit(Some(&out.rows));
+        self.after_edit(std::slice::from_ref(&out.rows));
         self.view.selected = Some(out.select.clone());
+        Ok(out)
+    }
+
+    /// Executes and journals several edits as one transaction (one Ctrl+Z), e.g. the leaf edits of
+    /// a whole-file `jq` mutation. Nothing changes on error.
+    // The whole-file jq mutation (F4-2) calls it; until then only the tests do.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn commit_batch(&mut self, ops: &[Op], label: &str) -> Result<BatchOutcome, String> {
+        if self.edit.conflict.is_some() {
+            return Err("decide about the inapplicable sidecar first".into());
+        }
+        let out = self.src.edit_many(&self.skel, &self.cfg, ops, label)?;
+        if let Err(e) = self.open_session() {
+            self.src.map.undo();
+            self.src.map.forget_redo();
+            return Err(e);
+        }
+        let logged = match (self.edit.writer.as_mut(), self.src.map.applied().last()) {
+            (Some(w), Some(t)) => w.log_txn(&self.src.map.add, t),
+            _ => Ok(()),
+        };
+        if let Err(e) = logged {
+            self.src.map.undo();
+            self.src.map.forget_redo();
+            return Err(format!("the sidecar cannot be written: {e}"));
+        }
+        self.after_edit(&out.rows);
         Ok(out)
     }
 
@@ -320,7 +348,7 @@ impl OpenDoc {
         if self.src.map.pending() == 0 {
             self.close_session();
         }
-        self.after_edit(Some(&rows));
+        self.after_edit(&rows);
         Some(label)
     }
 
@@ -340,7 +368,7 @@ impl OpenDoc {
         } else if let Some(w) = self.edit.writer.as_mut() {
             let _ = w.log_redo(t.seq);
         }
-        self.after_edit(Some(&rows));
+        self.after_edit(&rows);
         Some(t.label)
     }
 
@@ -364,7 +392,7 @@ impl OpenDoc {
         self.close_session();
         self.src.map.reset();
         self.edit.loaded = None;
-        self.after_edit(None);
+        self.after_edit(&[]);
         Ok(())
     }
 
@@ -447,7 +475,7 @@ impl OpenDoc {
             self.edit.guard_error = None;
             self.edit.loaded = None;
         }
-        self.after_edit(None);
+        self.after_edit(&[]);
         Ok(CommitSummary {
             written: rep.written,
             bytes: rep.bytes,
@@ -1123,6 +1151,73 @@ mod e2_tests {
         assert_eq!(v["users"][5]["email"], "hosszabb-5@pelda.hu");
         assert_eq!(v["users"][250]["email"], "hosszabb-250@pelda.hu");
         assert_eq!(v["users"].as_array().map(Vec::len), Some(300));
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// A batch is one transaction: one sidecar record (K_BATCH, version 3), one Ctrl+Z; the rows
+    /// of the expanded big array follow the deletes and inserts; a reopen replays it.
+    #[test]
+    fn batch_is_one_undo_step_and_replays() {
+        let p = dir().join("batch.json");
+        let original = users(3000);
+        std::fs::write(&p, &original).unwrap();
+        let side = sidecar::beside(&p);
+        let _ = std::fs::remove_file(&side);
+        let mut d = open(&p, Mode::Pread);
+        d.expand(&[0]);
+        d.expand(&[0, 1]);
+        let rows = d.rows.row_count();
+        let mut ops = Vec::new();
+        for i in (0..3000).step_by(100) {
+            ops.push(Op::Replace {
+                path: vec![0, 1, i, 1],
+                value: format!("\"batch-{i}@x.hu\""),
+            });
+        }
+        for i in [7u64, 8, 9, 2997, 2998, 2999] {
+            ops.push(Op::Delete {
+                path: vec![0, 1, i],
+            });
+        }
+        ops.push(Op::Insert {
+            parent: vec![0, 1],
+            at: 50,
+            key: None,
+            value: "{\"id\": -1}".into(),
+        });
+        let out = d.commit_batch(&ops, "jq: batch").unwrap();
+        assert_eq!(out.rows.len(), ops.len());
+        assert_eq!(d.rows.row_count(), rows - 5);
+        assert_eq!(text_at(&d, &[0, 1, 0, 1]), "batch-0@x.hu");
+        assert_eq!(
+            text_at(&d, &[0, 1, 7]),
+            "{\"id\": 10, \"email\": \"u10@pelda.hu\"}"
+        );
+        assert_eq!(text_at(&d, &[0, 1, 47]), "{\"id\": -1}");
+        assert_eq!(d.src.map.applied().len(), 1);
+        let loaded = sidecar::read(&side).unwrap().unwrap();
+        assert_eq!(loaded.version, 3);
+        drop(d);
+        // Reopen: the batch replays from the sidecar, still one undo step.
+        let mut d = open(&p, Mode::Mmap);
+        assert_eq!(d.src.map.applied().len(), 1);
+        assert_eq!(text_at(&d, &[0, 1, 47]), "{\"id\": -1}");
+        let v: serde_json::Value =
+            serde_json::from_slice(&d.src.read_range(0, d.src.len())).unwrap();
+        assert_eq!(v["users"].as_array().map(Vec::len), Some(2995));
+        assert_eq!(d.undo_edit().as_deref(), Some("jq: batch"));
+        assert_eq!(
+            d.src.read_range(0, d.src.len()).as_ref(),
+            original.as_bytes()
+        );
+        assert!(!side.exists(), "everything undone: the sidecar is gone");
+        assert!(d.undo_edit().is_none());
+        drop(d);
+        assert_eq!(
+            std::fs::read(&p).unwrap(),
+            original.as_bytes(),
+            ".json untouched"
+        );
         let _ = std::fs::remove_file(&p);
     }
 }

@@ -241,6 +241,50 @@ impl PieceTable {
         self.rebuild();
         merged(removed)
     }
+
+    /// Several splices in one pass (O(P + k), one rebuild): `edits` = `(at, remove, insert)` in
+    /// CURRENT coordinates, sorted by `at`, non-overlapping (`at + remove` ≤ the next `at`). Two
+    /// edits at the same point keep their order (the earlier one's insertion comes first). Returns
+    /// the removed pieces of each edit; the result equals applying them one by one back to front.
+    pub fn splice_many(&mut self, edits: &[(u64, u64, &[Piece])]) -> Vec<Vec<Piece>> {
+        let total = self.len();
+        let mut out: Vec<Piece> =
+            Vec::with_capacity(self.pieces.len() + 2 * edits.len() + edits.len());
+        let mut removed = Vec::with_capacity(edits.len());
+        let (mut pi, mut off, mut cur) = (0usize, 0u64, 0u64);
+        // Copies the logical range [cur, upto) into `sink`, advancing the cursor.
+        let take =
+            |pi: &mut usize, off: &mut u64, cur: &mut u64, upto: u64, sink: &mut Vec<Piece>| {
+                while *cur < upto {
+                    let Some(p) = self.pieces.get(*pi) else { break };
+                    let n = (p.len - *off).min(upto - *cur);
+                    sink.push(Piece {
+                        buf: p.buf,
+                        start: p.start + *off,
+                        len: n,
+                    });
+                    *cur += n;
+                    *off += n;
+                    if *off == p.len {
+                        *pi += 1;
+                        *off = 0;
+                    }
+                }
+            };
+        for &(at, remove, insert) in edits {
+            let at = at.min(total).max(cur);
+            let end = at.saturating_add(remove).min(total);
+            take(&mut pi, &mut off, &mut cur, at, &mut out);
+            out.extend_from_slice(insert);
+            let mut gone = Vec::new();
+            take(&mut pi, &mut off, &mut cur, end, &mut gone);
+            removed.push(merged(gone));
+        }
+        take(&mut pi, &mut off, &mut cur, total, &mut out);
+        self.pieces = merged(out);
+        self.rebuild();
+        removed
+    }
 }
 
 #[cfg(test)]
@@ -315,6 +359,67 @@ mod tests {
                 t.splice(at, ins, &removed);
             }
             prop_assert!(t.is_identity());
+        }
+
+        /// One `splice_many` ≡ the same splices one by one, back to front; undoing it in one pass
+        /// restores the table.
+        #[test]
+        fn splice_many_matches_back_to_front(
+            pre in prop::collection::vec((0u64..300, 0u64..20, 1u64..6), 0..12),
+            cuts in prop::collection::vec((0u64..300, 0u64..25, 0u64..8), 1..40),
+        ) {
+            let base = 300u64;
+            let mut t = PieceTable::identity(base);
+            let mut add = 0u64;
+            // A few earlier edits so the table has Add pieces to cut.
+            for (at, rem, ins) in pre {
+                let at = at % (t.len() + 1);
+                let rem = rem.min(t.len() - at);
+                t.splice(at, rem, &[Piece { buf: Buf::Add, start: add, len: ins }]);
+                add += ins;
+            }
+            // Non-overlapping edits, ascending.
+            let mut edits: Vec<(u64, u64, Vec<Piece>)> = Vec::new();
+            let mut cur = 0u64;
+            for (gap, rem, ins) in cuts {
+                let at = cur + gap % 30;
+                if at > t.len() {
+                    break;
+                }
+                let rem = rem.min(t.len() - at);
+                let piece: Vec<Piece> = (ins > 0)
+                    .then_some(Piece { buf: Buf::Add, start: add, len: ins })
+                    .into_iter()
+                    .collect();
+                add += ins;
+                edits.push((at, rem, piece));
+                cur = at + rem;
+            }
+            let mut seq = t.clone();
+            let mut want = Vec::new();
+            for (at, rem, ins) in edits.iter().rev() {
+                want.push(seq.splice(*at, *rem, ins));
+            }
+            want.reverse();
+            let before = t.pieces().to_vec();
+            let refs: Vec<(u64, u64, &[Piece])> =
+                edits.iter().map(|(a, r, i)| (*a, *r, i.as_slice())).collect();
+            let got = t.splice_many(&refs);
+            prop_assert_eq!(t.pieces(), seq.pieces());
+            prop_assert_eq!(&got, &want);
+            prop_assert_eq!(t.len(), seq.len());
+            // Undo in one pass: final coordinates of each edit.
+            let mut shift = 0i64;
+            let mut back: Vec<(u64, u64, Vec<Piece>)> = Vec::new();
+            for ((at, rem, ins), gone) in edits.iter().zip(&got) {
+                let ins_len: u64 = ins.iter().map(|p| p.len).sum();
+                back.push(((*at as i64 + shift) as u64, ins_len, gone.clone()));
+                shift += ins_len as i64 - *rem as i64;
+            }
+            let refs: Vec<(u64, u64, &[Piece])> =
+                back.iter().map(|(a, r, i)| (*a, *r, i.as_slice())).collect();
+            t.splice_many(&refs);
+            prop_assert_eq!(t.pieces(), before.as_slice());
         }
     }
 }

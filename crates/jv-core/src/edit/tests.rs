@@ -1595,3 +1595,415 @@ fn live_reflink_large_file_clones_almost_everything() {
         let _ = std::fs::remove_file(&c.path);
     }
 }
+
+// ---- Batches (F4-1): one transaction of many edits ≡ the same edits one by one, back to front ----
+
+/// Where an op sits in document order: its path (an Insert: the insertion point) and a rank among
+/// ops at one path (a member's key comes before its value).
+fn op_key(op: &Op) -> (Vec<u64>, u8) {
+    match op {
+        Op::Insert { parent, at, .. } => {
+            let mut p = parent.clone();
+            p.push(*at);
+            (p, 0)
+        }
+        Op::Rename { path, .. } => (path.clone(), 1),
+        Op::Delete { path } => (path.clone(), 2),
+        Op::Replace { path, .. } => (path.clone(), 3),
+    }
+}
+
+/// Two ops a batch refuses by design (a value-covering op and anything inside it, two ops at
+/// one start); the generators keep only the first.
+fn clash(a: &Op, b: &Op) -> bool {
+    let (ka, kb) = (op_key(a).0, op_key(b).0);
+    if ka == kb {
+        return !matches!(
+            (a, b),
+            (Op::Rename { .. }, Op::Replace { .. }) | (Op::Replace { .. }, Op::Rename { .. })
+        );
+    }
+    let under = |x: &Op, k: &[u64]| match x {
+        Op::Replace { path, .. } | Op::Delete { path } => {
+            k.len() > path.len() && k.starts_with(path)
+        }
+        _ => false,
+    };
+    under(a, &kb) || under(b, &ka)
+}
+
+fn node_at<'a>(v: &'a Value, path: &[u64]) -> &'a Value {
+    path.iter().fold(v, |acc, &i| match acc {
+        Value::Array(a) => &a[i as usize],
+        Value::Object(o) => o.values().nth(i as usize).unwrap(),
+        _ => acc,
+    })
+}
+
+fn child_count(v: &Value) -> u64 {
+    match v {
+        Value::Array(a) => a.len() as u64,
+        Value::Object(o) => o.len() as u64,
+        _ => 0,
+    }
+}
+
+/// Deletes of a run of siblings — up to the last child for every third pick, so the batch has to
+/// take the comma before each (the adjacent-comma case).
+fn run_deletes(v: &Value, ndjson: bool, (pick, from, len): (usize, usize, usize)) -> Vec<Op> {
+    let mut all = Vec::new();
+    let mut prefix = Vec::new();
+    if let Value::Array(a) = v {
+        for (i, x) in a.iter().enumerate() {
+            prefix.push(i as u64);
+            paths(x, &mut prefix, &mut all, false);
+            prefix.pop();
+        }
+    }
+    let mut conts: Vec<(Vec<u64>, u64)> = all
+        .into_iter()
+        .filter(|(_, _, c)| *c)
+        .map(|(p, _, _)| {
+            let n = child_count(node_at(v, &p));
+            (p, n)
+        })
+        .filter(|(_, n)| *n > 0)
+        .collect();
+    if ndjson {
+        conts.push((Vec::new(), child_count(v)));
+    }
+    let Some((parent, n)) = conts.get(pick % conts.len().max(1)).cloned() else {
+        return Vec::new();
+    };
+    let from = from as u64 % n;
+    let to = if len % 3 == 0 {
+        n
+    } else {
+        (from + 1 + len as u64 % (n - from)).min(n)
+    };
+    (from..to)
+        .map(|k| {
+            let mut path = parent.clone();
+            path.push(k);
+            Op::Delete { path }
+        })
+        .collect()
+}
+
+/// Applies `ops` (generated on `v`) as one batch to `a` and one by one, back to front, to `b`
+/// (ops that fail alone are left out of the batch); compares, then checks the sidecar replay,
+/// one undo and redo.
+fn check_batch(a: &mut Case, b: &mut Case, ops: Vec<Op>) {
+    let original = a.bytes();
+    let mut order: Vec<usize> = (0..ops.len()).collect();
+    order.sort_by(|&i, &j| op_key(&ops[j]).cmp(&op_key(&ops[i])));
+    let mut kept = Vec::new();
+    for i in order {
+        if b.apply(&ops[i]).is_ok() {
+            kept.push(ops[i].clone());
+        }
+    }
+    if kept.is_empty() {
+        return;
+    }
+    // The batch gets them in another order: it sorts them itself.
+    kept.reverse();
+    let out = a
+        .src
+        .edit_many(&a.skel, &a.cfg, &kept, "batch")
+        .unwrap_or_else(|e| {
+            panic!(
+                "batch refused: {e}\nops: {kept:?}\ndocument: {}",
+                String::from_utf8_lossy(&original)
+            )
+        });
+    assert_eq!(
+        String::from_utf8_lossy(&a.bytes()),
+        String::from_utf8_lossy(&b.bytes()),
+        "batch ≠ one by one; ops: {kept:?}\ndocument: {}",
+        String::from_utf8_lossy(&original)
+    );
+    let want = b.check();
+    assert_eq!(a.check(), want);
+    assert_eq!(a.src.map.applied().len(), 1, "one transaction");
+    assert_eq!(out.rows.len(), kept.len());
+    let t = a.src.map.applied()[0].clone();
+    assert_eq!(t.splices.len(), kept.len());
+    // Sidecar: K_TXN (version 2) for a single splice, K_BATCH (version 3) otherwise.
+    let side = tmp("batch.jvedit", b"");
+    let mut log = SidecarWriter::create(&side, &header_for(&a.path, a.cfg.format)).unwrap();
+    log.log_txn(&a.src.map.add, &t).unwrap();
+    drop(log);
+    let loaded = sidecar::read(&side).unwrap().unwrap();
+    assert!(!loaded.torn);
+    assert_eq!(loaded.version, if t.is_batch() { 3 } else { 2 });
+    let mut fresh = open(&original, a.cfg.format, Mode::Pread);
+    let (n, err) = sidecar::replay(&mut fresh.src.map, &loaded.records);
+    assert_eq!((n, err), (loaded.records.len(), None));
+    assert_eq!(fresh.bytes(), a.bytes());
+    assert_eq!(fresh.check(), want);
+    // One undo restores everything; redo re-applies.
+    let rows = a.src.undo().unwrap();
+    assert_eq!(rows.len(), kept.len());
+    assert_eq!(a.bytes(), original);
+    assert!(a.src.map.is_identity());
+    a.check();
+    a.src.redo().unwrap();
+    assert_eq!(a.bytes(), b.bytes());
+    assert_eq!(a.check(), want);
+    let _ = std::fs::remove_file(&side);
+    let _ = std::fs::remove_file(&fresh.path);
+}
+
+fn run_batch_case(
+    bytes: &[u8],
+    format: Format,
+    mode: Mode,
+    picks: &[(usize, usize, usize)],
+    run: Option<(usize, usize, usize)>,
+) {
+    let ndjson = format == Format::Ndjson;
+    let mut a = open(bytes, format, mode);
+    let mut b = open(bytes, format, mode);
+    let v = a.check();
+    let mut ops: Vec<Op> = Vec::new();
+    let candidates = run
+        .map(|r| run_deletes(&v, ndjson, r))
+        .unwrap_or_default()
+        .into_iter()
+        .chain(
+            picks
+                .iter()
+                .map(|&(pick, kind, snip)| random_op(&v, ndjson, pick, kind, snip)),
+        );
+    for op in candidates {
+        if !ops.iter().any(|o| clash(o, &op)) {
+            ops.push(op);
+        }
+    }
+    check_batch(&mut a, &mut b, ops);
+    let _ = std::fs::remove_file(&a.path);
+    let _ = std::fs::remove_file(&b.path);
+}
+
+fn batch_picks() -> impl Strategy<Value = Vec<(usize, usize, usize)>> {
+    prop::collection::vec((any::<usize>(), any::<usize>(), any::<usize>()), 1..24)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn json_batch_matches_one_by_one(
+        v in json_value(),
+        pretty in any::<bool>(),
+        picks in batch_picks(),
+        run in prop::option::of((any::<usize>(), any::<usize>(), any::<usize>())),
+    ) {
+        let v = match v { Value::Object(_) | Value::Array(_) => v, other => Value::Array(vec![other]) };
+        let bytes = if pretty { serde_json::to_vec_pretty(&v) } else { serde_json::to_vec(&v) }.unwrap();
+        run_batch_case(&bytes, Format::Json, Mode::Mmap, &picks, run);
+    }
+
+    #[test]
+    fn ndjson_batch_matches_one_by_one(
+        recs in prop::collection::vec(json_value(), 1..8),
+        picks in batch_picks(),
+        run in prop::option::of((any::<usize>(), any::<usize>(), any::<usize>())),
+    ) {
+        let mut bytes = Vec::new();
+        for r in &recs {
+            bytes.extend(serde_json::to_vec(r).unwrap());
+            bytes.push(b'\n');
+        }
+        run_batch_case(&bytes, Format::Ndjson, Mode::Pread, &picks, run);
+    }
+}
+
+#[test]
+fn batch_deletes_of_adjacent_children_take_the_comma_before() {
+    for (doc, paths, want) in [
+        ("[1,2,3]", vec![vec![0, 1], vec![0, 2]], "[1]"),
+        ("[1,2,3]", vec![vec![0, 0], vec![0, 1], vec![0, 2]], "[]"),
+        ("[1,2,3]", vec![vec![0, 0], vec![0, 1]], "[3]"),
+        (
+            "{\"a\": 1, \"b\": 2, \"c\": 3}",
+            vec![vec![0, 1], vec![0, 2]],
+            "{\"a\": 1}",
+        ),
+        (
+            "[\n  1,\n  2,\n  3\n]",
+            vec![vec![0, 1], vec![0, 2]],
+            "[\n  1\n]",
+        ),
+    ] {
+        let mut c = open(doc.as_bytes(), Format::Json, Mode::Pread);
+        let ops: Vec<Op> = paths.into_iter().map(|path| Op::Delete { path }).collect();
+        c.src.edit_many(&c.skel, &c.cfg, &ops, "del").unwrap();
+        assert_eq!(String::from_utf8(c.bytes()).unwrap(), want, "{doc}");
+        c.check();
+        c.src.undo().unwrap();
+        assert_eq!(c.bytes(), doc.as_bytes());
+        let _ = std::fs::remove_file(&c.path);
+    }
+}
+
+#[test]
+fn batch_refusals_change_nothing() {
+    let doc = br#"{"a": [1, 2, {"x": 3}], "b": "s"}"#;
+    let mut c = open(doc, Format::Json, Mode::Pread);
+    let replace = |path: Vec<u64>| Op::Replace {
+        path,
+        value: "7".into(),
+    };
+    for (ops, msg) in [
+        (
+            vec![replace(vec![0, 0]), replace(vec![0, 0, 2, 0])],
+            "overlap",
+        ),
+        (
+            vec![replace(vec![0, 0, 1]), replace(vec![0, 0, 1])],
+            "overlap",
+        ),
+        (
+            vec![
+                Op::Insert {
+                    parent: vec![0],
+                    at: 0,
+                    key: Some("k".into()),
+                    value: "1".into(),
+                },
+                Op::Insert {
+                    parent: vec![0],
+                    at: 2,
+                    key: Some("k".into()),
+                    value: "2".into(),
+                },
+            ],
+            "same object",
+        ),
+        (vec![replace(vec![0, 9])], "edit 1:"),
+        (Vec::new(), "no edits"),
+        (
+            (0..=ops::MAX_BATCH).map(|_| replace(vec![0, 1])).collect(),
+            "too many",
+        ),
+    ] {
+        let e = c.src.edit_many(&c.skel, &c.cfg, &ops, "x").unwrap_err();
+        assert!(e.contains(msg), "{e}");
+        assert_eq!(c.bytes(), doc);
+        assert!(c.src.map.is_identity());
+    }
+    let _ = std::fs::remove_file(&c.path);
+}
+
+/// Many edits in one big (overlay-free, Skeleton) array: replacements, single and adjacent
+/// deletes, a deleted tail, inserts, renames — as one batch ≡ one by one.
+#[test]
+fn batch_in_a_big_array_matches_one_by_one() {
+    let n = 240u64;
+    let doc = format!(
+        "[\n{}\n]",
+        (0..n)
+            .map(|i| format!("  {{\"id\": {i}, \"v\": \"x{i}\", \"t\": [{i}, {i}]}}"))
+            .collect::<Vec<_>>()
+            .join(",\n")
+    );
+    let mut ops = Vec::new();
+    for i in (0..n).step_by(5) {
+        ops.push(Op::Replace {
+            path: vec![0, i, 1],
+            value: format!("\"y{i}-{}\"", "z".repeat((i % 7) as usize)),
+        });
+    }
+    for i in (3..n - 10).step_by(11) {
+        ops.push(Op::Delete { path: vec![0, i] });
+        ops.push(Op::Delete {
+            path: vec![0, i + 1],
+        });
+    }
+    for i in n - 6..n {
+        ops.push(Op::Delete { path: vec![0, i] });
+    }
+    for i in (2..n - 10).step_by(13) {
+        ops.push(Op::Insert {
+            parent: vec![0],
+            at: i,
+            key: None,
+            value: format!("{{\"new\": {i}}}"),
+        });
+    }
+    for i in (1..n).step_by(9) {
+        ops.push(Op::Rename {
+            path: vec![0, i, 0],
+            key: format!("id{i}"),
+        });
+    }
+    let mut kept: Vec<Op> = Vec::new();
+    for op in ops {
+        if !kept.iter().any(|o| clash(o, &op)) {
+            kept.push(op);
+        }
+    }
+    let mut a = open(doc.as_bytes(), Format::Json, Mode::Mmap);
+    let mut b = open(doc.as_bytes(), Format::Json, Mode::Mmap);
+    let count = kept.len();
+    assert!(count > 80, "{count}");
+    check_batch(&mut a, &mut b, kept);
+    assert_eq!(a.src.map.applied()[0].splices.len(), count);
+    let _ = std::fs::remove_file(&a.path);
+    let _ = std::fs::remove_file(&b.path);
+}
+
+/// The header goes into the slot NOT holding the current one (`create` writes slot A with seq 1;
+/// writing seq 2 over it would leave no valid header if torn).
+#[test]
+fn header_update_writes_the_other_slot() {
+    let doc = b"[1, 2, 3]";
+    let mut c = open(doc, Format::Json, Mode::Pread);
+    let side = tmp("slots.jvedit", b"");
+    let mut log = SidecarWriter::create(&side, &header_for(&c.path, Format::Json)).unwrap();
+    let ops = vec![
+        Op::Replace {
+            path: vec![0, 0],
+            value: "7".into(),
+        },
+        Op::Delete { path: vec![0, 2] },
+    ];
+    c.src.edit_many(&c.skel, &c.cfg, &ops, "two").unwrap();
+    let t = c.src.map.applied()[0].clone();
+    log.log_txn(&c.src.map.add, &t).unwrap();
+    drop(log);
+    let raw = std::fs::read(&side).unwrap();
+    // Slot A: the original seq 1 header (version 2) is intact; slot B: seq 2, version 3.
+    assert_eq!(&raw[8..10], &2u16.to_le_bytes());
+    assert_eq!(&raw[4096 + 8..4096 + 10], &3u16.to_le_bytes());
+    let loaded = sidecar::read(&side).unwrap().unwrap();
+    assert_eq!((loaded.version, loaded.header.seq), (3, 2));
+    let _ = std::fs::remove_file(&side);
+    let _ = std::fs::remove_file(&c.path);
+}
+
+/// An insertion right before a small container (at its start) is outside it: the container does
+/// not grow, nothing is promoted (it used to build a bogus overlay over the following bytes).
+#[test]
+fn batch_insert_before_an_edited_small_sibling() {
+    let doc = "[[650649.7069673795,-1132053223095343552],-3,{\"a\":6718007770264641447,\"b\":true,\"c\":-26277596568,\"d\":19785343962},null]";
+    let ops = vec![
+        Op::Replace {
+            path: vec![0, 0, 1],
+            value: "[1, [2, 3]]".into(),
+        },
+        Op::Insert {
+            parent: vec![0],
+            at: 0,
+            key: None,
+            value: snippet(6),
+        },
+    ];
+    let mut a = open(doc.as_bytes(), Format::Json, Mode::Mmap);
+    let mut b = open(doc.as_bytes(), Format::Json, Mode::Mmap);
+    check_batch(&mut a, &mut b, ops);
+    let _ = std::fs::remove_file(&a.path);
+    let _ = std::fs::remove_file(&b.path);
+}
