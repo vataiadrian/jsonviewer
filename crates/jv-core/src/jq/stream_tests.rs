@@ -112,6 +112,29 @@ fn number_prefilter_lets_every_spelling_through() {
     assert!(may_num(2_530_000, r#"{"id":0.253E+7}"#));
     assert!(may_num(2_530_000, r#"{"id":2530000.00000000000000001}"#));
     assert!(may_num(0, r#"{"id":253e-400}"#));
+    // Digits inside a longer number are not the integer.
+    assert!(!may_num(7, r#"{"id":17,"n":[70,-7,7000]}"#));
+    assert!(may_num(7, r#"{"id":[1,7]}"#));
+    assert!(may_num(-7, r#"{"id":-7}"#));
+    // Small numbers: only a token equal to 7 as an `f64` lets the record through.
+    for r in [
+        r#"{"id":7}"#,
+        r#"{"id":7.0}"#,
+        r#"{"id":0.7e1}"#,
+        r#"{"id":7e0}"#,
+        r#"{"id":70E-1}"#,
+    ] {
+        assert!(may_num(7, r), "{r}");
+    }
+    for r in [
+        r#"{"id":1,"v":47.0007}"#,
+        r#"{"id":1,"v":7.7}"#,
+        r#"{"id":1,"v":0.7}"#,
+        r#"{"id":1,"v":70.0}"#,
+        r#"{"id":1,"v":-7.0}"#,
+    ] {
+        assert!(!may_num(7, r), "{r}");
+    }
     // Non-integer tokens with other digits or the other sign: skipped.
     assert!(!may_num(
         2_530_000,
@@ -293,7 +316,10 @@ proptest! {
         how in any::<u8>(),
         lit_how in any::<u8>(),
         other in any::<i32>(),
-        noise in prop::sample::select(vec!["1", "-2", "0", "17", "\"e\"", "[3,4]", "893.17", "-0.5e3", "4.6E1"]),
+        noise in prop::sample::select(vec![
+            "1", "-2", "0", "17", "\"e\"", "[3,4]", "893.17", "-0.5e3", "4.6E1", "47.0007", "7.7",
+            "0.7", "70.0", "\"v1.2.3\"",
+        ]),
     ) {
         let id = if other % 3 == 0 { other.to_string() } else { spell(n, how) };
         let record = format!("{{\"a\":{noise},\"id\":{id},\"b\":[{noise}]}}");
@@ -310,6 +336,36 @@ proptest! {
         if other % 3 != 0 {
             prop_assert_eq!(hits, 1, "jaq keeps {} for {}", record, filter);
         }
+    }
+
+    /// On a record with one number token (up to 15 significant digits), the number prefilter
+    /// is exact: it lets the record through when, and only when, jaq's `select(.v == N)` keeps
+    /// it — `7`, `7.0`, `0.7e1` pass for 7; `47.0007`, `7.7`, `0.7`, `17` do not.
+    #[test]
+    fn the_number_prefilter_is_exact_on_one_token(
+        n in prop_oneof![-20i64..20, Just(7i64), Just(2_530_000i64)],
+        how in any::<u8>(),
+        kind in 0u8..3,
+        neg in any::<bool>(),
+        int in prop_oneof![0u32..30, 0u32..3_000_000],
+        frac in "[0-9]{1,4}",
+        exp in -3i32..4,
+    ) {
+        let sign = if neg { "-" } else { "" };
+        let token = match kind {
+            0 => spell(n, how),
+            1 => format!("{sign}{int}.{frac}"),
+            _ => format!("{sign}{int}.{frac}e{exp}"),
+        };
+        let record = format!("{{\"v\":{token}}}");
+        let p = Program::compile(&format!("select(.v == {n})")).unwrap();
+        let mut hits = 0;
+        p.run(val::parse(record.as_bytes(), 64).unwrap(), |_| { hits += 1; true });
+        prop_assert_eq!(
+            Prefilter::number(n).may_match(record.as_bytes(), &mut Vec::new()),
+            hits > 0,
+            "{} for {}", record, n
+        );
     }
 
     /// Escape decoding equals the parser's on any encoding of a string.

@@ -956,10 +956,7 @@ mod tests {
         let p = dir().join("pair.ndjson");
         let mut s = String::new();
         for i in 0..500 {
-            s.push_str(&format!(
-                "{{\"level\":\"info\",\"msg\":\"m{i} error\"}}
-"
-            ));
+            s.push_str(&format!("{{\"level\":\"info\",\"msg\":\"m{i} error\"}}\n"));
         }
         std::fs::write(&p, &s).unwrap();
         let _ = std::fs::remove_file(sidecar::beside(&p));
@@ -1361,6 +1358,80 @@ mod e2_tests {
             }
             assert!(t.elapsed() < Duration::from_secs(30), "planning hangs");
             std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Where the time of a big mutation's planning goes (`cargo test --release -p jv-app
+    /// measure_mutation_planning -- --ignored --nocapture`): 9,000 edits spread over a
+    /// 300,000-element array, every phase of `plan_mutation_preview` timed on its own.
+    #[test]
+    #[ignore = "measurement"]
+    fn measure_mutation_planning() {
+        use jv_core::jq::edits::{self, RecordEdits};
+        use jv_core::jq::elementwise::Edit;
+        // `JV_PLAN_FILE`: a real `{"users": [...]}` file instead (left in place).
+        let real = std::env::var_os("JV_PLAN_FILE").map(PathBuf::from);
+        let p = real
+            .clone()
+            .unwrap_or_else(|| dir().join("planmeasure.json"));
+        let mut n = 300_000u64;
+        if real.is_none() {
+            std::fs::write(&p, users(n as usize)).unwrap();
+            let _ = std::fs::remove_file(sidecar::beside(&p));
+        }
+        for mode in [Mode::Mmap, Mode::Pread] {
+            let d = open(&p, mode);
+            let target = edits::target(&d.src, &d.skel, &d.cfg, &["users".into()]).unwrap();
+            let doc = jv_core::nav::Doc::with_index(&d.src, d.src.index(&d.skel), &d.cfg);
+            if real.is_some() {
+                n = doc.resolve(&[0, 1]).unwrap().last().unwrap().n;
+            }
+            let records: Vec<RecordEdits> = (0..n)
+                .step_by((n / 9000).max(1) as usize)
+                .take(9000)
+                .map(|i| RecordEdits {
+                    ordinal: i,
+                    offset: doc.resolve(&[0, 1, i]).unwrap().last().unwrap().start,
+                    edits: vec![Edit::Replace {
+                        path: vec![1],
+                        text: format!("\"m{i}\""),
+                    }],
+                })
+                .collect();
+            let file = dir().join("planmeasure.edits");
+            let mut b = Vec::new();
+            edits::write_header(&mut b).unwrap();
+            for r in &records {
+                b.extend(edits::encode(r));
+            }
+            std::fs::write(&file, b).unwrap();
+            let lap = |t: &mut Instant| {
+                let ms = t.elapsed().as_secs_f64() * 1000.0;
+                *t = Instant::now();
+                ms
+            };
+            let mut t = Instant::now();
+            let src = d.src.planning_copy().open(&d.path).unwrap();
+            let open_ms = lap(&mut t);
+            let ops = edits::load(&src, &d.skel, &d.cfg, &target, &file).unwrap();
+            let load_ms = lap(&mut t);
+            let planned = src.plan_many(&d.skel, &d.cfg, &ops, "jq: m").unwrap();
+            let plan_ms = lap(&mut t);
+            let preview = crate::mutate::preview(&src, &d.skel, &d.cfg, &ops, &planned);
+            let preview_ms = lap(&mut t);
+            let dirp = p.parent().unwrap().to_owned();
+            let save = crate::mutate::save_cost(src, &d.cfg, planned.clone(), &dirp);
+            let save_ms = lap(&mut t);
+            println!(
+                "{mode:?}: {} edits · open {open_ms:.1} ms · load+verify {load_ms:.1} ms · \
+                 plan {plan_ms:.1} ms · preview {preview_ms:.1} ms · save cost {save_ms:.1} ms \
+                 ({save})",
+                preview.edits
+            );
+            let _ = std::fs::remove_file(&file);
+        }
+        if real.is_none() {
+            let _ = std::fs::remove_file(&p);
         }
     }
 

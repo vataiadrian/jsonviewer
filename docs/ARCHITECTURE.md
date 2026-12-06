@@ -559,6 +559,18 @@ exactly this (bytes, structural `check()`, sidecar replay, undo → identity, re
   history; the planning thread opens its own `Source` (a pread `Source` is not `Send`). The app's
   `OpenDoc::plan_batch` / `plan_mutation` plan there and `commit_planned` applies and journals the
   result as one transaction.
+- **Why sparse batches cost ~75 µs per edit:** edits farther apart than `C` (64 KiB) cannot reuse
+  the cursor, so every lookup tape-parses from the nearest checkpoint to the element (C/2 = 32 KiB
+  on average, a hundred-odd small elements with all their nested values), and an element-wise
+  mutation looks every element up twice (`edits::verify`, then `plan_many`). With pread each
+  lookup also copies a `2 × (T + C)` + 64 KiB window (704 KiB) from the page cache. Measured
+  (`editing::measure_mutation_planning`, ignored test; 9,000 edits spread evenly over
+  `users_1g.json`, ~4 M users, 16 logical cores): load + verify 0.71 s and plan 0.67 s with mmap,
+  1.14 s and 3.14 s with pread; the preview and the save cost take 16–55 ms. The same edits over
+  300k generated users (gaps < C, the cursor helps): 46 + 70 ms. A weak 2-core laptop needs
+  ~7 s for 8,999 sparse edits. No simple change gives a 10× gain — folding the verify into the
+  plan halves it, a count-only sibling skipper (no tape for skipped siblings) or denser
+  checkpoints would be the real fix — so planning stays on its background thread.
 
 ## 11. Committing to the .json
 
@@ -972,17 +984,19 @@ outputs nor errors (an invalid record that cannot match is not reported). A manu
 uses the same test with the typed text.
 
 **Number prefilter.** `select(PATH == 2530000)` (also written `2.53e6`; any integer below 2^53
-in magnitude, taken from jaq's AST) prefilters on the digits: an integer token equal to n is
-written exactly as n's decimal digits (`-0` contains `0`). Every other token equal to it has a
-fraction or an exponent, and the same **significant digits** (`2530000` → `253`: leading and
-trailing zeros dropped, the `.` ignored) and sign — so a record also runs when it holds such a
-token (a `.` between digits or an `e` / `E` after a digit and before a digit or a sign; inside
-strings that only adds false positives). jaq compares as `f64`, so a token with more than 15
-significant digits (`f64::DIGITS`: fewer never round to the same `f64` as another decimal) always
-passes, and so does any non-integer token for 0 (`253e-400` underflows to it). Records full of
-fractions (`"score": 893.17`, coordinates) are therefore still skipped. A proptest writes the value
-as an integer, `n.0`, `d.ddde±k`, `n0e-1` … beside fraction noise and checks the prefilter against
-jaq's own `==`.
+in magnitude, taken from jaq's AST) prefilters on number tokens. An integer token equal to n is
+written exactly as n's decimal digits, so the record runs when they occur as a **whole token**:
+no digit, `.`, `e` / `E` or `+` before them (nor a `-`, except for 0: `-0` equals it), no digit,
+`.` or exponent after them — `17`, `70`, `7000`, `47.0007` and `1e7` do not let 7 through. Every
+other token equal to n has a fraction or an exponent (a `.` between digits, or an `e` / `E` after
+a digit and before a digit or a sign): it is cut out (sign, mantissa, exponent), parsed as an
+`f64` and compared with `n as f64`, as jaq compares — `7.0`, `7e0`, `0.7e1`, `70E-1` pass for 7,
+`7.7`, `0.7`, `70.0`, `-7.0` do not. A token with more than 15 significant digits (beyond `f64::DIGITS`,
+kept on the safe side) or one that does not parse lets the record through; inside strings the tests only add false positives. Records full of fractions
+(`"score": 893.17`, coordinates) and small ids among other numbers are therefore skipped. A
+proptest writes the value as an integer, `n.0`, `d.ddde±k`, `n0e-1` … beside fraction noise and
+checks the prefilter against jaq's own `==`; another puts one random token (integer, fraction,
+exponent) in a record and requires the prefilter to equal jaq's `select(.v == n)` exactly.
 
 **Self-disable.** The prefilter costs a scan of every record. The jq threads share counters of
 tested bytes, tested and passed records; once 64 MiB of records were tested and more than half
@@ -1002,6 +1016,9 @@ escaped `\"`; release, 16 logical cores, page cache warm, `jq_worker::measure_st
 and ~60× for a rare value. With one match the run is bound by the prefilter itself: every record
 of this file holds a backslash, so each one is escape-decoded once (~2.2 GiB/s); a file without
 escapes would be bound by `memmem`. Peak worker RSS: 13–18 MiB with one thread, 56–58 MiB with 15.
+On a weaker 2-core laptop CPU (Linux) Stream mode without a prefilter runs at about 25–40 MiB/s
+in all: a 1 GiB file takes 30–40 s there, so the prefilter (or a narrower filter) matters most
+on such machines.
 
 ### 16.6 Replacing a node, transformed export (`layout.rs`, `sink.rs`)
 

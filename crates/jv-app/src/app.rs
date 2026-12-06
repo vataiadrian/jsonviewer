@@ -97,7 +97,7 @@ impl ScopeUi {
         (
             ScopeUi::Pair,
             "Key=Value",
-            "Members whose key is exactly the given key and whose value (string, number,              true / false / null) contains the given text; one hit per member. Empty value:              any value. Array elements are not member values",
+            "Members whose key is exactly the given key and whose value (string, number, true / false / null) contains the given text; one hit per member. Empty value: any value. Array elements are not member values",
         ),
     ];
 }
@@ -679,7 +679,8 @@ impl App {
         } else {
             "jsonl"
         };
-        let target = rfd::FileDialog::new()
+        let target = self
+            .save_dialog()
             .set_file_name(format!("{stem}.jq.{ext}"))
             .save_file()?;
         let same = match (
@@ -761,14 +762,25 @@ impl App {
     }
 
     /// Subtree above 64 MiB: save to a file instead of the clipboard.
+    /// A save dialog that starts in the open document's folder (not the system default, e.g.
+    /// `~/Documents`).
+    fn save_dialog(&self) -> rfd::FileDialog {
+        let dir = self
+            .doc
+            .as_ref()
+            .and_then(|d| d.path.parent())
+            .filter(|p| !p.as_os_str().is_empty());
+        match dir {
+            Some(dir) => rfd::FileDialog::new().set_directory(dir),
+            None => rfd::FileDialog::new(),
+        }
+    }
+
     fn save_subtree(&mut self, path: &[u64]) {
         let Some(d) = &self.doc else { return };
         let Some(info) = d.info_at(path) else { return };
         let (a, b) = d.subtree_range(&info);
-        let Some(target) = rfd::FileDialog::new()
-            .set_file_name("subtree.json")
-            .save_file()
-        else {
+        let Some(target) = self.save_dialog().set_file_name("subtree.json").save_file() else {
             return;
         };
         // Written in chunks (even pread mode never loads several GB at once).
@@ -1122,7 +1134,8 @@ impl App {
             .path
             .extension()
             .map_or_else(|| "json".to_owned(), |s| s.to_string_lossy().into_owned());
-        let Some(target) = rfd::FileDialog::new()
+        let Some(target) = self
+            .save_dialog()
             .set_file_name(format!("{stem}.edited.{ext}"))
             .save_file()
         else {
