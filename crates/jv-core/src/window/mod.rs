@@ -931,5 +931,197 @@ pub fn parse_siblings<'a, L: BigLookup>(
     parse(src.into(), start, ctx, max_count, budget, lookup)
 }
 
+/// Count-only sibling skipper (ARCHITECTURE.md §10.7): from the child starting at `start` (key
+/// quote in an object, value in an array), steps over `n` siblings without building a tape and
+/// returns the start of the child `n` positions later — where [`parse_siblings`] would start that
+/// child after the `,` and its whitespace.
+///
+/// Strict on purpose: the skipped stretch must be well-formed JSON (string escapes, number and
+/// literal grammar, matching brackets, no raw line end in a string). Anything else — the
+/// tolerant parser's recovery territory, where its child count is the reference — returns
+/// `None`, and so does running out of the view or into the parent's closing bracket. The caller
+/// then falls back to the tape scan, so `None` costs only the bytes looked at.
+pub fn skip_siblings(src: Bytes<'_>, start: u64, ctx: Context, n: u64) -> Option<u64> {
+    let obj = match ctx {
+        Context::Object => true,
+        Context::Array => false,
+        _ => return None,
+    };
+    let mut p = usize::try_from(start).ok()?;
+    let mut stack = Vec::new();
+    for _ in 0..n {
+        if obj {
+            p = skip_key(src, p)?;
+        }
+        p = skip_value(src, p, &mut stack)?;
+        p = skip_ws(src, p);
+        if *src.get(p)? != b',' {
+            return None;
+        }
+        p = skip_ws(src, p + 1);
+    }
+    // The next child must start here, or the parser would not count it here.
+    match *src.get(p)? {
+        b'"' => {}
+        b'{' | b'[' | b't' | b'f' | b'n' | b'-' | b'0'..=b'9' if !obj => {}
+        _ => return None,
+    }
+    Some(p as u64)
+}
+
+/// Nesting deeper than this inside a skipped sibling falls back to the tape.
+const SKIP_MAX_DEPTH: usize = 1024;
+
+#[inline]
+fn skip_ws(src: Bytes<'_>, mut p: usize) -> usize {
+    while src.get(p).copied().is_some_and(is_ws) {
+        p += 1;
+    }
+    p
+}
+
+/// `"key"`, whitespace, `:`, whitespace → the value's position.
+#[inline]
+fn skip_key(src: Bytes<'_>, p: usize) -> Option<usize> {
+    if *src.get(p)? != b'"' {
+        return None;
+    }
+    let p = skip_ws(src, skip_str(src, p)?);
+    if *src.get(p)? != b':' {
+        return None;
+    }
+    Some(skip_ws(src, p + 1))
+}
+
+/// String at its opening quote → the position after the closing one.
+#[inline]
+fn skip_str(src: Bytes<'_>, p: usize) -> Option<usize> {
+    let mut i = p + 1;
+    loop {
+        let hay = src.range(i..)?;
+        let rel = memchr::memchr3(b'"', b'\\', b'\n', hay)?;
+        let at = i + rel;
+        match *src.get(at)? {
+            b'"' => return Some(at + 1),
+            b'\\' => match *src.get(at + 1)? {
+                b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => i = at + 2,
+                b'u' => {
+                    let h = src.range(at + 2..at + 6)?;
+                    if h.len() != 4 || !h.iter().all(u8::is_ascii_hexdigit) {
+                        return None;
+                    }
+                    i = at + 6;
+                }
+                _ => return None,
+            },
+            _ => return None,
+        }
+    }
+}
+
+#[inline]
+fn skip_digits(src: Bytes<'_>, mut p: usize) -> (usize, usize) {
+    let s = p;
+    while src.get(p).is_some_and(u8::is_ascii_digit) {
+        p += 1;
+    }
+    (p, p - s)
+}
+
+/// A JSON number (strict grammar) → the position after it.
+fn skip_num(src: Bytes<'_>, mut p: usize) -> Option<usize> {
+    if *src.get(p)? == b'-' {
+        p += 1;
+    }
+    match *src.get(p)? {
+        b'0' => p += 1,
+        b'1'..=b'9' => p = skip_digits(src, p).0,
+        _ => return None,
+    }
+    if src.get(p) == Some(&b'.') {
+        let (q, k) = skip_digits(src, p + 1);
+        if k == 0 {
+            return None;
+        }
+        p = q;
+    }
+    if matches!(src.get(p), Some(b'e' | b'E')) {
+        p += 1;
+        if matches!(src.get(p), Some(b'+' | b'-')) {
+            p += 1;
+        }
+        let (q, k) = skip_digits(src, p);
+        if k == 0 {
+            return None;
+        }
+        p = q;
+    }
+    // The view must show what follows, or the number might go on.
+    src.get(p)?;
+    Some(p)
+}
+
+/// One complete value (with its subtree) → the position after it. `stack` is scratch space.
+fn skip_value(src: Bytes<'_>, mut p: usize, stack: &mut Vec<u8>) -> Option<usize> {
+    stack.clear();
+    loop {
+        // At a value.
+        match *src.get(p)? {
+            open @ (b'{' | b'[') => {
+                let close = if open == b'{' { b'}' } else { b']' };
+                p = skip_ws(src, p + 1);
+                if *src.get(p)? == close {
+                    p += 1;
+                } else {
+                    if stack.len() >= SKIP_MAX_DEPTH {
+                        return None;
+                    }
+                    stack.push(close);
+                    if close == b'}' {
+                        p = skip_key(src, p)?;
+                    }
+                    continue;
+                }
+            }
+            b'"' => p = skip_str(src, p)?,
+            b't' | b'f' | b'n' => {
+                let lit: &[u8] = match src.get(p) {
+                    Some(b't') => b"true",
+                    Some(b'f') => b"false",
+                    _ => b"null",
+                };
+                if src.range(p..p + lit.len())? != lit {
+                    return None;
+                }
+                p += lit.len();
+                src.get(p)?;
+            }
+            b'-' | b'0'..=b'9' => p = skip_num(src, p)?,
+            _ => return None,
+        }
+        // After a value: close containers until the next value or the end of this one.
+        loop {
+            let Some(&close) = stack.last() else {
+                return Some(p);
+            };
+            p = skip_ws(src, p);
+            match *src.get(p)? {
+                b',' => {
+                    p = skip_ws(src, p + 1);
+                    if close == b'}' {
+                        p = skip_key(src, p)?;
+                    }
+                    break;
+                }
+                c if c == close => {
+                    stack.pop();
+                    p += 1;
+                }
+                _ => return None,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;

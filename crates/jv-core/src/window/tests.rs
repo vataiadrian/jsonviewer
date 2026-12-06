@@ -254,3 +254,125 @@ fn siblings_can_start_right_after_open_bracket_and_over_blanked_members() {
     );
     assert!(t.error.is_some());
 }
+
+/// Child starts of a whole container's siblings (the reference for the skipper).
+fn sibling_starts(src: &[u8], start: u64, ctx: Context) -> (Vec<u64>, Tape) {
+    let t = parse_siblings(src, start, ctx, u64::MAX, BIG_BUDGET, &NoBig);
+    let starts = t.top_level().map(|i| t.start(i).unwrap()).collect();
+    (starts, t)
+}
+
+fn container_bytes(items: &[Value], obj: bool, pretty: bool) -> Vec<u8> {
+    let v = if obj {
+        Value::Object(
+            items
+                .iter()
+                .enumerate()
+                .map(|(i, v)| (format!("k{i}"), v.clone()))
+                .collect(),
+        )
+    } else {
+        Value::Array(items.to_vec())
+    };
+    if pretty {
+        serde_json::to_vec_pretty(&v).unwrap()
+    } else {
+        serde_json::to_vec(&v).unwrap()
+    }
+}
+
+#[test]
+fn skip_siblings_basic_and_refusals() {
+    let src = b"[1, {\"a\": [2, \"x\\\"]\"]}, \"s\", true, null, -0.5e+3, []]";
+    let (starts, _) = sibling_starts(src, 1, Context::Array);
+    assert_eq!(starts.len(), 7);
+    for i in 0..7 {
+        for n in 1..7 - i {
+            let got = skip_siblings(Bytes::whole(src), starts[i], Context::Array, n as u64);
+            assert_eq!(got, Some(starts[i + n]), "i={i} n={n}");
+        }
+        // Into the closing bracket: refused.
+        assert_eq!(
+            skip_siblings(Bytes::whole(src), starts[i], Context::Array, (7 - i) as u64),
+            None
+        );
+    }
+    // Recovery territory is refused: missing comma, extra comma, bad literal / number / escape,
+    // mismatched bracket, raw line end in a string, member without a key.
+    for (bad, ctx) in [
+        (&b"[1 2, 3]"[..], Context::Array),
+        (b"[1,, 2, 3]", Context::Array),
+        (b"[tru, 2, 3]", Context::Array),
+        (b"[01, 2, 3]", Context::Array),
+        (b"[\"\\q\", 2, 3]", Context::Array),
+        (b"[[1}, 2, 3]", Context::Array),
+        (b"[\"a\nb\", 2, 3]", Context::Array),
+        (b"[{\"a\" 1}, 2, 3]", Context::Array),
+        (b"{1: 2, \"b\": 3, \"c\": 4}", Context::Object),
+        (b"{\"a\" 2, \"b\": 3, \"c\": 4}", Context::Object),
+    ] {
+        assert_eq!(
+            skip_siblings(Bytes::whole(bad), 1, ctx, 2),
+            None,
+            "{}",
+            String::from_utf8_lossy(bad)
+        );
+    }
+    // Only array and object runs.
+    assert_eq!(
+        skip_siblings(
+            Bytes::whole(b"1 2 3"),
+            0,
+            Context::Root { ndjson: false },
+            1
+        ),
+        None
+    );
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(300))]
+
+    /// On well-formed input the skipper lands exactly where the parser starts the child `n`
+    /// places later, from every child and in every window that holds the stretch; a cut window
+    /// gives the same answer or `None`, never another position.
+    #[test]
+    fn skip_siblings_matches_parser(items in prop::collection::vec(json_value(), 1..12),
+                                    obj in any::<bool>(), pretty in any::<bool>(),
+                                    cut in 0usize..400) {
+        let src = container_bytes(&items, obj, pretty);
+        let ctx = if obj { Context::Object } else { Context::Array };
+        let (starts, t) = sibling_starts(&src, 1, ctx);
+        prop_assert_eq!(t.error, None);
+        prop_assert_eq!(starts.len(), items.len());
+        for i in 0..starts.len() {
+            for n in 1..=starts.len() - i {
+                let got = skip_siblings(Bytes::whole(&src), starts[i], ctx, n as u64);
+                prop_assert_eq!(got, starts.get(i + n).copied(), "i={} n={}", i, n);
+                let base = starts[i] as usize;
+                let end = (base + cut).min(src.len());
+                let w = Bytes::window(&src[base..end], base as u64, src.len() as u64);
+                let got = skip_siblings(w, starts[i], ctx, n as u64);
+                prop_assert!(got.is_none() || got == starts.get(i + n).copied());
+            }
+        }
+    }
+
+    /// On any byte soup, a position the skipper returns is the parser's child `n` places later.
+    #[test]
+    fn skip_siblings_never_disagrees_on_garbage(
+        body in prop::collection::vec(prop::sample::select(b"{}[],:\"\\ \nab1-.etrufnl0".to_vec()), 0..120),
+        obj in any::<bool>(), n in 1u64..6) {
+        let mut src = vec![if obj { b'{' } else { b'[' }];
+        src.extend(&body);
+        src.push(if obj { b'}' } else { b']' });
+        let ctx = if obj { Context::Object } else { Context::Array };
+        let (starts, _) = sibling_starts(&src, 1, ctx);
+        for (i, &s) in starts.iter().enumerate() {
+            if let Some(p) = skip_siblings(Bytes::whole(&src), s, ctx, n) {
+                prop_assert_eq!(Some(p), starts.get(i + n as usize).copied(),
+                    "{} from {} n={}", String::from_utf8_lossy(&src), s, n);
+            }
+        }
+    }
+}
