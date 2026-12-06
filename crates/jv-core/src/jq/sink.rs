@@ -30,6 +30,9 @@ impl SinkWriter {
         if let SinkFormat::Edits(_) = &s.format {
             super::edits::write_header(&mut w).map_err(io_err)?;
         }
+        if let SinkFormat::Transformed(t) = &s.format {
+            w.write_all(&t.head).map_err(io_err)?;
+        }
         if let SinkFormat::Array(l) = &s.format {
             w.write_all(b"[").map_err(io_err)?;
             if let Some(u) = &l.unit {
@@ -52,7 +55,9 @@ impl SinkWriter {
     /// The layout outputs are written with before [`Self::put`].
     pub fn item_layout(format: &SinkFormat) -> Layout {
         match format {
-            SinkFormat::Lines | SinkFormat::Edits(_) => Layout::compact(),
+            SinkFormat::Lines | SinkFormat::Edits(_) | SinkFormat::Transformed(_) => {
+                Layout::compact()
+            }
             SinkFormat::Array(l) => l.element(),
             SinkFormat::Value(l) => l.clone(),
         }
@@ -68,10 +73,18 @@ impl SinkWriter {
     }
 
     /// Writes the next output (`complete`: not cut at [`Self::text_limit`]); `Edits`: one
-    /// encoded record, as is.
+    /// encoded record, as is; `Transformed`: one record of the new document.
     pub fn put(&mut self, text: &[u8], complete: bool) -> Result<(), String> {
         match &self.format {
             SinkFormat::Edits(_) => self.w.write_all(text).map_err(io_err)?,
+            SinkFormat::Transformed(t) => {
+                if self.n > 0 {
+                    self.w.write_all(&t.sep).map_err(io_err)?;
+                }
+                self.w.write_all(&t.lead).map_err(io_err)?;
+                self.w.write_all(text).map_err(io_err)?;
+                self.w.write_all(&t.term).map_err(io_err)?;
+            }
             SinkFormat::Lines => {
                 self.w.write_all(text).map_err(io_err)?;
                 self.w.write_all(b"\n").map_err(io_err)?;
@@ -108,6 +121,12 @@ impl SinkWriter {
     pub fn finish(mut self) -> Result<(), String> {
         match &self.format {
             SinkFormat::Lines | SinkFormat::Edits(_) => {}
+            SinkFormat::Transformed(t) => {
+                if self.n > 0 {
+                    self.w.write_all(&t.close).map_err(io_err)?;
+                }
+                self.w.write_all(&t.tail).map_err(io_err)?;
+            }
             SinkFormat::Array(l) => {
                 if self.n > 0 && l.is_pretty() {
                     let nl: &[u8] = if l.crlf { b"\r\n" } else { b"\n" };

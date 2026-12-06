@@ -937,6 +937,8 @@ A bottom panel, **Query (jq)** in the toolbar or Ctrl/Cmd+J; Ctrl+Enter runs, Es
 - **Whole-file mutation…** (editing mode, fully indexed; otherwise disabled with the reason): runs
   the filter on the whole file with the engine it fits (§16.9), plans its edits, shows a preview
   and on Apply commits them as one transaction (one Ctrl+Z).
+- **Transformed export (whole file)…** (fully indexed; editing mode not needed): the same filter
+  as a whole-file mutation, its result written to a new file instead (§16.10).
 - Live line while running: elapsed time, bytes read and MiB/s, records (skipped by the
   prefilter), record errors, outputs, worker RSS. Afterwards: output count, time, compile time,
   worker peak; jq errors, compile errors, stack overflow, memory limit and crashes in red, each
@@ -1176,8 +1178,10 @@ the whole file and changes the document with the result.
   place (n sections written)", "n sections in place, then m grown sections by block cloning
   (ReFS reflink)" or "a tail shift rewrites X after byte P" (with every pending edit, as the
   commit will find them) —, run / snapshot / planning times and the worker peak, warnings, and
-  the first 200 edits as JSON Path, old → new (one line each, cut at 160 characters). More than
-  10,000 edits never get here: the worker stops with the Transformed export… hint.
+  the first 200 edits as JSON Path, old → new (one line each, cut at 160 characters), and
+  Apply / Cancel / **Transformed export…** (§16.10; disabled with the reason on the general
+  engine). More than 10,000 edits never get here: the worker stops with the "Transformed export
+  (whole file)…" hint.
 - **Apply:** `commit_planned` → one `K_BATCH` transaction in the sidecar, labelled `jq: <filter>`
   (shortened); one Ctrl+Z undoes it. A document changed since the planning refuses it ("the
   document changed while the edits were prepared"); any edit meanwhile drops the run, the plan
@@ -1185,3 +1189,37 @@ the whole file and changes the document with the result.
 - **Measure mode:** `--mutate FILTER` adds a phase after the search: run, preview, apply and undo,
   with the engine, snapshot / run / planning / apply / undo times, the worker peak, the edit
   count, the save cost and the first edit (`testdata/measure.ps1`, §12).
+
+### 16.10 Transformed export of a whole-file mutation (`edits::transform_spec`, `stream.rs`)
+
+The way out when a whole-file mutation is too big for one undo step (more than 10,000 edits or
+64 MiB of new text): the filter runs exactly as in §16.9, and the changed document goes into a new
+file instead of the edit engine. **Transformed export (whole file)…** in the Query panel, or
+**Transformed export…** in the mutation preview, asks for the file (default `<name>.jq.<ext>`,
+never the open document) and starts it; the document is not touched, so editing mode is not
+needed.
+
+- **Engine:** the element engine only (§16.7: element-wise shapes on JSON, any filter on
+  NDJSON), same threads, same prefilter. The general engine's result is a lazily patched document
+  that only becomes edits, so it is refused with the reason.
+- **Sink** (`SinkFormat::Transformed`): `head`, then per record `lead` + text + `term` (`sep`
+  between records), `close` if any record was written, then `tail`. JSON: `head` is the document
+  up to and including the array's `[`, `tail` from its `]` to the end (together at most 64 MiB,
+  else refused), elements on their own lines with the array's indentation when it is pretty, on
+  one line when compact. NDJSON: no head or tail, every record a line with the document's line
+  break (`\r\n` if its first line has one). Head and tail travel in `Head` / `Tail` frames
+  after the snapshot (protocol version 6).
+- **Records** (`elementwise::transform`): a record the filter (or the prefilter) leaves alone is
+  copied byte for byte; one whose changes are only replaced values gets them spliced into its own
+  bytes; anything else (deletions, a new key, several results, more than 16 changes) is written
+  whole in its layout (§16.6). 0 results leave the record out, N results give N records.
+- **No edit limit;** the first failing record in file order fails the run ("… — nothing was
+  written"); the worker writes `<file>.tmp`, the parent renames it after `Done` and removes it
+  otherwise, as for every export.
+- **Status:** "Transformed export (engine) running…", then "Transformed export done … · N records
+  changed · written to <file>"; errors say "Not written: …".
+
+Tested (`jq_worker`): 60,000 changed elements (the mutation stops at 10,000) give the same bytes
+as editing would, with 1 and 4 threads; deleted / multiplied / rebuilt elements, compact and
+pretty arrays at the root and under keys equal jaq's value; NDJSON keeps untouched and
+prefilter-skipped lines and CRLF; a failing element leaves neither the file nor its temporary.

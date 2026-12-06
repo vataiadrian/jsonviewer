@@ -104,6 +104,58 @@ pub struct Shape<'a> {
 
 /// Runs `program` on `record` and returns its edits (none if nothing changed).
 pub fn mutate(program: &Program, record: &[u8], shape: &Shape<'_>) -> Result<Vec<Edit>, String> {
+    let (orig, results) = results(program, record, shape)?;
+    edits_of(record, shape, &orig, &results)
+}
+
+/// What a record becomes in a transformed export of a mutation: `None` when it stays as it is
+/// (its bytes are copied), else the texts of its results in its own layout — none (the record
+/// is left out), one, or several records in its place.
+pub fn transform(
+    program: &Program,
+    record: &[u8],
+    shape: &Shape<'_>,
+) -> Result<Option<Vec<String>>, String> {
+    let (orig, results) = results(program, record, shape)?;
+    let end = trim_end(record);
+    let mut d = Differ {
+        b: record,
+        shape,
+        edits: Vec::new(),
+        ranges: Vec::new(),
+        overflow: false,
+    };
+    if let [one] = results.as_slice() {
+        d.diff(&orig, one, 0, end, &mut Vec::new())?;
+        if d.edits.is_empty() && !d.overflow {
+            return Ok(None);
+        }
+        // Only values replaced: they go into the record's own bytes, the rest stays as it is.
+        if !d.overflow && d.edits.iter().all(|e| matches!(e, Edit::Replace { .. })) {
+            let mut spans: Vec<_> = d.ranges.iter().zip(&d.edits).collect();
+            spans.sort_by_key(|((s, _), _)| *s);
+            let mut out = Vec::with_capacity(end + 64);
+            let mut at = 0;
+            for (&(s, e), edit) in spans {
+                if let Edit::Replace { text, .. } = edit {
+                    out.extend_from_slice(record.get(at..s).unwrap_or(&[]));
+                    out.extend_from_slice(text.as_bytes());
+                    at = e;
+                }
+            }
+            out.extend_from_slice(record.get(at..end).unwrap_or(&[]));
+            return Ok(Some(vec![String::from_utf8_lossy(&out).into_owned()]));
+        }
+    }
+    results
+        .iter()
+        .map(|v| d.text(v, 0, end))
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
+}
+
+/// Runs `program` on `record`: the record parsed and the values that replace it.
+fn results(program: &Program, record: &[u8], shape: &Shape<'_>) -> Result<(Val, Vec<Val>), String> {
     let orig = val::parse(record, shape.depth)
         .map_err(|e| format!("not valid JSON: {} at byte {}", e.msg, e.offset))?;
     let input = match shape.keys {
@@ -136,17 +188,28 @@ pub fn mutate(program: &Program, record: &[u8], shape: &Shape<'_>) -> Result<Vec
         }
         None => outs,
     };
+    Ok((orig, results))
+}
+
+/// The edits turning `record` (parsed: `orig`) into `results`.
+fn edits_of(
+    record: &[u8],
+    shape: &Shape<'_>,
+    orig: &Val,
+    results: &[Val],
+) -> Result<Vec<Edit>, String> {
     let end = trim_end(record);
     let mut d = Differ {
         b: record,
         shape,
         edits: Vec::new(),
+        ranges: Vec::new(),
         overflow: false,
     };
-    match results.as_slice() {
+    match results {
         [] => Ok(vec![Edit::Delete { path: Vec::new() }]),
         [one] => {
-            d.diff(&orig, one, 0, end, &mut Vec::new())?;
+            d.diff(orig, one, 0, end, &mut Vec::new())?;
             if d.overflow {
                 let text = d.text(one, 0, end)?;
                 return Ok(vec![Edit::Replace {
@@ -190,6 +253,7 @@ pub fn diff_value(
         b,
         shape: &shape,
         edits: Vec::new(),
+        ranges: Vec::new(),
         overflow: false,
     };
     d.diff(orig, new, 0, end, &mut Vec::new())?;
@@ -216,6 +280,7 @@ pub fn text_like(v: &Val, b: &[u8], prefix: &[u8], doc_head: &[u8]) -> Result<St
         b,
         shape: &shape,
         edits: Vec::new(),
+        ranges: Vec::new(),
         overflow: false,
     };
     d.text(v, 0, b.len())
@@ -368,6 +433,8 @@ struct Differ<'a, 'b> {
     b: &'a [u8],
     shape: &'a Shape<'b>,
     edits: Vec<Edit>,
+    /// The byte range of every edit in `edits` (an insert's: where it would go).
+    ranges: Vec<(usize, usize)>,
     overflow: bool,
 }
 
@@ -402,20 +469,24 @@ impl Differ<'_, '_> {
         Ok(String::from_utf8_lossy(&out).into_owned())
     }
 
-    fn push(&mut self, e: Edit) {
+    fn push(&mut self, e: Edit, range: (usize, usize)) {
         if self.edits.len() >= MAX_ELEMENT_EDITS {
             self.overflow = true;
         } else {
             self.edits.push(e);
+            self.ranges.push(range);
         }
     }
 
     fn replace(&mut self, new: &Val, s: usize, e: usize, path: &[u64]) -> Result<(), String> {
         let text = self.text(new, s, e)?;
-        self.push(Edit::Replace {
-            path: path.to_vec(),
-            text,
-        });
+        self.push(
+            Edit::Replace {
+                path: path.to_vec(),
+                text,
+            },
+            (s, e),
+        );
         Ok(())
     }
 
@@ -455,7 +526,7 @@ impl Differ<'_, '_> {
                     path.push(i as u64);
                     match (o.get(&k), n.get(&k)) {
                         (Some(ov), Some(nv)) => self.diff(ov, nv, *cs, *ce, path)?,
-                        _ => self.push(Edit::Delete { path: path.clone() }),
+                        _ => self.push(Edit::Delete { path: path.clone() }, (*cs, *ce)),
                     }
                     path.pop();
                 }
@@ -463,12 +534,15 @@ impl Differ<'_, '_> {
                     // Laid out like the last member's value (or the object itself, if empty).
                     let (ls, le) = kids.last().map_or((s, e), |&(_, a, b)| (a, b));
                     let text = self.text(v, ls, le)?;
-                    self.push(Edit::Insert {
-                        parent: path.clone(),
-                        at: kids.len() as u64,
-                        key: Some(key),
-                        text,
-                    });
+                    self.push(
+                        Edit::Insert {
+                            parent: path.clone(),
+                            at: kids.len() as u64,
+                            key: Some(key),
+                            text,
+                        },
+                        (le, le),
+                    );
                 }
                 Ok(())
             }

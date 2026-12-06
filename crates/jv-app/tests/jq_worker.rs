@@ -1570,3 +1570,236 @@ fn a_lazy_mutation_needs_a_matching_snapshot() {
     );
     let _ = std::fs::remove_file(index);
 }
+
+// ---------------- transformed export of a whole-file mutation ----------------
+
+/// A mutation's transformed export through the worker: the new document, or the error (then
+/// neither the export nor its temporary exists).
+fn transform_via_worker(
+    name: &str,
+    text: &str,
+    format: Format,
+    filter: &str,
+    threads: u32,
+    prefilter: Option<Literal>,
+) -> (Result<String, String>, Run) {
+    let path = tmp(name, text.as_bytes());
+    let (src, skel, cfg) = open_edited(&path, text, format);
+    let keys = match format {
+        Format::Json => mutation::recognize(filter).unwrap().keys,
+        Format::Ndjson => Vec::new(),
+    };
+    let target = edits::target(&src, &skel, &cfg, &keys).unwrap();
+    let (pieces, add) = src.snapshot(target.start, target.end);
+    let mode = match format {
+        Format::Json => Mode::Elements,
+        Format::Ndjson => Mode::Lines,
+    };
+    let mut j = stream_job(&path, 0, mode, filter, threads);
+    j.offset = target.start;
+    j.pieces = pieces;
+    j.add = add;
+    j.prefilter = prefilter;
+    j.sink = Some(Sink {
+        path: PathBuf::new(),
+        format: SinkFormat::Transformed(Box::new(
+            edits::transform_spec(&src, &target, &keys).unwrap(),
+        )),
+    });
+    let out = fresh(&format!("{name}.out"));
+    let r = run_full(j, CAPS, Some(out.clone()), |_, _| {});
+    let res = match &r.outcome {
+        Some(Outcome::Done { halt: None }) => {
+            let s = std::fs::read_to_string(&out).unwrap();
+            std::fs::remove_file(&out).unwrap();
+            Ok(s)
+        }
+        Some(Outcome::Error(e)) => {
+            assert!(!out.exists(), "no export after an error");
+            assert!(
+                !client::export_tmp(&out).exists(),
+                "no temporary after an error"
+            );
+            Err(e.clone())
+        }
+        o => panic!("{filter}: {o:?}"),
+    };
+    (res, r)
+}
+
+/// Far beyond the 10,000-edit limit of a mutation: the new file is exactly what the edits
+/// would give (untouched elements byte for byte, the rest of the document copied), with any
+/// thread count.
+#[test]
+fn a_transformed_export_has_no_edit_limit() {
+    let text = items(60_000, |i| i * 2);
+    let want = items(60_000, |i| i * 2 + 1);
+    let filter = ".items[] |= (.score += 1)";
+    let (res, _) = mutate_via_worker("tx-limit.json", &text, Format::Json, filter, 4, None);
+    assert!(res.unwrap_err().contains("Transformed export (whole file)"));
+    for threads in [1, 4] {
+        let (res, r) = transform_via_worker("tx.json", &text, Format::Json, filter, threads, None);
+        let res = res.unwrap();
+        if res != want {
+            std::fs::write("/tmp/got.json", &res).unwrap();
+            std::fs::write("/tmp/want.json", &want).unwrap();
+        }
+        assert!(res == want, "{threads} threads");
+        assert_eq!(r.progress.outputs, 60_000);
+    }
+    // A sparse change keeps every other byte, like the edits do.
+    let filter = "(.items[] | select(.id % 7 == 0)).score |= . + 1";
+    let (by_edits, _) = mutate_via_worker("tx-s.json", &text, Format::Json, filter, 4, None);
+    let (res, r) = transform_via_worker("tx-s.json", &text, Format::Json, filter, 4, None);
+    assert!(res.unwrap() == by_edits.unwrap());
+    assert_eq!(r.progress.outputs, 60_000 / 7 + 1);
+}
+
+/// Deleted elements are left out, several results take one element's place, the layout is the
+/// array's (pretty or compact, at the root or under keys); the value is jaq's.
+#[test]
+fn a_transformed_export_follows_jaq() {
+    let pretty = items(3_000, |i| i);
+    let compact = format!(
+        "{{\"a\":{{\"b\":[{}]}},\"z\":true}}",
+        (0..3_000)
+            .map(|i| format!("{{\"id\":{i},\"v\":[{i}]}}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let root = format!(
+        "[\n{}\n]\n",
+        (0..3_000)
+            .map(|i| format!("\t{{\"id\": {i}}}"))
+            .collect::<Vec<_>>()
+            .join(",\n")
+    );
+    for (text, filter) in [
+        (&pretty, "del(.items[] | select(.id % 3 == 0))"),
+        (
+            &pretty,
+            ".items[] |= (if .id % 2 == 0 then (., {\"copy\": .id}) else . end)",
+        ),
+        (
+            &pretty,
+            ".items |= map(select(.id > 10) | {id, s: (.score * 2)})",
+        ),
+        (&compact, ".a.b[] |= (.v += [1] | .n = \"x\")"),
+        (&compact, "del(.a.b[] | select(.id < 2999))"),
+        (&root, ".[] |= {id: (.id + 1), more: {deep: [1, 2]}}"),
+        (&root, "del(.[])"),
+    ] {
+        let (res, _) = transform_via_worker("tx-jaq.json", text, Format::Json, filter, 4, None);
+        let res = res.unwrap();
+        assert!(
+            value_of(&res) == jaq_value(text, filter),
+            "{filter}: {res:.300}"
+        );
+        if !res.contains('\n') || text.ends_with('\n') {
+            assert_eq!(res.ends_with('\n'), text.ends_with('\n'), "{filter}");
+        }
+    }
+    // Layouts: a pretty array keeps its indentation, a compact one stays on one line; replaced
+    // values go into the element's own bytes, a new key rewrites the element in its layout.
+    let (res, _) = transform_via_worker(
+        "tx-lay.json",
+        &root,
+        Format::Json,
+        ".[] |= (if .id == 1 then .x = 1 elif .id == 2 then .id = 20 else . end)",
+        1,
+        None,
+    );
+    let want = root
+        .replace("\t{\"id\": 1}", "\t{\"id\":1,\"x\":1}")
+        .replace("\t{\"id\": 2}", "\t{\"id\": 20}");
+    assert!(res.unwrap() == want);
+    let (res, _) = transform_via_worker(
+        "tx-cmp.json",
+        &compact,
+        Format::Json,
+        "del(.a.b[] | select(.id > 0))",
+        1,
+        None,
+    );
+    assert_eq!(
+        res.unwrap(),
+        "{\"a\":{\"b\":[{\"id\":0,\"v\":[0]}]},\"z\":true}"
+    );
+    let (res, _) = transform_via_worker("tx-empty.json", &root, Format::Json, "del(.[])", 1, None);
+    assert_eq!(res.unwrap(), "[]\n");
+}
+
+/// NDJSON: a record per line (none: the line goes, N results: N lines); lines the prefilter
+/// skips are copied, not dropped; untouched lines keep their bytes.
+#[test]
+fn a_transformed_ndjson_export_keeps_every_untouched_line() {
+    let (text, _) = ndjson(30_000);
+    let filter = "(select(.i == 2500)).msg |= \"found\"";
+    let (res, r) = transform_via_worker(
+        "tx.jsonl",
+        &text,
+        Format::Ndjson,
+        filter,
+        4,
+        Some(Literal::Int(2500)),
+    );
+    assert!(r.progress.skipped > 25_000, "{:?}", r.progress);
+    let (by_edits, _) = mutate_via_worker(
+        "tx.jsonl",
+        &text,
+        Format::Ndjson,
+        filter,
+        4,
+        Some(Literal::Int(2500)),
+    );
+    assert!(res.unwrap() == by_edits.unwrap());
+    let filter = "if .i % 3 == 0 then empty elif .i % 3 == 1 then (., {i: -.i}) else .i += 1 end";
+    let (res, r) = transform_via_worker("tx2.jsonl", &text, Format::Ndjson, filter, 4, None);
+    let res = res.unwrap();
+    assert_eq!(r.progress.outputs, 30_000);
+    let want: Vec<String> = text
+        .lines()
+        .flat_map(|l| {
+            let mut v = value_of(l);
+            let i = v["i"].as_i64().unwrap();
+            match i % 3 {
+                0 => vec![],
+                1 => vec![l.to_owned(), format!("{{\"i\":{}}}", -i)],
+                _ => {
+                    v["i"] = (i + 1).into();
+                    vec![serde_json::to_string(&v).unwrap()]
+                }
+            }
+        })
+        .collect();
+    let got: Vec<&str> = res.lines().collect();
+    assert_eq!(got.len(), want.len());
+    for (g, w) in got.iter().zip(&want) {
+        assert!(value_of(g) == value_of(w), "{g} vs {w}");
+    }
+    assert!(
+        res.contains(text.lines().nth(1).unwrap()),
+        "untouched lines keep their bytes"
+    );
+    // CRLF documents keep CRLF.
+    let crlf = "{\"a\":1}\r\n{\"a\":2}\r\n";
+    let (res, _) = transform_via_worker("tx3.jsonl", crlf, Format::Ndjson, ".a += 1", 1, None);
+    assert_eq!(res.unwrap(), "{\"a\":2}\r\n{\"a\":3}\r\n");
+}
+
+/// The first failing record fails the run and leaves nothing behind.
+#[test]
+fn a_failing_transformed_export_writes_nothing() {
+    let text = items(30_000, |i| i);
+    let filter = ".items[] |= (if .id == 25000 then error(\"bad \\(.id)\") else . end)";
+    for threads in [1, 4] {
+        let (res, _) =
+            transform_via_worker("tx-f.json", &text, Format::Json, filter, threads, None);
+        let e = res.unwrap_err();
+        assert!(e.starts_with("element 25000 (at byte "), "{e}");
+        assert!(
+            e.contains("bad 25000") && e.ends_with("nothing was written"),
+            "{e}"
+        );
+    }
+}

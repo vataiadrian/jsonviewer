@@ -621,12 +621,25 @@ impl App {
         } else {
             Ok(())
         };
-        let act = self.query.panel(ui, &target, can_replace, can_mutate);
+        // A transformed export leaves the document alone: no editing mode needed.
+        let can_mutate_export = if d.indexing() || !d.skel.complete {
+            Err("The document is still being indexed")
+        } else {
+            Ok(())
+        };
+        let act = self
+            .query
+            .panel(ui, &target, can_replace, can_mutate, can_mutate_export);
         if act.mutate
             && let Some(d) = &self.doc
         {
             let ctx = self.ctx.clone();
             self.query.start_mutation(d, move || ctx.request_repaint());
+        }
+        if act.mutate_export {
+            // One button per frame: nothing else of `act` is set.
+            self.start_mutation_export();
+            return;
         }
         // The scope may have changed in the panel: the run uses the current one.
         let target = QueryUi::target(d, self.query.scope);
@@ -666,19 +679,42 @@ impl App {
         }
     }
 
+    /// Asks where the transformed export of the whole-file mutation in the Query panel goes
+    /// (suggested: `name.jq.ext` with the document's extension) and starts it.
+    fn start_mutation_export(&mut self) {
+        let Some(d) = self.doc.as_ref() else { return };
+        let ext = d
+            .path
+            .extension()
+            .map_or_else(|| "json".to_owned(), |e| e.to_string_lossy().into_owned());
+        let Some(path) = self.ask_export_target(&ext) else {
+            return;
+        };
+        if let Some(d) = &self.doc {
+            let ctx = self.ctx.clone();
+            self.query
+                .start_mutation_export(d, path, move || ctx.request_repaint());
+        }
+    }
+
     /// Asks where a query export goes; never onto the open document. A stream over an array
     /// suggests `.json` (one array), the rest `.jsonl`.
     fn query_export_target(&mut self, mode: JqMode) -> Option<std::path::PathBuf> {
-        let d = self.doc.as_ref()?;
-        let stem = d
-            .path
-            .file_stem()
-            .map_or_else(|| "query".to_owned(), |s| s.to_string_lossy().into_owned());
         let ext = if mode == JqMode::Elements {
             "json"
         } else {
             "jsonl"
         };
+        self.ask_export_target(ext)
+    }
+
+    /// Asks for an export file `name.jq.ext`; never the open document.
+    fn ask_export_target(&mut self, ext: &str) -> Option<std::path::PathBuf> {
+        let d = self.doc.as_ref()?;
+        let stem = d
+            .path
+            .file_stem()
+            .map_or_else(|| "query".to_owned(), |s| s.to_string_lossy().into_owned());
         let target = self
             .save_dialog()
             .set_file_name(format!("{stem}.jq.{ext}"))
@@ -1434,6 +1470,9 @@ impl App {
         }
         if let Some(m) = self.query.show_mutation(ctx) {
             self.apply_mutation(m);
+        }
+        if std::mem::take(&mut self.query.export_requested) {
+            self.start_mutation_export();
         }
         if let (Some(dlg), Some(d)) = (&mut self.dialog, &mut self.doc) {
             match dlg.show(ctx, d) {

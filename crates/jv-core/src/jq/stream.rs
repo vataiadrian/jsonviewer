@@ -16,7 +16,9 @@
 //! **Mutation** (`SinkFormat::Edits`, ARCHITECTURE.md §16.7): each record goes through
 //! [`elementwise::mutate`] instead; a changed record becomes one encoded [`RecordEdits`] in the
 //! sink. The first failing record in file order, or more than [`MAX_BATCH`] edits /
-//! [`MAX_BATCH_BYTES`] of text, fails the whole run.
+//! [`MAX_BATCH_BYTES`] of text, fails the whole run. A transformed export of a mutation
+//! (`SinkFormat::Transformed`) runs the same records through [`elementwise::transform`] and
+//! writes every record, changed or not, into the new document; it has no edit limit.
 //!
 //! **Prefilter gate**: the prefilter stays a necessary condition, but costs a scan per record.
 //! Once 64 MiB of records were tested and more than half of them passed, it is switched off
@@ -96,6 +98,9 @@ enum Item {
         ops: usize,
         text: usize,
     },
+    /// A record of a transformed export as it goes into the new document (a changed record
+    /// is counted with an [`Item::Count`] before its results).
+    Record(Vec<u8>),
 }
 
 struct Done {
@@ -412,7 +417,8 @@ fn eval(job: &Job, batches: Receiver<Batch>, results: Sender<Done>, stats: &Stat
     };
     let prefilter = job.prefilter.as_ref().and_then(Prefilter::of);
     let mutation = match job.sink.as_ref().map(|s| &s.format) {
-        Some(SinkFormat::Edits(spec)) => Some(spec),
+        Some(SinkFormat::Edits(spec)) => Some((spec, false)),
+        Some(SinkFormat::Transformed(t)) => Some((&t.edits, true)),
         _ => None,
     };
     let style = if job.pretty {
@@ -435,10 +441,11 @@ fn eval(job: &Job, batches: Receiver<Batch>, results: Sender<Done>, stats: &Stat
             halt: None,
             fail: None,
         };
-        if let Some(spec) = mutation {
+        if let Some((spec, transform)) = mutation {
             mutate_batch(
                 job,
                 spec,
+                transform,
                 &program,
                 &b,
                 &mut d,
@@ -554,12 +561,14 @@ fn prefilter_pass(
     pass
 }
 
-/// The mutation of one batch: every changed record becomes an [`Item::Edits`]; the first
-/// failing record ends the batch with [`Done::fail`].
+/// The mutation of one batch: every changed record becomes an [`Item::Edits`] (`transform`:
+/// every record an [`Item::Record`], changed or not); the first failing record ends the batch
+/// with [`Done::fail`].
 #[allow(clippy::too_many_arguments)]
 fn mutate_batch(
     job: &Job,
     spec: &EditsSpec,
+    transform: bool,
     program: &Program,
     b: &Batch,
     d: &mut Done,
@@ -595,11 +604,44 @@ fn mutate_batch(
             break;
         }
         let bytes = b.data.get(rec.start..rec.start + rec.len).unwrap_or(&[]);
+        // A record that keeps its bytes: left alone by the prefilter or by the filter.
+        let keep = |d: &mut Done| {
+            if transform {
+                let end = bytes
+                    .iter()
+                    .rposition(|c| !c.is_ascii_whitespace())
+                    .map_or(0, |i| i + 1);
+                d.items
+                    .push(Item::Record(bytes.get(..end).unwrap_or(&[]).to_vec()));
+            }
+        };
         if !prefilter_pass(prefilter, bytes, &mut scratch, sh.gate, stats) {
+            keep(d);
             continue;
         }
         let _permit =
             (bytes.len() > BUDGETED).then(|| sh.budget.take(bytes.len() as u64 * VAL_FACTOR));
+        if transform {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                elementwise::transform(program, bytes, &shape)
+            }))
+            .unwrap_or_else(|_| Err("internal error in jaq (panic)".into()));
+            match res {
+                Ok(None) => keep(d),
+                Ok(Some(texts)) => {
+                    stats.outputs.fetch_add(1, Ordering::Relaxed);
+                    d.items.push(Item::Count(1));
+                    d.items
+                        .extend(texts.into_iter().map(|t| Item::Record(t.into_bytes())));
+                }
+                Err(e) => {
+                    stats.errors.fetch_add(1, Ordering::Relaxed);
+                    d.fail = Some((rec.ordinal, rec.offset, cut(e, ERROR_TEXT)));
+                    break;
+                }
+            }
+            continue;
+        }
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             elementwise::mutate(program, bytes, &shape)
         }))
@@ -726,12 +768,16 @@ fn emit(
                         ops += n;
                         text_bytes += text;
                         let res = if ops > MAX_BATCH {
-                            Err(edits::too_many())
+                            Err(format!(
+                                "more than {MAX_BATCH} edits — too many for one undo step; use \
+                                 Transformed export (whole file)… to write the result to a new \
+                                 file"
+                            ))
                         } else if text_bytes > MAX_BATCH_BYTES {
                             Err(format!(
                                 "the changes are more than {} MiB of new text — too much for \
-                                 one undo step; use Transformed export… to write the result to \
-                                 a new file",
+                                 one undo step; use Transformed export (whole file)… to write \
+                                 the result to a new file",
                                 MAX_BATCH_BYTES >> 20
                             ))
                         } else if let Some(w) = &mut sink {
@@ -746,6 +792,15 @@ fn emit(
                         }
                         emitted += 1;
                     }
+                    Item::Record(bytes) => {
+                        if let Some(w) = &mut sink
+                            && let Err(e) = w.put(&bytes, true)
+                        {
+                            failed = Some(e);
+                            stop.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                    }
                 }
             }
             if failed.is_none()
@@ -756,8 +811,12 @@ fn emit(
                 } else {
                     "element"
                 };
+                let nothing = match job.sink.as_ref().map(|s| &s.format) {
+                    Some(SinkFormat::Transformed(_)) => "nothing was written",
+                    _ => "nothing was changed",
+                };
                 failed = Some(format!(
-                    "{what} {ordinal} (at byte {offset}): {msg} — nothing was changed"
+                    "{what} {ordinal} (at byte {offset}): {msg} — {nothing}"
                 ));
                 stop.store(true, Ordering::Relaxed);
             }

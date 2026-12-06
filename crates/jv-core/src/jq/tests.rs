@@ -451,6 +451,20 @@ fn a_job_with_a_large_snapshot_travels_in_chunks() {
             prefix: b"    ".to_vec(),
             doc_head: b"{\r\n  \"a\"".to_vec(),
         }),
+        // Head and tail beyond a frame travel in chunks of their own.
+        proto::SinkFormat::Transformed(Box::new(proto::TransformSpec {
+            edits: proto::EditsSpec {
+                keys: vec!["items".into()],
+                prefix: b"  ".to_vec(),
+                doc_head: b"{".to_vec(),
+            },
+            head: vec![b'h'; 1_200_000],
+            lead: b"\n  ".to_vec(),
+            sep: b",".to_vec(),
+            term: Vec::new(),
+            close: b"\n".to_vec(),
+            tail: vec![b't'; 700_000],
+        })),
     ] {
         let mut other = job.clone();
         other.sink = Some(proto::Sink {
