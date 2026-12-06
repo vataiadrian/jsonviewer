@@ -302,6 +302,137 @@ impl<'a> IndexView<'a> {
     }
 }
 
+impl IndexView<'_> {
+    /// The logical index as a plain [`Skeleton`] in logical offsets: navigating it over the
+    /// logical bytes (`len` of them) equals navigating through this view. The jq worker gets it
+    /// instead of indexing the document again (ARCHITECTURE.md §16.8). Line table and parse
+    /// errors are left out.
+    pub fn flatten(&self, len: u64) -> Skeleton {
+        let Some(m) = self.map else {
+            let mut s = self.skel.clone();
+            s.line_table.clear();
+            s.errors.clear();
+            return s;
+        };
+        let mut codes: Vec<u32> = (0..self.skel.containers.len() as u32).collect();
+        codes.extend(
+            (0..m.patch.overlays.len() as u32)
+                .filter_map(|k| ContainerId::Overlay(k).overlay_code()),
+        );
+        codes.extend(
+            (0..m.patch.frozen.len() as u32).filter_map(|k| ContainerId::Frozen(k).overlay_code()),
+        );
+        let mut root = None;
+        let mut rest = Vec::new();
+        for code in codes {
+            let Some(c) = self.container(code) else {
+                continue;
+            };
+            // Only the container navigation finds at its start (an overlay supersedes the base
+            // container or an older overlay there).
+            if code != 0 && self.big_at(c.start) != Some(code) {
+                continue;
+            }
+            let truncated = ContainerId::overlay_of(code).is_none()
+                && self.skel.container(code).is_some_and(|b| b.truncated);
+            let bc = BigContainer {
+                start: c.start,
+                end: c.end,
+                child_count: c.child_count,
+                parent: u32::MAX,
+                kind: c.kind,
+                depth: 0,
+                truncated,
+                checkpoints: self.logical_checkpoints(m, code, &c),
+            };
+            if code == 0 {
+                root = Some(bc);
+            } else if c.kind != ContainerKind::Root {
+                rest.push(bc);
+            }
+        }
+        rest.sort_by_key(|c| c.start);
+        rest.dedup_by_key(|c| c.start);
+        let mut containers: Vec<BigContainer> = root.into_iter().collect();
+        // Parents and depths from the nesting of the ranges (pre-order = start order).
+        let mut stack: Vec<u32> = Vec::new();
+        for mut c in rest {
+            while let Some(&top) = stack.last() {
+                let inside = containers
+                    .get(top as usize)
+                    .is_some_and(|p| c.start < p.end || p.end == OPEN_END);
+                if inside {
+                    break;
+                }
+                stack.pop();
+            }
+            c.parent = stack.last().copied().unwrap_or(0);
+            c.depth = stack.len() as u32 + 1;
+            stack.push(containers.len() as u32);
+            containers.push(c);
+        }
+        let mut s = Skeleton::empty(self.skel.format, len, self.skel.line_stride);
+        s.containers = containers;
+        s.complete = self.skel.complete;
+        s.indexed_until = if s.complete { len } else { 0 };
+        s
+    }
+
+    /// Every checkpoint of a container in logical coordinates, strictly ascending; the first
+    /// child (or the fallback right after the bracket) is always one.
+    fn logical_checkpoints(&self, m: &EditMap, idx: u32, c: &CView) -> Vec<Checkpoint> {
+        let Some(id) = self.id_of(idx) else {
+            return Vec::new();
+        };
+        let ordinal = |o: i64| u64::try_from(o).unwrap_or(0);
+        let mut v: Vec<(u64, u64)> = match ContainerId::overlay_of(idx) {
+            None => self.skel.container(idx).map_or_else(Vec::new, |bc| {
+                bc.checkpoints
+                    .iter()
+                    .filter_map(|ck| {
+                        let p = Self::skel_live(m, ck.offset)?;
+                        let b = i64::try_from(ck.ordinal).unwrap_or(i64::MAX);
+                        Some((p, ordinal(b + m.patch.d_all(id, p))))
+                    })
+                    .collect()
+            }),
+            Some(obj) => {
+                let frozen = matches!(obj, ContainerId::Frozen(_));
+                m.patch.overlay(obj).map_or_else(Vec::new, |o| {
+                    o.checkpoints
+                        .iter()
+                        .filter_map(|&(a, ord)| {
+                            let p = m.pieces.logical(a)?;
+                            let b = i64::try_from(ord).unwrap_or(i64::MAX);
+                            Some((p, ordinal(b + m.patch.d_overlay(id, frozen, p))))
+                        })
+                        .collect()
+                })
+            }
+        };
+        if let Some(r) = m.patch.res(id) {
+            v.extend(r.extras.iter().copied());
+        }
+        v.push(self.first(idx, c));
+        v.sort_by_key(|&(p, o)| (o, p));
+        let mut out: Vec<Checkpoint> = Vec::with_capacity(v.len());
+        for (p, o) in v {
+            match out.last_mut() {
+                // The same child twice (the fallback and the real start): the later offset.
+                Some(l) if l.ordinal == o => l.offset = l.offset.max(p),
+                Some(l) if p <= l.offset => {}
+                _ => out.push(Checkpoint {
+                    offset: p,
+                    ordinal: o,
+                }),
+            }
+        }
+        // Equal ordinals merged upwards may now overtake the next one.
+        out.dedup_by(|b, a| b.offset <= a.offset);
+        out
+    }
+}
+
 impl BigLookup for IndexView<'_> {
     fn big_child(&self, start: u64) -> Option<BigInfo> {
         let idx = self.big_at(start)?;

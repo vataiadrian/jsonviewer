@@ -5,8 +5,10 @@
 use super::engine::{Program, RunEnd};
 use super::proto::{self, Job, Mode, Msg, Output, Progress};
 use super::sink::SinkWriter;
-use super::{sandbox, stream, val, write};
+use super::{lazy, sandbox, stream, val, write};
 use crate::edit::reader::PieceReader;
+use crate::edit::{EditedSource, PieceTable};
+use crate::source::{Mode as SourceMode, Source};
 use std::io::{self, BufWriter, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -173,6 +175,9 @@ fn done_error(msg: impl Into<String>) -> Msg {
 }
 
 fn execute(job: &Job, out: &Out, stats: &Stats) -> Msg {
+    if job.mode == Mode::Document {
+        return document(job, out, stats);
+    }
     let t = Instant::now();
     let program = match Program::compile(&job.filter) {
         Ok(p) => p,
@@ -194,6 +199,7 @@ fn execute(job: &Job, out: &Out, stats: &Stats) -> Msg {
     match job.mode {
         Mode::Single if edits => done_error("an element-wise mutation needs a stream mode"),
         Mode::Lines | Mode::Elements => stream::run(job, out, stats),
+        Mode::Document => done_error("internal error: a document job in the node path"),
         Mode::Single => {
             let len = job.len();
             if len > job.limits.input {
@@ -248,6 +254,91 @@ fn execute(job: &Job, out: &Out, stats: &Stats) -> Msg {
                 RunEnd::Error(e) => done_error(e),
             }
         }
+    }
+}
+
+/// `Document`: the lazy engine on the whole document; its edits go to the sink.
+fn document(job: &Job, out: &Out, stats: &Stats) -> Msg {
+    // The index snapshot is read once: remove it at once, whatever comes next.
+    let snapshot = match &job.index {
+        Some(path) => {
+            let s = lazy::snapshot::read(path, job.len());
+            let _ = std::fs::remove_file(path);
+            s
+        }
+        None => return done_error("a whole-document mutation needs the document's index"),
+    };
+    let snapshot = match snapshot {
+        Ok(s) => s,
+        Err(e) => return done_error(format!("cannot read the index snapshot: {e}")),
+    };
+    let Some(sink) = job
+        .sink
+        .as_ref()
+        .filter(|s| matches!(s.format, proto::SinkFormat::Edits(_)))
+    else {
+        return done_error("a whole-document mutation writes edits");
+    };
+    if job.offset != 0 {
+        return done_error("a whole-document mutation runs on the whole document");
+    }
+    let t = Instant::now();
+    let program = match lazy::LazyProgram::compile(&job.filter) {
+        Ok(p) => p,
+        Err(e) => {
+            send(out, &Msg::CompileError(cut(e, MAX_TEXT)), true);
+            return Msg::Done {
+                halt: None,
+                error: None,
+            };
+        }
+    };
+    let micros = u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX);
+    send(out, &Msg::Compiled { micros }, true);
+    let base = match Source::open(&job.base, SourceMode::Mmap) {
+        Ok(s) => s,
+        Err(e) => return done_error(format!("cannot open the document: {e}")),
+    };
+    let base_len = base.len();
+    let mut src = EditedSource::new(base);
+    src.map.pieces = PieceTable::from_pieces(base_len, &job.pieces);
+    src.map.add = job.add.clone();
+    let len = src.len();
+    if len != job.len() {
+        return done_error("the document changed while the query started");
+    }
+    let d = lazy::Document {
+        src,
+        skel: snapshot.skel,
+        cfg: snapshot.cfg,
+        depth: job.limits.depth as usize,
+        limit: job.limits.input,
+    };
+    let rec = match lazy::mutate(&program, d) {
+        Ok(r) => r,
+        Err(e) => {
+            stats.errors.store(1, Ordering::Relaxed);
+            return done_error(e);
+        }
+    };
+    stats.bytes.store(len, Ordering::Relaxed);
+    stats.records.store(1, Ordering::Relaxed);
+    stats.outputs.store(1, Ordering::Relaxed);
+    let mut w = match SinkWriter::create(sink) {
+        Ok(w) => w,
+        Err(e) => return done_error(e),
+    };
+    if let Some(r) = rec
+        && let Err(e) = w.put(&super::edits::encode(&r), true)
+    {
+        return done_error(e);
+    }
+    if let Err(e) = w.finish() {
+        return done_error(e);
+    }
+    Msg::Done {
+        halt: None,
+        error: None,
     }
 }
 

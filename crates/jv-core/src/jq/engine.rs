@@ -9,17 +9,38 @@
 
 use jaq_core::compile::Filter;
 use jaq_core::load::{Arena, File, Loader};
+use jaq_core::native::Fun;
 use jaq_core::{Compiler, Ctx, Native, Vars, data};
 use jaq_json::Val;
 
-type D = data::JustLut<Val>;
+type D<V> = data::JustLut<V>;
 
 /// Native filters left out: `env` would expose the environment to query output and exports.
 const DENIED: &[&str] = &["env"];
 
-pub struct Program {
-    filter: Filter<Native<D>>,
+/// A value type jaq runs on: `Val`, or the lazy document value ([`super::lazy::Lv`]).
+pub trait Value: jaq_std::ValT + 'static {
+    /// The natives of `jaq-json` for this type (`length`, `has`, `tojson`, …).
+    fn natives() -> Vec<Fun<D<Self>>>;
+
+    /// The text of an uncaught error.
+    fn error_text(e: jaq_core::Error<Self>) -> String {
+        e.to_string()
+    }
 }
+
+impl Value for Val {
+    fn natives() -> Vec<Fun<D<Self>>> {
+        jaq_json::funs().collect()
+    }
+}
+
+pub struct Engine<V: Value> {
+    filter: Filter<Native<D<V>>>,
+}
+
+/// The engine on plain values.
+pub type Program = Engine<Val>;
 
 /// How a run ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,15 +107,15 @@ fn compile_error(code: &str, name: &str, u: &jaq_core::compile::Undefined) -> St
     format!("undefined {what} {}", at(code, name))
 }
 
-impl Program {
+impl<V: Value> Engine<V> {
     /// Compiles `code`; the error lists every problem, one per line.
     pub fn compile(code: &str) -> Result<Self, String> {
         let defs = jaq_core::defs()
             .chain(jaq_std::defs())
             .chain(jaq_json::defs());
-        let funs = jaq_core::funs()
-            .chain(jaq_std::funs().filter(|f| !DENIED.contains(&f.0)))
-            .chain(jaq_json::funs());
+        let funs = jaq_core::funs::<D<V>>()
+            .chain(jaq_std::funs::<D<V>>().filter(|f| !DENIED.contains(&f.0)))
+            .chain(V::natives());
         let arena = Arena::default();
         let modules = Loader::new(defs)
             .load(&arena, File { code, path: () })
@@ -127,8 +148,8 @@ impl Program {
     }
 
     /// Runs the filter on `input`; `each` gets every output and returns `false` to stop.
-    pub fn run(&self, input: Val, mut each: impl FnMut(Val) -> bool) -> RunEnd {
-        let ctx = Ctx::<D>::new(&self.filter.lut, Vars::new([]));
+    pub fn run(&self, input: V, mut each: impl FnMut(V) -> bool) -> RunEnd {
+        let ctx = Ctx::<D<V>>::new(&self.filter.lut, Vars::new([]));
         for r in self.filter.id.run((ctx, input)) {
             match r {
                 Ok(v) => {
@@ -138,7 +159,7 @@ impl Program {
                 }
                 Err(exn) => {
                     return match exn.get_err() {
-                        Ok(e) => RunEnd::Error(e.to_string()),
+                        Ok(e) => RunEnd::Error(V::error_text(e)),
                         Err(exn) => match exn.get_halt() {
                             Ok(code) => RunEnd::Halted(code),
                             Err(_) => RunEnd::Error("unexpected control flow (break?)".into()),

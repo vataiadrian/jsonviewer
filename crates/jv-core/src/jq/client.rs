@@ -97,6 +97,17 @@ fn kill(child: &Mutex<Child>, reason: &AtomicU8, why: u8) {
     }
 }
 
+/// Removes a scratch file when dropped.
+struct RemoveOnDrop(Option<PathBuf>);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        if let Some(p) = &self.0 {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
 /// Temporary file of an export to `target`: `name.ext.tmp` beside it (as the document export).
 pub fn export_tmp(target: &Path) -> PathBuf {
     let mut tmp: PathBuf = target.as_os_str().to_owned().into();
@@ -128,6 +139,9 @@ pub fn spawn(
         });
     }
     let sink_file = job.sink.as_ref().map(|s| s.path.clone());
+    // The index snapshot is the worker's to read: removed when the run ends, also when it
+    // cannot start (the guard drops) or is cancelled (the worker is killed).
+    let index_file = RemoveOnDrop(job.index.clone());
     let mut cmd = Command::new(exe);
     cmd.arg("--jq-worker")
         .stdin(Stdio::piped())
@@ -200,6 +214,7 @@ pub fn spawn(
                 let end = pump(stdout, caps, memory, &child, &reason, &send);
                 let _ = err_thread.join();
                 let status = child.lock().ok().and_then(|mut c| c.wait().ok());
+                drop(index_file);
                 let stderr = err_buf
                     .lock()
                     .map(|v| String::from_utf8_lossy(&v).into_owned())

@@ -8,6 +8,7 @@
 //! - [`edits`]: the parent side: the target array, the edits file, the batch.
 //! - [`elementwise`]: one record of such a mutation → edits of that record.
 //! - [`mutation`]: recognizes a whole-file mutation that runs element by element.
+//! - [`lazy`]: any whole-document mutation, on a lazy view of the document, single-threaded.
 //! - [`layout`]: compact / pretty layout of a result written into a document or an export;
 //!   `sink`: the output file (JSON Lines, one array, or one replacement value).
 //! - [`worker`]: the worker process; [`client`]: the parent side; [`sandbox`]: limits.
@@ -19,6 +20,7 @@ pub mod edits;
 pub mod elementwise;
 pub mod engine;
 pub mod layout;
+pub mod lazy;
 pub mod mutation;
 pub mod prefilter;
 pub mod proto;

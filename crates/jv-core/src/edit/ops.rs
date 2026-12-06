@@ -51,6 +51,14 @@ pub enum Op {
         path: Vec<u64>,
         values: Vec<String>,
     },
+    /// Two or more new children at position `at` of `parent`, in order, in one splice (each
+    /// with a key for objects): several new keys of an object, or elements appended to an
+    /// array, cannot be single inserts at one position in one batch.
+    InsertMany {
+        parent: Vec<u64>,
+        at: u64,
+        items: Vec<(Option<String>, String)>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -142,7 +150,7 @@ struct Plan {
     big_values: Vec<(u64, u64)>,
     /// Parent path and the key this plan adds to it (Insert / Rename into an object).
     parent: Vec<u64>,
-    claim: Option<String>,
+    claims: Vec<String>,
     is_delete: bool,
     select: Vec<u64>,
 }
@@ -438,7 +446,7 @@ fn plan(doc: &D<'_>, op: &Op, t: u64, ctx: &BatchCtx) -> Result<Plan, String> {
                 smalls: p.smalls.clone(),
                 big_values,
                 parent: p.path.clone(),
-                claim: None,
+                claims: Vec::new(),
                 is_delete: false,
                 rows: RowSplice {
                     parent: p.path.clone(),
@@ -485,7 +493,7 @@ fn plan(doc: &D<'_>, op: &Op, t: u64, ctx: &BatchCtx) -> Result<Plan, String> {
                 smalls: p.smalls.clone(),
                 big_values: Vec::new(),
                 parent: p.path.clone(),
-                claim: Some(key.clone()),
+                claims: vec![key.clone()],
                 is_delete: false,
                 rows: RowSplice {
                     parent: p.path.clone(),
@@ -499,135 +507,14 @@ fn plan(doc: &D<'_>, op: &Op, t: u64, ctx: &BatchCtx) -> Result<Plan, String> {
         }
         Op::Insert {
             parent,
-            at: k,
+            at,
             key,
             value,
-        } => {
-            let p = parent_of(doc, parent)?;
-            let k = *k;
-            if k > p.count {
-                return Err("invalid insert position".into());
-            }
-            if p.is_root && !ndjson {
-                return Err(
-                    "cannot insert at the root of a JSON file (it has a single root value)".into(),
-                );
-            }
-            let (text, kind) = check_draft(value, ndjson && p.is_root)?;
-            let mut warning = None;
-            let key_part = match (p.is_obj, key) {
-                (true, Some(key)) => {
-                    warning = dup_check(doc, &p, key, None)?;
-                    let sep = match doc.child(p.node, k.min(p.count.saturating_sub(1))) {
-                        Some(c) if p.count > 0 => key_sep(doc, &c),
-                        _ => b": ".to_vec(),
-                    };
-                    let mut v = encode_key(key).into_bytes();
-                    v.extend_from_slice(&sep);
-                    v
-                }
-                (true, None) => return Err("inserting into an object requires a key".into()),
-                (false, _) => Vec::new(),
-            };
-            let mut item = key_part.clone();
-            item.extend_from_slice(text.as_bytes());
-            let (at, insert, child_pos) = if p.is_root {
-                // NDJSON: one record per line.
-                if k < p.count {
-                    let c = doc.child(p.node, k).ok_or("target not found")?;
-                    ensure_indexed(doc, c.start)?;
-                    let mut ins = item.clone();
-                    ins.push(b'\n');
-                    (c.start, ins, c.start)
-                } else {
-                    let total = doc.src.len();
-                    ensure_indexed(doc, total)?;
-                    if !doc.ix.skel.complete {
-                        return Err("cannot append to the end of the file while indexing".into());
-                    }
-                    let last = total
-                        .checked_sub(1)
-                        .map(|i| doc.src.read_range(i, total).first().copied());
-                    let mut ins = Vec::new();
-                    if matches!(last, Some(Some(b)) if b != b'\n') {
-                        ins.push(b'\n');
-                    }
-                    let pos = total + ins.len() as u64;
-                    ins.extend_from_slice(&item);
-                    ins.push(b'\n');
-                    (total, ins, pos)
-                }
-            } else if p.count == 0 {
-                let open = match p.node {
-                    NodeRef::Small(s) => s,
-                    NodeRef::Big(i) => doc.ix.container(i).ok_or("parent not found")?.start,
-                };
-                ensure_indexed(doc, open + 1)?;
-                (open + 1, item.clone(), open + 1)
-            } else if k < p.count {
-                let c = doc.child(p.node, k).ok_or("target not found")?;
-                ensure_indexed(doc, c.start)?;
-                let mut ins = item.clone();
-                ins.push(b',');
-                ins.extend_from_slice(&element_ws(doc, &p, k)?);
-                (c.start, ins, c.start)
-            } else {
-                let last = doc
-                    .child(p.node, p.count - 1)
-                    .ok_or("last child not found")?;
-                let e = doc.value_end(&last);
-                ensure_indexed(doc, e)?;
-                let mut ins = Vec::new();
-                // A batch deleting every child leaves only the whitespace before the first one:
-                // the new child follows it without a separator, as it would one by one (appended
-                // first, then the others deleted with the comma after them).
-                if !ctx.deletes_all(parent, p.count) {
-                    ins.push(b',');
-                    ins.extend_from_slice(&ws_before(doc, last.start));
-                }
-                let pos = e + ins.len() as u64;
-                ins.extend_from_slice(&item);
-                (e, ins, pos)
-            };
-            let mut facts = Facts::default();
-            if let Some(id) = p.id {
-                facts.deltas.push((id, child_pos, false, 1));
-                facts.extras.push((id, child_pos, k));
-                if k < p.count {
-                    // the old k-th child now follows the new element (and its separator and
-                    // indentation)
-                    facts.extras.push((id, at + insert.len() as u64, k + 1));
-                }
-            }
-            let value_pos = child_pos + key_part.len() as u64;
-            let big_values: Vec<(u64, u64)> = (kind.is_container() && text.len() as u64 >= t)
-                .then_some((value_pos, text.len() as u64))
-                .into_iter()
-                .collect();
-            let mut sel = parent.clone();
-            sel.push(k);
-            Ok(Plan {
-                at,
-                remove: 0,
-                insert,
-                facts,
-                next_extra: None,
-                smalls: p.smalls.clone(),
-                big_values,
-                parent: p.path.clone(),
-                claim: key.clone().filter(|_| p.is_obj),
-                is_delete: false,
-                rows: RowSplice {
-                    parent: p.path.clone(),
-                    at: k,
-                    removed: 0,
-                    inserted: 1,
-                    collapse: None,
-                },
-                label: format!("{} inserted", label_child(doc, parent, k)),
-                warning,
-                select: sel,
-            })
+        } => plan_insert(doc, parent, *at, &[(key.as_ref(), value)], t, ctx),
+        Op::InsertMany { parent, at, items } => {
+            let items: Vec<(Option<&String>, &String)> =
+                items.iter().map(|(k, v)| (k.as_ref(), v)).collect();
+            plan_insert(doc, parent, *at, &items, t, ctx)
         }
         Op::ReplaceMany { path, values } => plan_replace_many(doc, path, values, t, ctx),
         Op::Delete { path } => {
@@ -692,7 +579,7 @@ fn plan(doc: &D<'_>, op: &Op, t: u64, ctx: &BatchCtx) -> Result<Plan, String> {
                 smalls: p.smalls.clone(),
                 big_values: Vec::new(),
                 parent: p.path.clone(),
-                claim: None,
+                claims: Vec::new(),
                 is_delete: true,
                 rows: RowSplice {
                     parent: p.path.clone(),
@@ -710,6 +597,190 @@ fn plan(doc: &D<'_>, op: &Op, t: u64, ctx: &BatchCtx) -> Result<Plan, String> {
 }
 
 /// [`Op::ReplaceMany`]: child `k` becomes `values`, separated as its siblings are.
+/// [`Op::Insert`] / [`Op::InsertMany`]: the `items` (key for objects, value text) become the
+/// children `k..k + n` of `parent`, in one splice.
+fn plan_insert(
+    doc: &D<'_>,
+    parent: &[u64],
+    k: u64,
+    items: &[(Option<&String>, &String)],
+    t: u64,
+    ctx: &BatchCtx,
+) -> Result<Plan, String> {
+    let ndjson = doc.ix.format() == Format::Ndjson;
+    let p = parent_of(doc, parent)?;
+    let n = items.len() as u64;
+    if n == 0 {
+        return Err("nothing to insert".into());
+    }
+    if k > p.count {
+        return Err("invalid insert position".into());
+    }
+    if p.is_root && !ndjson {
+        return Err("cannot insert at the root of a JSON file (it has a single root value)".into());
+    }
+    let sep = if p.is_obj {
+        match doc.child(p.node, k.min(p.count.saturating_sub(1))) {
+            Some(c) if p.count > 0 => key_sep(doc, &c),
+            _ => b": ".to_vec(),
+        }
+    } else {
+        Vec::new()
+    };
+    // Between two new children: a line break (NDJSON), else a comma and the element whitespace.
+    let joiner: Vec<u8> = if p.is_root {
+        b"\n".to_vec()
+    } else if p.count == 0 {
+        b",".to_vec()
+    } else {
+        let mut j = b",".to_vec();
+        if k < p.count {
+            j.extend_from_slice(&element_ws(doc, &p, k)?);
+        } else {
+            let last = doc
+                .child(p.node, p.count - 1)
+                .ok_or("last child not found")?;
+            j.extend_from_slice(&ws_before(doc, last.start));
+        }
+        j
+    };
+    let mut warning = None;
+    let mut claims: Vec<String> = Vec::new();
+    let mut item: Vec<u8> = Vec::new();
+    // Per child: start of the child and of its value in `item`, value length, container.
+    let mut starts: Vec<(usize, usize, usize, bool)> = Vec::with_capacity(items.len());
+    for (j, (key, value)) in items.iter().enumerate() {
+        let (text, kind) = check_draft(value, ndjson && p.is_root)?;
+        if j > 0 {
+            item.extend_from_slice(&joiner);
+        }
+        let child = item.len();
+        match (p.is_obj, key) {
+            (true, Some(key)) => {
+                if let Some(w) = dup_check(doc, &p, key, None)? {
+                    warning = Some(w);
+                }
+                if claims.iter().any(|c| c == *key) {
+                    return Err(format!("the key {key:?} is inserted twice"));
+                }
+                claims.push((*key).clone());
+                item.extend_from_slice(encode_key(key).as_bytes());
+                item.extend_from_slice(&sep);
+            }
+            (true, None) => return Err("inserting into an object requires a key".into()),
+            (false, _) => {}
+        }
+        starts.push((child, item.len(), text.len(), kind.is_container()));
+        item.extend_from_slice(text.as_bytes());
+    }
+    let (at, insert, child_pos) = if p.is_root {
+        // NDJSON: one record per line.
+        if k < p.count {
+            let c = doc.child(p.node, k).ok_or("target not found")?;
+            ensure_indexed(doc, c.start)?;
+            let mut ins = item.clone();
+            ins.push(b'\n');
+            (c.start, ins, c.start)
+        } else {
+            let total = doc.src.len();
+            ensure_indexed(doc, total)?;
+            if !doc.ix.skel.complete {
+                return Err("cannot append to the end of the file while indexing".into());
+            }
+            let last = total
+                .checked_sub(1)
+                .map(|i| doc.src.read_range(i, total).first().copied());
+            let mut ins = Vec::new();
+            if matches!(last, Some(Some(b)) if b != b'\n') {
+                ins.push(b'\n');
+            }
+            let pos = total + ins.len() as u64;
+            ins.extend_from_slice(&item);
+            ins.push(b'\n');
+            (total, ins, pos)
+        }
+    } else if p.count == 0 {
+        let open = match p.node {
+            NodeRef::Small(s) => s,
+            NodeRef::Big(i) => doc.ix.container(i).ok_or("parent not found")?.start,
+        };
+        ensure_indexed(doc, open + 1)?;
+        (open + 1, item.clone(), open + 1)
+    } else if k < p.count {
+        let c = doc.child(p.node, k).ok_or("target not found")?;
+        ensure_indexed(doc, c.start)?;
+        let mut ins = item.clone();
+        ins.push(b',');
+        ins.extend_from_slice(&element_ws(doc, &p, k)?);
+        (c.start, ins, c.start)
+    } else {
+        let last = doc
+            .child(p.node, p.count - 1)
+            .ok_or("last child not found")?;
+        let e = doc.value_end(&last);
+        ensure_indexed(doc, e)?;
+        let mut ins = Vec::new();
+        // A batch deleting every child leaves only the whitespace before the first one: the new
+        // child follows it without a separator, as it would one by one (appended first, then
+        // the others deleted with the comma after them).
+        if !ctx.deletes_all(parent, p.count) {
+            ins.push(b',');
+            ins.extend_from_slice(&ws_before(doc, last.start));
+        }
+        let pos = e + ins.len() as u64;
+        ins.extend_from_slice(&item);
+        (e, ins, pos)
+    };
+    let mut facts = Facts::default();
+    if let Some(id) = p.id {
+        facts.deltas.push((id, child_pos, false, n as i64));
+        for (j, &(child, ..)) in starts.iter().enumerate() {
+            facts
+                .extras
+                .push((id, child_pos + child as u64, k + j as u64));
+        }
+        if k < p.count {
+            // the old k-th child now follows the new elements (and their separator and
+            // indentation)
+            facts.extras.push((id, at + insert.len() as u64, k + n));
+        }
+    }
+    let big_values: Vec<(u64, u64)> = starts
+        .iter()
+        .filter(|&&(_, _, len, container)| container && len as u64 >= t)
+        .map(|&(_, value, len, _)| (child_pos + value as u64, len as u64))
+        .collect();
+    let mut sel = parent.to_vec();
+    sel.push(k);
+    let label = if n == 1 {
+        format!("{} inserted", label_child(doc, parent, k))
+    } else {
+        format!("{n} children inserted at {}", label_child(doc, parent, k))
+    };
+    Ok(Plan {
+        at,
+        remove: 0,
+        insert,
+        facts,
+        next_extra: None,
+        smalls: p.smalls.clone(),
+        big_values,
+        parent: p.path.clone(),
+        claims: if p.is_obj { claims } else { Vec::new() },
+        is_delete: false,
+        rows: RowSplice {
+            parent: p.path.clone(),
+            at: k,
+            removed: 0,
+            inserted: n,
+            collapse: None,
+        },
+        label,
+        warning,
+        select: sel,
+    })
+}
+
 fn plan_replace_many(
     doc: &D<'_>,
     path: &[u64],
@@ -785,7 +856,7 @@ fn plan_replace_many(
         smalls: p.smalls.clone(),
         big_values,
         parent: p.path.clone(),
-        claim: None,
+        claims: Vec::new(),
         is_delete: false,
         rows: RowSplice {
             parent: p.path.clone(),
@@ -819,7 +890,7 @@ fn op_path(op: &Op) -> std::borrow::Cow<'_, [u64]> {
         | Op::Rename { path, .. }
         | Op::Delete { path }
         | Op::ReplaceMany { path, .. } => std::borrow::Cow::Borrowed(path),
-        Op::Insert { parent, at, .. } => {
+        Op::Insert { parent, at, .. } | Op::InsertMany { parent, at, .. } => {
             let mut p = parent.clone();
             p.push(*at);
             std::borrow::Cow::Owned(p)
@@ -1088,14 +1159,14 @@ impl EditedSource {
         }
         let mut claims: HashMap<(&[u64], &str), usize> = HashMap::new();
         for (i, p) in &plans {
-            if let Some(k) = &p.claim
-                && let Some(j) = claims.insert((p.parent.as_slice(), k.as_str()), *i)
-            {
-                return Err(format!(
-                    "edits {} and {} add the key {k:?} to the same object",
-                    j.min(*i) + 1,
-                    j.max(*i) + 1
-                ));
+            for k in &p.claims {
+                if let Some(j) = claims.insert((p.parent.as_slice(), k.as_str()), *i) {
+                    return Err(format!(
+                        "edits {} and {} add the key {k:?} to the same object",
+                        j.min(*i) + 1,
+                        j.max(*i) + 1
+                    ));
+                }
             }
         }
         let new_bytes: usize = plans.iter().map(|(_, p)| p.insert.len()).sum();

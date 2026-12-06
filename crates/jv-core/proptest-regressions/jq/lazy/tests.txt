@@ -1,0 +1,10 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 2971d42cc144284f3d483e31b9444833b7b800b1fc8a0513d52d4d3ccc289165 # shrinks to doc = Object {"b": Object {}}, f = 27, pretty = false, small = 0
+cc 8dff0921b3cc4d0c91263189ee8f608fa8e7a60c6840387ddabddbda7130c05b # shrinks to doc = Object {}, f = 17, pretty = false, small = 0, pick = 0
+cc a43799629e3cb1b02e145abe643999b1a3ee0de3fabc6c6388627f568e56cb72 # shrinks to doc = Object {"a": Array [Number(1.1), Object {"a": String("aa"), "b": Number(1.1)}, Null, Null, Number(1.1)], "b": Array [Array [Null, Null], Null]}, f = 17, pretty = false, small = 0
+cc 0af8472de8441995e3775883b878f8d5cd9cca03ffce49c90c9199f9aa993ffb # shrinks to doc = Object {"a": Array [Array [Null]]}, f = 48, pretty = true, small = 1, pick = 1

@@ -147,7 +147,17 @@ impl Case {
         let doc = Doc::with_index(&self.src, self.src.index(&self.skel), &self.cfg);
         let got = root_tree(&doc);
         assert_eq!(got, want, "document: {}", String::from_utf8_lossy(&bytes));
+        // The flattened logical index (the jq worker's snapshot) navigates the same.
+        let flat = self.src.index(&self.skel).flatten(self.src.len());
+        let fdoc = Doc::new(&self.src, &flat, &self.cfg);
+        assert_eq!(
+            root_tree(&fdoc),
+            want,
+            "flattened index, document: {}",
+            String::from_utf8_lossy(&bytes)
+        );
         // locate: every value start points to the matching path.
+        let flat_doc = fdoc;
         let fdoc = Doc::new(&bytes[..], &fresh, &self.cfg);
         // On a closing bracket / separator, `locate` of a large and a small container answers
         // differently (both acceptably) — so only value bytes are compared.
@@ -166,6 +176,8 @@ impl Case {
                 "locate({off}) in document: {}",
                 String::from_utf8_lossy(&bytes)
             );
+            let c: Vec<u64> = flat_doc.locate(off).iter().map(|c| c.ordinal).collect();
+            assert_eq!(c, b, "flattened locate({off})");
         }
         got
     }
@@ -230,11 +242,27 @@ fn random_op(v: &Value, ndjson: bool, pick: usize, kind: usize, snip: usize) -> 
                 Value::Object(o) => o.len(),
                 _ => 0,
             } as u64;
-            Op::Insert {
-                parent,
-                at: (snip as u64) % (n + 1),
-                key: is_obj.then(|| format!("n{snip}")),
-                value,
+            let at = (snip as u64) % (n + 1);
+            if snip % 4 == 1 {
+                Op::InsertMany {
+                    parent,
+                    at,
+                    items: (0..2 + snip % 3)
+                        .map(|j| {
+                            (
+                                is_obj.then(|| format!("n{snip}_{j}")),
+                                snippet(snip / 4 + j),
+                            )
+                        })
+                        .collect(),
+                }
+            } else {
+                Op::Insert {
+                    parent,
+                    at,
+                    key: is_obj.then(|| format!("n{snip}")),
+                    value,
+                }
             }
         }
         3 | 4 => Op::Delete { path },
@@ -1606,7 +1634,7 @@ fn live_reflink_large_file_clones_almost_everything() {
 /// ops at one path (a member's key comes before its value).
 fn op_key(op: &Op) -> (Vec<u64>, u8) {
     match op {
-        Op::Insert { parent, at, .. } => {
+        Op::Insert { parent, at, .. } | Op::InsertMany { parent, at, .. } => {
             let mut p = parent.clone();
             p.push(*at);
             (p, 0)
@@ -2115,6 +2143,95 @@ fn replace_many_equals_replace_then_inserts() {
     for (path, n) in [(vec![0, 1], 2), (vec![0], 2), (vec![0, 0, 0], 1)] {
         let values = vec!["1".to_owned(); n];
         assert!(c.apply(&Op::ReplaceMany { path, values }).is_err());
+    }
+    let _ = std::fs::remove_file(&c.path);
+}
+
+/// `InsertMany(k, [a, b, c])` ≡ `Insert(k, a)`, `Insert(k + 1, b)`, `Insert(k + 2, c)`: same
+/// bytes and structure in empty / compact / pretty arrays and objects, NDJSON, at the start,
+/// middle and end, with values big enough to be promoted (T = 48 here).
+#[test]
+fn insert_many_equals_inserts() {
+    let big = format!(
+        "[{}]",
+        (0..30).map(|i| i.to_string()).collect::<Vec<_>>().join(",")
+    );
+    let cases: Vec<(&str, Format, Vec<u64>, u64, bool)> = vec![
+        ("[[]]", Format::Json, vec![0, 0], 0, false),
+        ("[1,2,3]", Format::Json, vec![0], 0, false),
+        ("[1,2,3]", Format::Json, vec![0], 1, false),
+        ("[1,2,3]", Format::Json, vec![0], 3, false),
+        ("[\n  1,\n  2\n]", Format::Json, vec![0], 0, false),
+        ("[\n  1,\n  2\n]", Format::Json, vec![0], 2, false),
+        ("{}", Format::Json, vec![0], 0, true),
+        ("{\"a\": 1, \"b\": 2}", Format::Json, vec![0], 1, true),
+        (
+            "{\n  \"a\": 1,\n  \"b\": 2\n}",
+            Format::Json,
+            vec![0],
+            2,
+            true,
+        ),
+        ("{\"a\":1}\n{\"b\":2}\n", Format::Ndjson, vec![], 1, false),
+        ("{\"a\":1}\n{\"b\":2}\n", Format::Ndjson, vec![], 2, false),
+        ("{\"a\":1}\n{\"b\":2}", Format::Ndjson, vec![], 2, false),
+    ];
+    for (doc, format, parent, at, is_obj) in cases {
+        for values in [
+            vec!["7".to_owned(), "{\"x\": 1}".to_owned()],
+            vec!["{\"s\":1}".to_owned(), big.clone(), "{}".to_owned()],
+        ] {
+            let items: Vec<(Option<String>, String)> = values
+                .iter()
+                .enumerate()
+                .map(|(j, v)| (is_obj.then(|| format!("k{j}")), v.clone()))
+                .collect();
+            let mut a = open(doc.as_bytes(), format, Mode::Mmap);
+            let mut b = open(doc.as_bytes(), format, Mode::Mmap);
+            a.apply(&Op::InsertMany {
+                parent: parent.clone(),
+                at,
+                items: items.clone(),
+            })
+            .unwrap();
+            for (j, (key, value)) in items.iter().enumerate() {
+                b.apply(&Op::Insert {
+                    parent: parent.clone(),
+                    at: at + j as u64,
+                    key: key.clone(),
+                    value: value.clone(),
+                })
+                .unwrap();
+            }
+            assert_eq!(
+                String::from_utf8_lossy(&a.bytes()),
+                String::from_utf8_lossy(&b.bytes()),
+                "{doc:?} {parent:?} {at} {values:?}"
+            );
+            assert_eq!(a.check(), b.check());
+            a.src.undo().unwrap();
+            assert_eq!(a.bytes(), doc.as_bytes());
+            a.check();
+            let _ = std::fs::remove_file(&a.path);
+            let _ = std::fs::remove_file(&b.path);
+        }
+    }
+    // Refused: a key twice, a missing key, nothing to insert.
+    let mut c = open(b"{\"a\": [1], \"b\": 2}", Format::Json, Mode::Mmap);
+    let k = |s: &str| (Some(s.to_owned()), "1".to_owned());
+    for items in [
+        vec![k("x"), k("x")],
+        vec![k("x"), (None, "1".to_owned())],
+        vec![],
+    ] {
+        assert!(
+            c.apply(&Op::InsertMany {
+                parent: vec![0],
+                at: 0,
+                items
+            })
+            .is_err()
+        );
     }
     let _ = std::fs::remove_file(&c.path);
 }

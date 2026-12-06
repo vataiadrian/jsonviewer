@@ -59,7 +59,12 @@ fn indent_at(doc: &[u8], offset: usize) -> Vec<u8> {
 }
 
 /// What the parent and the worker do, in process: the mutated document, or the error.
-fn ours(doc: &[u8], format: Format, filter: &str, small: bool) -> Result<Vec<u8>, String> {
+pub(super) fn ours(
+    doc: &[u8],
+    format: Format,
+    filter: &str,
+    small: bool,
+) -> Result<Vec<u8>, String> {
     let mut cfg = IndexConfig::new(format);
     if small {
         cfg.big_threshold = 64;
@@ -125,7 +130,7 @@ fn ours(doc: &[u8], format: Format, filter: &str, small: bool) -> Result<Vec<u8>
 
 /// jaq on the whole document: `Some(values)` (one per output; NDJSON: every line's outputs) or
 /// `None` where a mutation must fail (an error; for a JSON document not exactly one output).
-fn jaq(doc: &[u8], format: Format, filter: &str) -> Option<Vec<Val>> {
+pub(super) fn jaq(doc: &[u8], format: Format, filter: &str) -> Option<Vec<Val>> {
     let p = Program::compile(filter).unwrap();
     let inputs: Vec<&[u8]> = match format {
         Format::Json => vec![doc],
@@ -186,7 +191,7 @@ fn check(doc: &[u8], format: Format, filter: &str, small: bool) {
 }
 
 /// Element-wise filters (all recognized), with 0, 1 and 2+ outputs per element.
-const FILTERS: &[&str] = &[
+pub(super) const FILTERS: &[&str] = &[
     ".users[] |= empty",
     ".users[] |= (., .)",
     ".users[] |= (if type == \"object\" then (.a, .b) else empty end)",
@@ -215,7 +220,7 @@ const FILTERS: &[&str] = &[
     ".users[] |= if type == \"object\" then .id |= (., 0) else . end",
 ];
 
-fn element() -> impl Strategy<Value = Value> {
+pub(super) fn element() -> impl Strategy<Value = Value> {
     let leaf = prop_oneof![
         Just(Value::Null),
         any::<bool>().prop_map(Value::Bool),

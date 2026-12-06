@@ -3,7 +3,7 @@
 //! [`EditedSource::edit_many`] batch, after checking that every record still is where the
 //! worker saw it.
 //!
-//! Edits file: `JVEDITS1`, then per changed record `[u64 ordinal][u64 offset][u32 n]` and `n`
+//! Edits file: `JVEDITS2`, then per changed record `[u64 ordinal][u64 offset][u32 n]` and `n`
 //! edits `[u8 kind]…` (paths `[u32 len][u64…]`, texts `[u64 len][bytes]`), all little-endian.
 
 use super::elementwise::Edit;
@@ -19,12 +19,13 @@ use crate::text::decode_string;
 use crate::window::Kind;
 use std::io::{self, Read, Write};
 
-pub const MAGIC: &[u8; 8] = b"JVEDITS1";
+pub const MAGIC: &[u8; 8] = b"JVEDITS2";
 
 const K_REPLACE: u8 = 1;
 const K_DELETE: u8 = 2;
 const K_INSERT: u8 = 3;
 const K_REPLACE_MANY: u8 = 4;
+const K_INSERT_MANY: u8 = 5;
 
 /// The edits of one record.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,7 +49,11 @@ impl RecordEdits {
             .iter()
             .map(|e| match e {
                 Edit::Replace { text, .. } | Edit::Insert { text, .. } => text.len(),
-                Edit::ReplaceMany { texts } => texts.iter().map(String::len).sum(),
+                Edit::ReplaceMany { texts, .. } => texts.iter().map(String::len).sum(),
+                Edit::InsertMany { items, .. } => items
+                    .iter()
+                    .map(|(k, v)| k.as_ref().map_or(0, String::len) + v.len())
+                    .sum(),
                 Edit::Delete { .. } => 0,
             })
             .sum()
@@ -104,10 +109,27 @@ pub fn encode(r: &RecordEdits) -> Vec<u8> {
                 }
                 text(&mut w, t);
             }
-            Edit::ReplaceMany { texts } => {
+            Edit::ReplaceMany { path: p, texts } => {
                 w.push(K_REPLACE_MANY);
+                path(&mut w, p);
                 w.extend_from_slice(&(texts.len() as u32).to_le_bytes());
                 for t in texts {
+                    text(&mut w, t);
+                }
+            }
+            Edit::InsertMany { parent, at, items } => {
+                w.push(K_INSERT_MANY);
+                path(&mut w, parent);
+                w.extend_from_slice(&at.to_le_bytes());
+                w.extend_from_slice(&(items.len() as u32).to_le_bytes());
+                for (k, t) in items {
+                    match k {
+                        Some(k) => {
+                            w.push(1);
+                            text(&mut w, k);
+                        }
+                        None => w.push(0),
+                    }
                     text(&mut w, t);
                 }
             }
@@ -220,13 +242,32 @@ pub fn decode(mut input: impl Read) -> Result<Vec<RecordEdits>, String> {
                     }
                 }
                 K_REPLACE_MANY => {
+                    let path = r.path()?;
                     let m = r.u32()? as usize;
                     if m > MAX_BATCH {
                         return Err(bad("values"));
                     }
                     Edit::ReplaceMany {
+                        path,
                         texts: (0..m).map(|_| r.text()).collect::<Result<_, _>>()?,
                     }
+                }
+                K_INSERT_MANY => {
+                    let parent = r.path()?;
+                    let at = r.u64()?;
+                    let m = r.u32()? as usize;
+                    if m > MAX_BATCH {
+                        return Err(bad("values"));
+                    }
+                    let mut items = Vec::with_capacity(m.min(1024));
+                    for _ in 0..m {
+                        let key = match r.u8()? {
+                            0 => None,
+                            _ => Some(r.text()?),
+                        };
+                        items.push((key, r.text()?));
+                    }
+                    Edit::InsertMany { parent, at, items }
                 }
                 _ => return Err(bad("kind")),
             });
@@ -262,6 +303,16 @@ pub struct Target {
     /// Its logical byte range (NDJSON: the whole document).
     pub start: u64,
     pub end: u64,
+}
+
+/// The target of a whole-document mutation ([`super::lazy`]): the top-level value is record 0
+/// of the virtual root.
+pub fn document_target(src: &EditedSource) -> Target {
+    Target {
+        path: Vec::new(),
+        start: 0,
+        end: src.len(),
+    }
 }
 
 /// Finds the array at the object keys `keys` (JSON), or the root of an NDJSON document.
@@ -382,9 +433,14 @@ pub fn to_ops(target: &Target, records: &[RecordEdits]) -> Vec<Op> {
                     key: key.clone(),
                     value: text.clone(),
                 },
-                Edit::ReplaceMany { texts } => Op::ReplaceMany {
-                    path: joined(&target.path, r.ordinal, &[]),
+                Edit::ReplaceMany { path, texts } => Op::ReplaceMany {
+                    path: joined(&target.path, r.ordinal, path),
                     values: texts.clone(),
+                },
+                Edit::InsertMany { parent, at, items } => Op::InsertMany {
+                    parent: joined(&target.path, r.ordinal, parent),
+                    at: *at,
+                    items: items.clone(),
                 },
             });
         }

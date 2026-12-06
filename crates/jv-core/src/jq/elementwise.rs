@@ -38,10 +38,55 @@ pub enum Edit {
         key: Option<String>,
         text: String,
     },
-    /// The record replaced by two or more values.
+    /// The value at `path` (an array element) replaced by two or more values.
     ReplaceMany {
+        path: Vec<u64>,
         texts: Vec<String>,
     },
+    /// Children `at..` of `parent`, inserted in one splice (keys for an object).
+    InsertMany {
+        parent: Vec<u64>,
+        at: u64,
+        items: Vec<(Option<String>, String)>,
+    },
+}
+
+impl Edit {
+    /// The edit with `prefix` before its path.
+    pub fn under(self, prefix: &[u64]) -> Self {
+        let join = |p: Vec<u64>| {
+            let mut v = prefix.to_vec();
+            v.extend(p);
+            v
+        };
+        match self {
+            Self::Replace { path, text } => Self::Replace {
+                path: join(path),
+                text,
+            },
+            Self::Delete { path } => Self::Delete { path: join(path) },
+            Self::Insert {
+                parent,
+                at,
+                key,
+                text,
+            } => Self::Insert {
+                parent: join(parent),
+                at,
+                key,
+                text,
+            },
+            Self::ReplaceMany { path, texts } => Self::ReplaceMany {
+                path: join(path),
+                texts,
+            },
+            Self::InsertMany { parent, at, items } => Self::InsertMany {
+                parent: join(parent),
+                at,
+                items,
+            },
+        }
+    }
 }
 
 /// Where the records come from.
@@ -116,9 +161,64 @@ pub fn mutate(program: &Program, record: &[u8], shape: &Shape<'_>) -> Result<Vec
                 .iter()
                 .map(|v| d.text(v, 0, end))
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok(vec![Edit::ReplaceMany { texts }])
+            Ok(vec![Edit::ReplaceMany {
+                path: Vec::new(),
+                texts,
+            }])
         }
     }
+}
+
+/// The edits turning the value `b` (parsed: `orig`) into `new`, paths relative to it, new text
+/// laid out like what it replaces (`prefix`: the bytes before `b` on its line). More than
+/// [`MAX_ELEMENT_EDITS`] edits: the value is replaced as a whole.
+pub fn diff_value(
+    b: &[u8],
+    orig: &Val,
+    new: &Val,
+    prefix: &[u8],
+    doc_head: &[u8],
+) -> Result<Vec<Edit>, String> {
+    let shape = Shape {
+        keys: None,
+        prefix,
+        doc_head,
+        depth: 0,
+    };
+    let end = trim_end(b);
+    let mut d = Differ {
+        b,
+        shape: &shape,
+        edits: Vec::new(),
+        overflow: false,
+    };
+    d.diff(orig, new, 0, end, &mut Vec::new())?;
+    if d.overflow {
+        let text = d.text(new, 0, end)?;
+        return Ok(vec![Edit::Replace {
+            path: Vec::new(),
+            text,
+        }]);
+    }
+    Ok(d.edits)
+}
+
+/// `v` as text laid out like the value `b` (its first bytes are enough; `prefix`: the bytes
+/// before it on its line).
+pub fn text_like(v: &Val, b: &[u8], prefix: &[u8], doc_head: &[u8]) -> Result<String, String> {
+    let shape = Shape {
+        keys: None,
+        prefix,
+        doc_head,
+        depth: 0,
+    };
+    let d = Differ {
+        b,
+        shape: &shape,
+        edits: Vec::new(),
+        overflow: false,
+    };
+    d.text(v, 0, b.len())
 }
 
 fn key_val(k: &str) -> Val {

@@ -14,7 +14,7 @@ use crate::edit::{Buf, Piece};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 /// Upper bound of one frame (kind byte + payload).
 pub const MAX_FRAME: usize = 1 << 20;
 /// Snapshot chunk size (pieces or add-buffer bytes per frame).
@@ -40,11 +40,14 @@ pub enum Mode {
     Lines,
     /// The range is one array; every element is a record.
     Elements,
+    /// The whole JSON document, lazily ([`super::lazy`]): the job's `index` is the snapshot
+    /// of its logical index, the sink takes the edits.
+    Document,
 }
 
 impl Mode {
     pub fn is_stream(self) -> bool {
-        self != Self::Single
+        matches!(self, Self::Lines | Self::Elements)
     }
 
     fn code(self) -> u8 {
@@ -52,6 +55,7 @@ impl Mode {
             Self::Single => 0,
             Self::Lines => 1,
             Self::Elements => 2,
+            Self::Document => 3,
         }
     }
 }
@@ -125,6 +129,9 @@ pub struct Job {
     /// Every output, complete, also goes into this file ([`super::client::spawn`] renames or
     /// removes it).
     pub sink: Option<Sink>,
+    /// `Document`: the scratch file with the logical index ([`super::lazy::snapshot`]); the
+    /// worker removes it after reading, [`super::client::spawn`] when the run ends.
+    pub index: Option<PathBuf>,
     pub pieces: Vec<Piece>,
     pub add: Vec<u8>,
 }
@@ -365,6 +372,10 @@ pub fn write_job(w: &mut impl Write, job: &Job) -> io::Result<()> {
             e.u8(0);
         }
     }
+    match &job.index {
+        Some(p) => e.u8(1).bytes(&path_bytes(p)),
+        None => e.u8(0),
+    };
     e.u64(job.pieces.len() as u64).u64(job.add.len() as u64);
     frame(w, K_JOB, &e.0)?;
     const PIECE: usize = 17;
@@ -403,6 +414,7 @@ pub fn read_job(r: &mut impl Read) -> io::Result<Job> {
         0 => Mode::Single,
         1 => Mode::Lines,
         2 => Mode::Elements,
+        3 => Mode::Document,
         _ => return Err(bad("mode")),
     };
     let filter = d.string()?;
@@ -445,6 +457,10 @@ pub fn read_job(r: &mut impl Read) -> io::Result<Job> {
             };
             Some(Sink { path, format })
         }
+    };
+    let index = match d.u8()? {
+        0 => None,
+        _ => Some(path_from(d.bytes()?)),
     };
     let n_pieces = usize::try_from(d.u64()?).map_err(|_| bad("piece count"))?;
     let n_add = usize::try_from(d.u64()?).map_err(|_| bad("add length"))?;
@@ -497,6 +513,7 @@ pub fn read_job(r: &mut impl Read) -> io::Result<Job> {
         limits,
         prefilter,
         sink,
+        index,
         pieces,
         add,
     })

@@ -438,6 +438,7 @@ fn a_job_with_a_large_snapshot_travels_in_chunks() {
             path: std::path::PathBuf::from("D:/out/ő.json.tmp"),
             format: proto::SinkFormat::Array(Layout::pretty(b"\t", b"  ", true)),
         }),
+        index: None,
         pieces,
         add,
     };
@@ -499,6 +500,7 @@ fn a_bad_snapshot_is_rejected() {
         limits: limits(),
         prefilter: None,
         sink: None,
+        index: None,
         pieces,
         add,
     };

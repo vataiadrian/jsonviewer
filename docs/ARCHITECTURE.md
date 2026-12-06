@@ -543,6 +543,12 @@ exactly this (bytes, structural `check()`, sidecar replay, undo → identity, re
   extra per new value and the next sibling's extra shifted by m. Refused for object members and the
   JSON root. A new element's whitespace after its `,` is copied from the element it precedes,
   except at index 0, where the second element's is taken (the first one's is the bracket's).
+- **`Op::InsertMany { parent, at, items }`:** n ≥ 1 new children inserted at one position in one
+  splice — what the lazy engine (§16.8) emits for `.[2:2] = […]` or several new members. Joined
+  like n single inserts (`,` plus the element whitespace, the last element's before it on append,
+  `\n` at the NDJSON root); facts: one `+n` delta, an extra per new child and the next sibling's
+  extra shifted by n. Refused: nothing to insert, a key missing or given twice, the JSON root. A
+  proptest checks it against n single inserts.
 - **Planning order and cursors:** `plan_many` plans in path order; `Doc` keeps a cursor (child
   ordinal → start) for up to 16 big containers, and `children()` resumes from it when it is nearer
   than the checkpoint. Consecutive ordinals then cost a few children instead of a walk from the
@@ -829,6 +835,7 @@ parser (all measured). A killed process is the only reliable Cancel.
 | `worker.rs`, `client.rs`, `sandbox.rs` | The worker process; the parent side (export file rename); limits |
 | `split.rs`, `stream.rs`, `prefilter.rs` | Stream modes (§16.5): record splitter, the multi-threaded pipeline, the byte prefilter |
 | `mutation.rs`, `elementwise.rs`, `edits.rs` | Element-wise mutation (§16.7): the recognizer on jaq's AST, the per-record run and diff, the edits file and the parent side |
+| `lazy/` | Whole-document mutation (§16.8): the lazy value `Lv`, the 8 rewritten natives, result → edits, the index snapshot |
 
 Full `jaq-std` vs a slim build (core natives + a reduced `defs.jq`, no `jiff`), measured on the
 release binary: +2.21 MiB vs +1.30 MiB; the 0.92 MiB difference buys regex, dates, `@base64` /
@@ -837,10 +844,11 @@ same 22 system DLLs (`tools/pe_imports.py`). Linux size not measured yet.
 
 ### 16.2 Worker protocol
 
-Parent → worker: a `Job` frame (base path, logical offset, mode — `Single`, `Lines` or
-`Elements` —, filter, limits, thread count, prefilter — a string or an integer —, output file and
-its format — JSON Lines, array or value with a layout, or edits with the array's keys, the first
-record's indentation and the document's head —, snapshot sizes; protocol version 4), then the
+Parent → worker: a `Job` frame (base path, logical offset, mode — `Single`, `Lines`,
+`Elements` or `Document` —, filter, limits, thread count, prefilter — a string or an integer —,
+output file and its format — JSON Lines, array or value with a layout, or edits with the array's
+keys, the first record's indentation and the document's head —, the path of an index snapshot
+(`Document` only, §16.8), snapshot sizes; protocol version 5), then the
 snapshot in 512 KiB `Pieces` / `Add` frames, then `End`; stdin then stays open and EOF
 means the parent is gone. Worker → parent: `Compiled` / `CompileError`, `Progress` every 100 ms
 (bytes, records, outputs, record errors, records skipped by the prefilter, whether the prefilter
@@ -1050,10 +1058,11 @@ the engine and the parent-side API.
   nothing was changed`; also too large, invalid or `halt`), or once more than 10,000 edits or
   64 MiB of new text are reached (Transformed export… is the way out). 1 or 15 threads give the
   same file.
-- **Edits file:** `JVEDITS1`, then per changed record `[u64 ordinal][u64 offset][u32 n]` and n
+- **Edits file:** `JVEDITS2`, then per changed record `[u64 ordinal][u64 offset][u32 n]` and n
   edits — Replace (path, text), Delete (path), Insert (parent, index, key, text), ReplaceMany
-  (texts); paths `[u32 len][u64…]`, texts `[u64 len][bytes]`, little-endian. Decoding enforces
-  the batch limits.
+  (path, texts; the element engine's path is empty: the record itself), InsertMany (parent,
+  index, `[u32 n]` × (key, text)); paths `[u32 len][u64…]`, texts `[u64 len][bytes]`,
+  little-endian. Decoding enforces the batch limits.
 - **Parent:** `edits::target` finds the array (complete index needed), `edits::spec` gives the
   worker the first record's indentation and the document's head, `edits::load` decodes the file,
   checks that every record still starts where the worker read it (ascending ordinals: one pass)
@@ -1067,3 +1076,49 @@ it with jaq's whole-document result, errors included (10,000 cases each in a soa
 check that the untouched bytes stay byte for byte; `jq_worker` runs the real binary end to end
 (1 vs 4 threads, the number prefilter, the first-error stop, the 10,000-edit limit, the
 prefilter switching off).
+
+### 16.8 Whole-document mutation (`lazy/`)
+
+Any filter on the whole JSON document — not only the element-wise shapes of §16.7 — whose single
+result is the document with changes. jaq's evaluator is generic over the value type
+(`jaq_core::ValT` + `jaq_std::ValT`); `Engine<V: Value>` compiles the same filter for `Val` or
+for the lazy `Lv`, so the semantics stay jaq's. Single-threaded; the engine context lives in a
+thread-local for the run.
+
+- **`Lv`:** `V(Val)` for everything small, `N(Rc<Node>)` for a big container of the skeleton
+  (§5.4). A node reads its children on access (512 at a time, from the edited view) and is never
+  materialized as a whole: `.[]`, `.[i]`, `.[a:b]`, `.k`, `keys`, `length`, `has` are lazy, and
+  updates (`|=`, `=`, `del`, `setpath`, object `+ {…}`, array `+ […]`) become a **patch** over it
+  (array: `ordinal → values` plus a tail; object: `ordinal → value | deleted` plus new members).
+  The file's key order is kept: deleted members go, new ones come last. Comparisons of arrays
+  run element by element and empty containers are decided by length — jaq-std's `type`,
+  `isarray`, `isobject` compare with `[]` / `{}`.
+- **Limits:** building or materializing more than 8 MiB of a big container in one operation
+  (`map`, `sort_by`, `tojson`, `to_entries`, `[.[] | …]`, comparing two big objects…) fails with
+  "would materialize more than 8 MiB … update it in place instead (`.[] |= f`, …), or use
+  Transformed export…". Infallible jaq calls poison the run instead; the poison becomes its error.
+  More than 4 × 10,000 patch entries alive stop it too (`walk(f)` over a huge file).
+- **Natives:** the 8 `jaq-json` natives (`length`, `has`, `contains`, `tojson`, `fromjson`,
+  `indices`, `bsearch`, `tobytes`) are rewritten for `Lv` (lazy where it matters, otherwise
+  through the 8 MiB budget), so `jaq_json::defs()` runs unchanged.
+- **Result → edits:** the result must be the root node (or a plain value); a node's patch is
+  walked in file order: unchanged children keep their bytes, a changed small value is diffed as
+  in §16.7, a new value is written with the layout of the node it replaces, gaps of inserted
+  values become `Insert` / `InsertMany`, several values in one array slot `ReplaceMany`. More
+  than 10,000 edits or 64 MiB of new text fail ("Transformed export…"). The edits go into the
+  same `JVEDITS2` file as one record at offset 0; `edits::document_target` loads them.
+- **Index snapshot:** the worker must not index 50 GB again. The parent flattens the logical
+  index (`IndexView::flatten`: big containers and checkpoints of the edited view) into a scratch
+  file — `JVSKEL01`, the index config, the document length, the containers — and the job carries
+  its path. The worker reads it, **removes it at once**, and checks that its length matches the
+  view it was given ("it is for another document"); the parent's `RemoveOnDrop` removes it too
+  when the run ends, is cancelled or cannot start.
+
+Tested: proptests compare the applied edits with jaq on the whole document (about 60 filters:
+`|=`, `=`, `+=`, `del`, `setpath`, `delpaths`, `if … else . end`, `walk`, `length`, `has`,
+`contains`, slices, new keys) on unedited and edited documents with tiny thresholds — value
+equality, key order, unchanged bytes for no-ops (10,000 cases in a soak run) — and the element
+engine against the lazy one byte for byte. `jq_worker` runs the real binary: jaq equality and
+1 / 15-thread element-engine equality on a 3 MiB document, an edited view, the clean refusal on
+an 11 MiB document under the 256 MiB memory limit, the `walk` 10,000-edit limit, Cancel leaving
+neither the snapshot nor an edits file nor anything beside the document, a mismatched snapshot.

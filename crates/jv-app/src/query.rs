@@ -470,6 +470,7 @@ impl QueryUi {
             },
             prefilter: prefilter.map(|(p, _)| p),
             sink,
+            index: None,
             pieces,
             add,
         };
@@ -860,7 +861,8 @@ impl QueryUi {
                 }
                 let mode = target.as_ref().map_or(Mode::Single, |t| t.mode);
                 let (label, hover) = match mode {
-                    Mode::Single => (
+                    // A query target is never a whole-document mutation (F4-4 starts those).
+                    Mode::Single | Mode::Document => (
                         "Export…",
                         "Run and write every output to a file, one per line (JSON Lines) — \
                          no 10,000 limit",

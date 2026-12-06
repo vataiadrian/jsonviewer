@@ -342,7 +342,7 @@ fn read(
     let kind = match job.mode {
         Mode::Lines => split::Kind::Lines,
         Mode::Elements => split::Kind::Elements,
-        Mode::Single => return Err("not a stream job".into()),
+        Mode::Single | Mode::Document => return Err("not a stream job".into()),
     };
     let file = std::fs::File::open(&job.base).map_err(|e| format!("cannot read the input: {e}"))?;
     let mut r = PieceReader::from_parts(file, job.pieces.clone(), job.add.clone());

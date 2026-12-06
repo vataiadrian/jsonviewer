@@ -60,6 +60,7 @@ fn job(path: &Path, a: u64, b: u64, filter: &str) -> Job {
         limits: limits(),
         prefilter: None,
         sink: None,
+        index: None,
         pieces: vec![Piece {
             buf: Buf::Orig,
             start: a,
@@ -316,6 +317,7 @@ fn queries_see_the_edited_view() {
     let (pieces, add) = src.snapshot(0, len);
     assert!(add.len() > MAX_FRAME, "the add buffer needs several frames");
     let j = Job {
+        index: None,
         pieces,
         add,
         ..job(&path, 0, len, "")
@@ -613,6 +615,7 @@ fn a_stream_sees_the_edited_view() {
     let len = src.len();
     let (pieces, add) = src.snapshot(0, len);
     let j = Job {
+        index: None,
         pieces,
         add,
         ..stream_job(
@@ -664,6 +667,7 @@ fn replace_job(
 ) -> Job {
     let (pieces, add) = src.snapshot(a, b);
     Job {
+        index: None,
         pieces,
         add,
         sink: Some(Sink {
@@ -880,6 +884,7 @@ fn transformed_export_of_an_array_is_one_valid_array() {
     assert_eq!(layout, Layout::pretty(b"  ", b"  ", false));
     let array_job = |filter: &str, threads: u32, layout: &Layout| Job {
         offset: a,
+        index: None,
         pieces: vec![Piece {
             buf: Buf::Orig,
             start: a,
@@ -1304,4 +1309,264 @@ fn measure_mutation() {
         );
         let _ = std::fs::remove_file(&file);
     }
+}
+
+// ---------------- whole-document (lazy) mutations, F4-3 ----------------
+
+/// A `Document` job over the edited view of `path` (8 MiB materialization limit); the index
+/// snapshot and the edits file are scratch files in `dir`: (job, snapshot, edits file).
+fn document_job(
+    dir: &Path,
+    name: &str,
+    path: &Path,
+    src: &EditedSource,
+    skel: &jv_core::index::Skeleton,
+    cfg: &IndexConfig,
+    filter: &str,
+) -> (Job, PathBuf, PathBuf) {
+    let index = dir.join(format!("{name}.skel"));
+    jv_core::jq::lazy::snapshot::write(src, skel, cfg, &index).unwrap();
+    let file = dir.join(format!("{name}.edits"));
+    let (pieces, add) = src.snapshot(0, src.len());
+    let mut j = stream_job(path, 0, Mode::Document, filter, 1);
+    j.limits.input = NODE_LIMIT;
+    j.pieces = pieces;
+    j.add = add;
+    j.index = Some(index.clone());
+    j.sink = Some(Sink {
+        path: file.clone(),
+        format: SinkFormat::Edits(Default::default()),
+    });
+    (j, index, file)
+}
+
+/// Runs `filter` on the whole document through the worker and applies its edits as the
+/// parent will; `pre` edits the document first (the worker sees the edited view). The
+/// snapshot is always gone afterwards, and so is the edits file after an error.
+fn lazy_via_worker(
+    name: &str,
+    text: &str,
+    filter: &str,
+    pre: &[Op],
+) -> (Result<String, String>, Run) {
+    let path = tmp(name, text.as_bytes());
+    let dir = path.parent().unwrap().to_owned();
+    let (mut src, skel, cfg) = open_edited(&path, text, Format::Json);
+    if !pre.is_empty() {
+        src.edit_many(&skel, &cfg, pre, "pre").unwrap();
+    }
+    let (j, index, file) = document_job(&dir, name, &path, &src, &skel, &cfg, filter);
+    let r = run(j);
+    assert!(!index.exists(), "{filter}: the index snapshot is removed");
+    let res = match &r.outcome {
+        Some(Outcome::Done { halt: None }) => {
+            let target = edits::document_target(&src);
+            let ops = edits::load(&src, &skel, &cfg, &target, &file).unwrap();
+            std::fs::remove_file(&file).unwrap();
+            if !ops.is_empty() {
+                src.edit_many(&skel, &cfg, &ops, "jq").unwrap();
+            }
+            Ok(String::from_utf8(all(&src)).unwrap())
+        }
+        Some(Outcome::Error(e)) => {
+            assert!(!file.exists(), "{filter}: the edits file is removed");
+            Err(e.clone())
+        }
+        o => panic!("{filter}: {o:?}"),
+    };
+    (res, r)
+}
+
+/// jaq in this process on the whole text: its single output as a JSON value.
+fn jaq_value(text: &str, filter: &str) -> serde_json::Value {
+    let p = jv_core::jq::engine::Program::compile(filter).unwrap();
+    let input = jv_core::jq::val::parse(text.as_bytes(), 1024).unwrap();
+    let mut outs = Vec::new();
+    p.run(input, |o| {
+        let mut t = Vec::new();
+        assert!(jv_core::jq::write::write(
+            &o,
+            jv_core::jq::write::Style::COMPACT,
+            usize::MAX,
+            &mut t
+        ));
+        outs.push(t);
+        true
+    });
+    assert_eq!(outs.len(), 1, "{filter}");
+    serde_json::from_slice(&outs[0]).unwrap()
+}
+
+fn value_of(text: &str) -> serde_json::Value {
+    serde_json::from_str(text).unwrap()
+}
+
+/// Any filter on a big document (beyond the small limit, so lazy) through the worker gives
+/// jaq's value; the element engine (1 and 15 threads) gives the same bytes on an element-wise
+/// filter; the worker sees the edited view.
+#[test]
+fn a_lazy_mutation_through_the_worker_follows_jaq() {
+    let text = items(60_000, |i| i * 2); // ~3 MiB
+    for filter in [
+        r#".meta.n = 2"#,
+        r#"(.items[] | select(.id % 1000 == 0)).score |= 0"#,
+        r#"del(.items[5], .items[7])"#,
+        r#".items += [{"id": -1}] | .meta += {"m": true}"#,
+        r#".items[100:103] |= [{"x": 1}]"#,
+        r#"walk(if type == "object" and .id == 7 then .tag = "seven" else . end)"#,
+        r#"if (.items | length) > 1000 and (.items | has(59999)) then .big = true else . end"#,
+        r#"setpath(["items", 2, "score"]; null) | delpaths([["items", 3]])"#,
+        r#".items[] |= (if .id == 9 then {"copy": 9} elif .id == 11 then empty else . end)"#,
+        r#".items |= (.[:2] + [0] + .[2:])"#,
+    ] {
+        let (res, _) = lazy_via_worker("lazy.json", &text, filter, &[]);
+        let got = res.unwrap_or_else(|e| panic!("{filter}: {e}"));
+        assert!(value_of(&got) == jaq_value(&text, filter), "{filter}");
+    }
+    // Element engine == lazy engine, byte for byte.
+    let filter = r#"(.items[] | select(.id % 1000 == 0)).score |= . + 1"#;
+    let (lazy, r) = lazy_via_worker("cross.json", &text, filter, &[]);
+    assert_eq!(r.progress.records, 1);
+    let lazy = lazy.unwrap();
+    for threads in [1, 15] {
+        let (elem, _) =
+            mutate_via_worker("cross-e.json", &text, Format::Json, filter, threads, None);
+        assert!(elem.unwrap() == lazy, "threads {threads}");
+    }
+    // The worker sees the edited view: pieces, add buffer and the flattened index.
+    let new = r#"{"id": 2, "score": [1, 2, 3], "tag": "edited"}"#;
+    let pre = [Op::Replace {
+        path: vec![0, 1, 2],
+        value: new.into(),
+    }];
+    let filter = r#".items[2].score[] |= . * 10 | .items[2].n = 1"#;
+    let (res, _) = lazy_via_worker("pre.json", &text, filter, &pre);
+    let edited = text.replacen(r#"{"id": 2, "score": 4, "tag": "t2"}"#, new, 1);
+    assert!(edited != text);
+    assert!(value_of(&res.unwrap()) == jaq_value(&edited, filter));
+}
+
+/// Rebuilding or materializing a container beyond 8 MiB fails cleanly (no memory-limit kill),
+/// pointing to an in-place update or Transformed export; nothing is left behind.
+#[test]
+fn a_lazy_mutation_refuses_to_materialize_a_big_container() {
+    let text = items(250_000, |i| i); // ~11 MiB
+    assert!(text.len() > 9 << 20);
+    for filter in [
+        r#".items |= map(. + {"x": 1})"#,
+        r#".items |= sort_by(.score)"#,
+        r#".n = (.items | tojson | length)"#,
+        r#"to_entries | from_entries"#,
+        r#".items = [.items[] | select(.id > 0)]"#,
+    ] {
+        let (res, r) = lazy_via_worker("huge.json", &text, filter, &[]);
+        let e = res.unwrap_err();
+        assert!(e.contains("materialize more than 8 MiB"), "{filter}: {e}");
+        assert!(e.contains("Transformed export"), "{filter}: {e}");
+        assert!(r.max_rss < MEMORY_LIMIT, "{filter}");
+    }
+    // The same document updated in place is fine.
+    let filter = r#".items[] |= (if .id == 3 then .score = -3 else . end)"#;
+    let (res, _) = lazy_via_worker("huge-ok.json", &text, filter, &[]);
+    assert!(
+        res.unwrap()
+            .contains(r#"{"id": 3, "score": -3, "tag": "t3"}"#)
+    );
+    // So is a rebuilt container whose result stays within the limit.
+    let (res, _) = lazy_via_worker("huge-map.json", &text, ".items |= map(.score)", &[]);
+    assert!(value_of(&res.unwrap())["items"].as_array().unwrap().len() == 250_000);
+}
+
+/// `walk(f)` changing more than 10,000 values stops at the edit limit; exactly 10,000 pass.
+#[test]
+fn a_lazy_walk_stops_at_the_edit_limit() {
+    let doc = |n: usize| {
+        let mut s = String::from("{\"pad\": \"x\", \"list\": [\n");
+        for i in 0..n {
+            let sep = if i + 1 < n { "," } else { "" };
+            s.push_str(&format!("  {{\"k\": \"{i:0>40}\", \"n\": 1}}{sep}\n"));
+        }
+        s.push_str("]}\n");
+        s
+    };
+    let walk = r#"walk(if type == "number" then . + 1 else . end)"#;
+    let over = doc(10_001);
+    assert!(over.len() > 256 << 10);
+    let (res, _) = lazy_via_worker("walk-over.json", &over, walk, &[]);
+    let e = res.unwrap_err();
+    assert!(e.contains("more than 10000 edits"), "{e}");
+    let text = doc(10_000);
+    let (res, _) = lazy_via_worker("walk-limit.json", &text, walk, &[]);
+    assert!(res.unwrap() == text.replace(r#""n": 1}"#, r#""n": 2}"#));
+}
+
+/// Cancel during a lazy run: neither the index snapshot nor the edits file remains, and the
+/// document's directory holds the document alone, unchanged (no sidecar either).
+#[test]
+fn cancelling_a_lazy_mutation_leaves_nothing() {
+    let text = items(20_000, |i| i);
+    let dir = std::env::temp_dir().join(format!("jv-jq-cancel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("cancel.json");
+    std::fs::write(&path, &text).unwrap();
+    let (src, skel, cfg) = open_edited(&path, &text, Format::Json);
+    let filter = r#".items[0] |= (reduce range(1e9) as $i (.; .))"#;
+    let (j, index, file) = document_job(&dir, "cancel", &path, &src, &skel, &cfg, filter);
+    assert!(index.exists());
+    let mut since = None;
+    let mut cancelled = false;
+    let r = run_with(j, CAPS, |ev, h| match ev {
+        QueryEvent::Compiled { .. } => since = Some(Instant::now()),
+        QueryEvent::Progress(_)
+            if !cancelled
+                && since.is_some_and(|t: Instant| t.elapsed() > Duration::from_millis(300)) =>
+        {
+            cancelled = true;
+            h.cancel();
+        }
+        _ => {}
+    });
+    assert_eq!(r.outcome, Some(Outcome::Cancelled));
+    assert!(!index.exists() && !file.exists());
+    let names: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, ["cancel.json"], "nothing beside the document");
+    drop(src);
+    assert!(std::fs::read_to_string(&path).unwrap() == text);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A snapshot of another document, or none, is refused; the snapshot is removed anyway.
+#[test]
+fn a_lazy_mutation_needs_a_matching_snapshot() {
+    let text = items(100, |i| i);
+    let path = tmp("snap.json", text.as_bytes());
+    let dir = path.parent().unwrap().to_owned();
+    let (src, skel, cfg) = open_edited(&path, &text, Format::Json);
+    let (mut j, index, _) = document_job(&dir, "snap", &path, &src, &skel, &cfg, ".meta.n = 2");
+    // The view the job describes is shorter than the snapshot's document.
+    j.pieces = vec![Piece {
+        buf: Buf::Orig,
+        start: 0,
+        len: 10,
+    }];
+    let r = run(j);
+    assert!(
+        matches!(r.outcome, Some(Outcome::Error(ref e)) if e.contains("snapshot")),
+        "{:?}",
+        r.outcome
+    );
+    assert!(!index.exists());
+    let (mut j, index, _) = document_job(&dir, "snap2", &path, &src, &skel, &cfg, ".meta.n = 2");
+    j.index = None;
+    let r = run(j);
+    assert!(
+        matches!(r.outcome, Some(Outcome::Error(ref e)) if e.contains("index")),
+        "{:?}",
+        r.outcome
+    );
+    let _ = std::fs::remove_file(index);
 }
