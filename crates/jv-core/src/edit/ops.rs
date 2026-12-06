@@ -84,6 +84,7 @@ pub struct BatchOutcome {
 }
 
 /// Edits planned by [`EditedSource::plan_many`], for [`EditedSource::apply_planned`].
+#[derive(Clone)]
 pub struct Planned {
     /// `EditMap::version` they were planned on.
     version: u64,
@@ -99,6 +100,19 @@ impl Planned {
 
     pub fn is_empty(&self) -> bool {
         self.plans.is_empty()
+    }
+
+    /// The document's length change once applied.
+    pub fn delta(&self) -> i64 {
+        self.plans
+            .iter()
+            .map(|p| p.insert.len() as i64 - p.remove as i64)
+            .sum()
+    }
+
+    /// Distinct warnings of the edits.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
     }
 }
 
@@ -131,6 +145,7 @@ pub const MAX_BATCH: usize = 10_000;
 /// Upper limit of the new bytes of one batch.
 pub const MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
 
+#[derive(Clone)]
 struct Plan {
     at: u64,
     remove: u64,

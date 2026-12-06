@@ -258,6 +258,44 @@ fn int_literal(n: &str, neg: bool) -> Option<Literal> {
     (v.is_finite() && v.fract() == 0.0 && v.abs() < EXACT).then_some(Literal::Int(v as i64))
 }
 
+/// The prefilter literal of a per-line mutation (NDJSON): from the `select(…)` stages on its
+/// left side (`(select(.id == 5)).x |= f`, `del(select(…))`), so every line it changes holds
+/// it. Any other shape gets none — a filter like `select(…) | .x = 1` deletes the lines it
+/// does not select, and a prefilter would keep them.
+pub fn line_literal(filter: &str) -> Option<Literal> {
+    let term = jaq_core::load::parse(filter, |p| p.term())?;
+    let mut t = &term;
+    while let Term::Def(_, body) = t {
+        t = body;
+    }
+    let lhs = match t {
+        Term::BinOp(
+            l,
+            BinaryOp::Update | BinaryOp::Assign | BinaryOp::UpdateMath(_) | BinaryOp::UpdateAlt,
+            _,
+        ) => l,
+        Term::Call("del", args) if args.len() == 1 => args.first()?,
+        _ => return None,
+    };
+    let mut stages = Vec::new();
+    path_stages(lhs, &mut stages);
+    literal_of(&stages)
+}
+
+/// The stages of a path expression every produced path passes: through `(g).R` and `a | b`,
+/// not into `,` / `//` (either side may produce paths alone).
+fn path_stages<'a, 's>(t: &'a T<'s>, out: &mut Vec<&'a T<'s>>) {
+    match t {
+        Term::Path(base, _) => path_stages(base, out),
+        Term::BinOp(l, BinaryOp::Pipe(None), r) => {
+            path_stages(l, out);
+            path_stages(r, out);
+        }
+        Term::Call("select", _) => out.push(t),
+        _ => {}
+    }
+}
+
 /// The literal of a stream query `select(PATH == literal [and …]) [| rest]`, numbers included
 /// (the string-only [`super::prefilter::derive`] stays the first choice).
 pub fn stream_literal(filter: &str) -> Option<Literal> {
@@ -347,6 +385,30 @@ mod tests {
         ];
         for f in no {
             assert!(recognize(f).is_err(), "{f}");
+        }
+    }
+
+    #[test]
+    fn line_literals_come_from_the_left_side_only() {
+        let s = |x: &str| Some(Literal::Str(x.as_bytes().to_vec()));
+        for (f, want) in [
+            (
+                r#"(select(.i == 2500)).msg |= "found""#,
+                Some(Literal::Int(2500)),
+            ),
+            (r#"(select(.level == "error") | .n) += 1"#, s("error")),
+            (r#"del(select(.user == "u7"))"#, s("u7")),
+            (r#"(.items[] | select(.k == "abc")).v = 1"#, s("abc")),
+            (r#"def f: 1; (select(.a == "xy")).b = f"#, s("xy")),
+            // Not changed lines only: none.
+            (r#"select(.level == "error") | .n = 1"#, None),
+            (r#"select(.level == "error")"#, None),
+            (r#"(select(.a == "x"), .b) |= 1"#, None),
+            (r#"(select(.a == "x") // .b) |= 1"#, None),
+            (r#"if .a == "x" then .b = 1 else . end"#, None),
+            (r#".b = 1"#, None),
+        ] {
+            assert_eq!(line_literal(f), want, "{f}");
         }
     }
 

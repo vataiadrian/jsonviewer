@@ -155,11 +155,24 @@ pub(crate) fn cache_keys(idx: u32, count: u64, m: Rc<KeyIndex>) {
 /// The error of an operation that would materialize more than the limit.
 pub(crate) fn too_big(limit: u64) -> String {
     format!(
-        "the filter would materialize more than {} MiB of a big container (`map`, `sort`, \
+        "the filter would materialize more than {} of a big container (`map`, `sort`, \
          `tojson`, `to_entries`, `[.[]]`, comparing it…) — update it in place instead \
          (`.[] |= f`, `.a |= f`, `del(…)`), or use Transformed export… to write a new file",
-        limit >> 20
+        size_text(limit)
     )
+}
+
+/// `n` bytes as the largest whole binary unit: `8 MiB`, `4 KiB`, `100 bytes`.
+fn size_text(n: u64) -> String {
+    if n >= 1 << 20 && n.is_multiple_of(1 << 20) {
+        format!("{} MiB", n >> 20)
+    } else if n >= 1 << 10 && n.is_multiple_of(1 << 10) {
+        format!("{} KiB", n >> 10)
+    } else if n >= 1 << 20 {
+        format!("{:.1} MiB", n as f64 / f64::from(1 << 20))
+    } else {
+        format!("{n} bytes")
+    }
 }
 
 pub(crate) fn too_many() -> String {

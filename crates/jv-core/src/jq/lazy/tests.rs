@@ -467,7 +467,7 @@ fn materializing_a_big_container_is_refused_cleanly() {
         let Err(e) = lazy_with(&doc, f, T64, &Vec::new(), 4096) else {
             panic!("{f}: not refused");
         };
-        assert!(e.contains("materialize more than"), "{f}: {e}");
+        assert!(e.contains("materialize more than 4 KiB of"), "{f}: {e}");
         assert!(e.contains("Transformed export"), "{f}: {e}");
     }
     // Updates in place and the lazy natives need nothing materialized.

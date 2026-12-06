@@ -2,7 +2,7 @@ use crate::doc::{CLIPBOARD_LIMIT, OpenDoc};
 use crate::edit_ui::{DialogResult, EditDialog};
 use crate::finalize::{OfferChoice, ShiftJob, ShiftOffer};
 use crate::measure::Measure;
-use crate::query::{Purpose, QueryUi, Replacement, edit_key};
+use crate::query::{Planning, Purpose, QueryUi, ReadyMutation, Replacement, edit_key};
 use crate::restore::Snapshot;
 use crate::tree::{TreeAction, palette};
 use crate::util::{count, group, human_bytes, memory};
@@ -57,6 +57,8 @@ pub struct Args {
     pub file: Option<PathBuf>,
     pub measure_out: Option<PathBuf>,
     pub measure_search: Option<String>,
+    /// `--mutate FILTER` (measure mode): a whole-file mutation, applied and undone.
+    pub measure_mutate: Option<String>,
     pub screenshot: Option<PathBuf>,
     /// `--no-mmap`: pread mode (ARCHITECTURE.md §4) for this run.
     pub no_mmap: bool,
@@ -255,9 +257,14 @@ impl App {
                 ..Default::default()
             },
             query: QueryUi::default(),
-            measure: args
-                .measure_out
-                .map(|out| Measure::new(out, args.measure_search, args.screenshot)),
+            measure: args.measure_out.map(|out| {
+                Measure::new(
+                    out,
+                    args.measure_search,
+                    args.measure_mutate,
+                    args.screenshot,
+                )
+            }),
             mem: None,
             peak_ws: 0,
             mem_at: None,
@@ -605,7 +612,22 @@ impl App {
         } else {
             d.edit_blocker().map_or(Ok(()), Err)
         };
-        let act = self.query.panel(ui, &target, can_replace);
+        let can_mutate = if !self.editing {
+            Err("Turn on editing first (Ctrl+E)")
+        } else if let Some(b) = d.edit_blocker() {
+            Err(b)
+        } else if d.indexing() || !d.skel.complete {
+            Err("The document is still being indexed")
+        } else {
+            Ok(())
+        };
+        let act = self.query.panel(ui, &target, can_replace, can_mutate);
+        if act.mutate
+            && let Some(d) = &self.doc
+        {
+            let ctx = self.ctx.clone();
+            self.query.start_mutation(d, move || ctx.request_repaint());
+        }
         // The scope may have changed in the panel: the run uses the current one.
         let target = QueryUi::target(d, self.query.scope);
         let purpose = if act.export
@@ -788,7 +810,7 @@ impl App {
         });
     }
 
-    fn undo(&mut self) {
+    pub fn undo(&mut self) {
         let Some(d) = &mut self.doc else { return };
         let msg = match d.undo_edit() {
             Some(l) => {
@@ -1338,9 +1360,67 @@ impl App {
         self.flash(refused);
     }
 
+    /// A mutation run ended: plan its edits on another thread; a finished plan opens the
+    /// preview.
+    pub fn pump_mutation(&mut self) {
+        if let Some(run) = self.query.mutation_done.take()
+            && let Some(d) = &self.doc
+        {
+            let (target, file, label) = run.into_parts();
+            match d.plan_mutation_preview(target, file.clone(), label.clone()) {
+                Ok(pending) => {
+                    self.query.planning = Some(Planning {
+                        pending,
+                        since: Instant::now(),
+                        label,
+                    });
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&file);
+                    self.query.message = Some(format!("Not changed: {e}"));
+                }
+            }
+        }
+        self.query.poll_planning();
+    }
+
+    /// Commits an approved whole-file mutation as one transaction (one Ctrl+Z); refused if
+    /// the document changed since it was planned. `Some(ms)`: applied in that time.
+    pub fn apply_mutation(&mut self, m: ReadyMutation) -> Option<f64> {
+        let Some(d) = &mut self.doc else { return None };
+        let edits = m.plan.preview.edits;
+        let refused = if !self.editing || d.edit_blocker().is_some() {
+            "Not changed: editing is off".to_owned()
+        } else {
+            let t = Instant::now();
+            match d.commit_planned(m.plan.planned) {
+                Ok(o) => {
+                    let ms = t.elapsed().as_secs_f64() * 1000.0;
+                    self.mark_search_stale();
+                    let text = format!(
+                        "{} — {} applied in {ms:.0} ms — Ctrl+Z: undo",
+                        o.label,
+                        count(edits as u64, "edit")
+                    );
+                    self.query.stale = false;
+                    self.query.message = Some(text.clone());
+                    self.flash(text);
+                    return Some(ms);
+                }
+                Err(e) => format!("Not changed: {e}"),
+            }
+        };
+        self.query.message = Some(refused.clone());
+        self.flash(refused);
+        None
+    }
+
     fn show_dialogs(&mut self, ctx: &egui::Context) {
         if let Some(r) = self.query.show_replacement(ctx) {
             self.apply_replacement(r);
+        }
+        if let Some(m) = self.query.show_mutation(ctx) {
+            self.apply_mutation(m);
         }
         if let (Some(dlg), Some(d)) = (&mut self.dialog, &mut self.doc) {
             match dlg.show(ctx, d) {
@@ -1836,6 +1916,7 @@ impl eframe::App for App {
         }
         let modal = self.dialog.is_some()
             || self.query.replacement.is_some()
+            || self.query.mutation.is_some()
             || self.confirm_discard
             || self.shift_offer.is_some()
             || self.shift_job.is_some();
@@ -1887,8 +1968,10 @@ impl eframe::App for App {
         }
         self.pump_search();
         self.query.pump();
+        self.pump_mutation();
         busy |= self.search.handle.is_some()
             || self.query.running()
+            || self.query.planning.is_some()
             || self.export.is_some()
             || self.shift_job.is_some();
 

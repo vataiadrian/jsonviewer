@@ -1,6 +1,7 @@
 //! Measure mode (`--measure out.json`): plays a scripted scenario in a real window on a real file
-//! (open → first rows → full index → scroll to middle/end → search + jump → screenshot),
-//! writes the measured timings + RSS to JSON, then closes the window.
+//! (open → first rows → full index → scroll to middle/end → search + jump → whole-file jq
+//! mutation: run, preview, apply, undo → screenshot), writes the measured timings + RSS to
+//! JSON, then closes the window.
 
 use crate::app::App;
 use crate::util::encode_png;
@@ -17,6 +18,7 @@ enum Phase {
     ScrollMid,
     ScrollEnd,
     Search,
+    Mutate,
     Shot,
     Finish,
     Closed,
@@ -25,6 +27,7 @@ enum Phase {
 pub struct Measure {
     out: PathBuf,
     search: Option<String>,
+    mutate: Option<String>,
     screenshot: Option<PathBuf>,
     phase: Phase,
     frames: u32,
@@ -38,10 +41,16 @@ const MIB: f64 = 1024.0 * 1024.0;
 const TIMEOUT: Duration = Duration::from_secs(900);
 
 impl Measure {
-    pub fn new(out: PathBuf, search: Option<String>, screenshot: Option<PathBuf>) -> Self {
+    pub fn new(
+        out: PathBuf,
+        search: Option<String>,
+        mutate: Option<String>,
+        screenshot: Option<PathBuf>,
+    ) -> Self {
         Self {
             out,
             search,
+            mutate,
             screenshot,
             phase: Phase::WaitRows,
             frames: 0,
@@ -80,6 +89,79 @@ impl Measure {
         self.phase = p;
         self.frames = 0;
         self.phase_started = Instant::now();
+    }
+
+    /// The whole-file mutation: start it, wait for its preview, apply it, undo it.
+    fn mutate(&mut self, app: &mut App, ctx: &egui::Context) {
+        let Some(filter) = self.mutate.clone() else {
+            self.go(Phase::Shot);
+            return;
+        };
+        if self.frames == 1 {
+            if let Some(d) = &app.doc
+                && d.edit_blocker().is_none()
+            {
+                app.editing = true;
+                app.query.open = true;
+                app.query.text = filter.clone();
+                let c = ctx.clone();
+                app.query.start_mutation(d, move || c.request_repaint());
+            }
+            self.put_str("mutate_filter", &filter);
+            return;
+        }
+        if app.query.running() || app.query.planning.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+            return;
+        }
+        if let Some(e) = &app.query.engine {
+            self.put_str("mutate_engine", &e.clone());
+        }
+        if let Some(t) = app.query.snapshot_time {
+            self.put("mutate_snapshot_ms", t.as_millis());
+        }
+        self.put(
+            "mutate_run_ms",
+            app.query.elapsed.map_or(0, |t| t.as_millis()),
+        );
+        self.put(
+            "mutate_worker_peak_mib",
+            format!("{:.1}", app.query.peak_rss as f64 / MIB),
+        );
+        self.put("mutate_records", app.query.progress.records);
+        self.put("mutate_skipped", app.query.progress.skipped);
+        let Some(m) = app.query.mutation.take() else {
+            let (status, _) = app.query.status();
+            let msg = app.query.message.clone().unwrap_or(status);
+            self.put_str("mutate_error", &msg);
+            self.go(Phase::Shot);
+            return;
+        };
+        self.put("mutate_planning_ms", m.planning.as_millis());
+        self.put("mutate_edits", m.plan.preview.edits);
+        self.put_str("mutate_preview", &m.plan.preview.headline());
+        self.put_str("mutate_save", &m.plan.preview.save);
+        if let Some(r) = m.plan.preview.rows.first() {
+            self.put_str(
+                "mutate_first_edit",
+                &format!("{}: {} -> {}", r.path, r.old, r.new),
+            );
+        }
+        match app.apply_mutation(m) {
+            Some(ms) => self.put("mutate_apply_ms", format!("{ms:.1}")),
+            None => self.put_str(
+                "mutate_apply_error",
+                &app.query.message.clone().unwrap_or_default(),
+            ),
+        }
+        self.put_mem(app, "after_mutation");
+        let t = Instant::now();
+        app.undo();
+        self.put(
+            "mutate_undo_ms",
+            format!("{:.1}", t.elapsed().as_secs_f64() * 1000.0),
+        );
+        self.go(Phase::Shot);
     }
 
     pub fn step(&mut self, app: &mut App, ctx: &egui::Context) {
@@ -215,7 +297,7 @@ impl Measure {
             }
             Phase::Search => {
                 let Some(term) = self.search.clone() else {
-                    self.go(Phase::Shot);
+                    self.go(Phase::Mutate);
                     return;
                 };
                 if self.frames == 1 {
@@ -256,9 +338,10 @@ impl Measure {
                         }
                     }
                     self.put_mem(app, "after_search");
-                    self.go(Phase::Shot);
+                    self.go(Phase::Mutate);
                 }
             }
+            Phase::Mutate => self.mutate(app, ctx),
             Phase::Shot => {
                 let Some(path) = self.screenshot.clone() else {
                     self.go(Phase::Finish);

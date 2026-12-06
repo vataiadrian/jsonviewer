@@ -1,15 +1,18 @@
 //! "Query (jq)" panel (ARCHITECTURE.md §16): a jq filter on the selected node, or on every
 //! NDJSON record / array element (stream), run in the `--jq-worker` process. The UI only drains
 //! events; Cancel kills the worker. A run can also export its outputs (JSON Lines, or one array
-//! for a stream over an array) or replace the selected node with its single output, after a
-//! preview, as one undoable edit.
+//! for a stream over an array), replace the selected node with its single output, or change
+//! the whole file with it (`mutate.rs`), after a preview, as one undoable edit.
 
 use crate::doc::OpenDoc;
+use crate::editing::{MutationPlan, Pending};
+use crate::mutate::{self, Engine};
 use crate::util::{count, group, human_bytes};
 use eframe::egui::{self, Key, Modifiers, RichText};
 use jv_core::Format;
 use jv_core::edit::ops::{MAX_DRAFT, check_draft};
 use jv_core::jq::client::{self, Caps, Outcome, QueryEvent, QueryHandle};
+use jv_core::jq::edits;
 use jv_core::jq::layout::Layout;
 use jv_core::jq::mutation::{self, Literal};
 use jv_core::jq::proto::{Job, Limits, Mode, Progress, Sink, SinkFormat};
@@ -106,8 +109,17 @@ pub fn edit_key(d: &OpenDoc) -> (usize, Option<u64>) {
     (applied.len(), applied.last().map(|t| t.seq))
 }
 
-/// A file removed when dropped (the worker's output of a replacement run).
+/// A file removed when dropped (the worker's output of a replacement or mutation run, the
+/// index snapshot of the general engine).
 struct Scratch(PathBuf);
+
+impl Scratch {
+    /// The path, no longer removed here (its new owner removes it).
+    fn into_path(self) -> PathBuf {
+        let s = std::mem::ManuallyDrop::new(self);
+        s.0.clone()
+    }
+}
 
 impl Drop for Scratch {
     fn drop(&mut self) {
@@ -115,14 +127,60 @@ impl Drop for Scratch {
     }
 }
 
-fn scratch_path() -> PathBuf {
+fn scratch_path(ext: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
     std::env::temp_dir().join(format!(
-        "jsonviewer-jq-{}-{}.json",
+        "jsonviewer-jq-{}-{}.{ext}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
     ))
+}
+
+/// A whole-file mutation run in progress.
+struct Mutating {
+    target: edits::Target,
+    file: Scratch,
+    /// Removed by the worker at once, by the client at the end; here for a run that never
+    /// started.
+    _index: Option<Scratch>,
+    label: String,
+}
+
+/// A finished mutation run: its edits file waits for planning ([`Self::into_parts`]).
+pub struct MutationRun {
+    target: edits::Target,
+    file: Scratch,
+    pub label: String,
+}
+
+impl MutationRun {
+    /// (target, edits file — now the caller's to remove —, undo label).
+    pub fn into_parts(self) -> (edits::Target, PathBuf, String) {
+        let Self {
+            target,
+            file,
+            label,
+        } = self;
+        (target, file.into_path(), label)
+    }
+}
+
+/// A mutation being planned on another thread.
+pub struct Planning {
+    pub pending: Pending<MutationPlan>,
+    pub since: Instant,
+    pub label: String,
+}
+
+/// A planned mutation waiting for approval in its preview.
+pub struct ReadyMutation {
+    pub plan: MutationPlan,
+    pub label: String,
+    /// Run, snapshot and planning times, the worker's peak.
+    pub timing: String,
+    /// When the planning ended (for measurements).
+    pub planning: Duration,
 }
 
 /// A replacement run in progress.
@@ -154,14 +212,14 @@ pub struct Replacement {
 /// An output on one line (a pretty export's text is the preview): every line break goes with
 /// the indentation after it. JSON strings hold no raw line break, so the text stays the same JSON.
 /// A prefilter literal as shown: a string in quotes, a number as is.
-fn literal_text(l: &Literal) -> String {
+pub(crate) fn literal_text(l: &Literal) -> String {
     match l {
         Literal::Str(s) => format!("\"{}\"", String::from_utf8_lossy(s)),
         Literal::Int(n) => format!("{n} (number)"),
     }
 }
 
-fn one_line(text: String) -> String {
+pub(crate) fn one_line(text: String) -> String {
     if !text.contains('\n') {
         return text;
     }
@@ -242,6 +300,16 @@ pub struct QueryUi {
     replacing: Option<Replacing>,
     /// A replacement waiting for approval in its preview.
     pub replacement: Option<Replacement>,
+    /// The run is a whole-file mutation: its engine as shown.
+    pub engine: Option<String>,
+    /// Writing the index snapshot of a general-engine run took this long.
+    pub snapshot_time: Option<Duration>,
+    mutating: Option<Mutating>,
+    /// A mutation run ended: the app plans its edits ([`OpenDoc::plan_mutation_preview`]).
+    pub mutation_done: Option<MutationRun>,
+    pub planning: Option<Planning>,
+    /// A mutation waiting for approval in its preview.
+    pub mutation: Option<ReadyMutation>,
     /// Pretty text of the selected output: (index, text, cut).
     detail: Option<(usize, String, bool)>,
 }
@@ -254,6 +322,8 @@ pub struct PanelAction {
     pub export: bool,
     /// Run to replace the selected node with the single output.
     pub replace: bool,
+    /// Run on the whole file and change it with the result.
+    pub mutate: bool,
     pub jump: Option<u64>,
     pub close: bool,
 }
@@ -276,6 +346,10 @@ impl QueryUi {
         self.handle = None; // Drop → kill
         self.replacing = None;
         self.replacement = None;
+        self.mutating = None;
+        self.mutation_done = None;
+        self.planning = None;
+        self.mutation = None;
         if self.outcome.is_some() || !self.outputs.is_empty() {
             self.stale = true;
         }
@@ -371,14 +445,15 @@ impl QueryUi {
     }
 
     /// Starts the filter on `target` (the logical bytes of an edited document).
-    pub fn start(
-        &mut self,
-        d: &OpenDoc,
-        target: Target,
-        purpose: Purpose,
-        notify: impl Fn() + Send + Sync + 'static,
-    ) {
+    /// Forgets the previous run (a new one starts).
+    fn clear_run(&mut self) {
         self.handle = None;
+        self.engine = None;
+        self.snapshot_time = None;
+        self.mutating = None;
+        self.mutation_done = None;
+        self.planning = None;
+        self.mutation = None;
         self.outputs.clear();
         self.total = 0;
         self.progress = Progress::default();
@@ -396,6 +471,87 @@ impl QueryUi {
         self.replace_run = false;
         self.replacing = None;
         self.replacement = None;
+    }
+
+    /// Starts `self.text` on the whole file as a mutation: the engine is chosen from the filter
+    /// ([`mutate::choose`]); its edits are planned and previewed when it ends.
+    pub fn start_mutation(&mut self, d: &OpenDoc, notify: impl Fn() + Send + Sync + 'static) {
+        self.clear_run();
+        let filter = self.text.clone();
+        let (engine, target) = match mutate::choose(&d.src, &d.skel, &d.cfg, &filter) {
+            Ok(x) => x,
+            Err(e) => {
+                self.message = Some(format!("Not changed: {e}"));
+                return;
+            }
+        };
+        let file = Scratch(scratch_path("edits"));
+        let index = if engine == Engine::General {
+            let p = Scratch(scratch_path("skel"));
+            let t = Instant::now();
+            if let Err(e) = jv_core::jq::lazy::snapshot::write(&d.src, &d.skel, &d.cfg, &p.0) {
+                self.message = Some(format!("Not changed: cannot write the index snapshot: {e}"));
+                return;
+            }
+            self.snapshot_time = Some(t.elapsed());
+            Some(p)
+        } else {
+            None
+        };
+        let job = mutate::job(
+            &d.path,
+            &d.src,
+            &engine,
+            &target,
+            &filter,
+            &file.0,
+            index.as_ref().map(|s| s.0.as_path()),
+        );
+        if let Engine::Element {
+            prefilter: Some(p), ..
+        } = &engine
+        {
+            self.used_prefilter = Some((literal_text(p), true));
+        }
+        let shown = Target {
+            label: "the whole file".into(),
+            path: target.path.clone(),
+            offset: target.start,
+            size: target.end - target.start,
+            mode: job.mode,
+        };
+        let caps = Caps {
+            outputs: MAX_OUTPUTS,
+            text_bytes: TEXT_CAP,
+        };
+        let spawned =
+            std::env::current_exe().and_then(|exe| client::spawn(&exe, job, caps, None, notify));
+        match spawned {
+            Ok(h) => {
+                self.handle = Some(h);
+                self.started = Some(Instant::now());
+                self.target = Some(shown);
+                self.engine = Some(engine.describe(d.skel.format));
+                self.mutating = Some(Mutating {
+                    target,
+                    file,
+                    _index: index,
+                    label: mutate::label(&filter),
+                });
+            }
+            Err(e) => self.message = Some(format!("Cannot start the jq worker: {e}")),
+        }
+    }
+
+    /// Starts the filter on `target` (the logical bytes of an edited document).
+    pub fn start(
+        &mut self,
+        d: &OpenDoc,
+        target: Target,
+        purpose: Purpose,
+        notify: impl Fn() + Send + Sync + 'static,
+    ) {
+        self.clear_run();
         let stream = target.mode.is_stream();
         if !stream && target.size > NODE_LIMIT {
             self.message = Some(format!(
@@ -434,7 +590,7 @@ impl QueryUi {
                     Layout::of_range(&d.src, a, b)
                 };
                 let old = d.src.read_range(a, b.min(a + REPLACE_PREVIEW as u64));
-                let file = Scratch(scratch_path());
+                let file = Scratch(scratch_path("json"));
                 let sink = Sink {
                     path: file.0.clone(),
                     format: SinkFormat::Value(layout.clone()),
@@ -632,6 +788,23 @@ impl QueryUi {
             if let Some(r) = self.replacing.take() {
                 self.finish_replace(r, &o);
             }
+            if let Some(m) = self.mutating.take() {
+                match &o {
+                    Outcome::Done { halt: None } => {
+                        self.mutation_done = Some(MutationRun {
+                            target: m.target,
+                            file: m.file,
+                            label: m.label,
+                        });
+                    }
+                    Outcome::Done { halt: Some(c) } => {
+                        self.message = Some(format!(
+                            "Not changed: the filter stopped with halt (exit code {c})"
+                        ));
+                    }
+                    _ => {} // the status line says why
+                }
+            }
             self.elapsed = self.started.map(|t| t.elapsed());
             // The final progress counts every output (the stored ones are capped).
             self.total = self.total.max(self.progress.outputs);
@@ -672,6 +845,9 @@ impl QueryUi {
         let outs = count(self.total, "output");
         let took =
             |d: Option<Duration>| d.map_or(String::new(), |d| format!(" in {} ms", d.as_millis()));
+        if let Some(engine) = &self.engine {
+            return self.mutation_status(engine);
+        }
         if self.running() {
             let el = self.started.map_or(Duration::ZERO, |t| t.elapsed());
             let secs = el.as_secs_f64().max(1e-3);
@@ -736,6 +912,116 @@ impl QueryUi {
         }
     }
 
+    /// [`Self::status`] of a whole-file mutation: engine, progress, prefilter, worker RSS.
+    fn mutation_status(&self, engine: &str) -> (String, bool) {
+        let snap = self.snapshot_time.map_or(String::new(), |t| {
+            format!(" · index snapshot {} ms", t.as_millis())
+        });
+        let counts = self.stream_counts();
+        if self.running() {
+            let el = self.started.map_or(Duration::ZERO, |t| t.elapsed());
+            let mibs = self.progress.bytes as f64 / el.as_secs_f64().max(1e-3) / (1 << 20) as f64;
+            return (
+                format!(
+                    "Whole-file mutation ({engine}) running… {:.1} s · {} read ({mibs:.0} MiB/s){counts} · worker {}{snap}",
+                    el.as_secs_f64(),
+                    human_bytes(self.progress.bytes),
+                    human_bytes(self.progress.rss)
+                ),
+                false,
+            );
+        }
+        if let Some(p) = &self.planning {
+            return (
+                format!(
+                    "Preparing the preview… {:.1} s (the edits are planned and checked)",
+                    p.since.elapsed().as_secs_f64()
+                ),
+                false,
+            );
+        }
+        let took = self
+            .elapsed
+            .map_or(String::new(), |d| format!(" in {:.1} s", d.as_secs_f64()));
+        match &self.outcome {
+            None => (String::new(), false),
+            Some(Outcome::Done { .. }) => (
+                format!(
+                    "Mutation run done{took} ({engine}){counts} · worker peak {}{snap}",
+                    human_bytes(self.peak_rss)
+                ),
+                false,
+            ),
+            Some(Outcome::Cancelled) => (
+                format!("Cancelled{took} — nothing was changed{counts}"),
+                false,
+            ),
+            Some(Outcome::CompileError(e)) => (format!("Compile error: {e}"), true),
+            Some(Outcome::Error(e)) => (format!("Not changed: {e}"), true),
+            Some(Outcome::StackOverflow) => (
+                "Not changed: the filter recursed too deep (stack overflow)".into(),
+                true,
+            ),
+            Some(Outcome::MemoryLimit(m)) => (
+                format!(
+                    "Not changed: the filter needed more than {} — the worker was stopped",
+                    human_bytes(*m)
+                ),
+                true,
+            ),
+            Some(Outcome::Crashed(s)) => (format!("Not changed: the jq worker failed: {s}"), true),
+        }
+    }
+
+    /// The planning of a mutation ended: its preview opens (or why not).
+    pub fn poll_planning(&mut self) {
+        let Some(r) = self.planning.as_ref().and_then(|p| p.pending.try_take()) else {
+            return;
+        };
+        let Some(p) = self.planning.take() else {
+            return;
+        };
+        let planning = p.since.elapsed();
+        match r {
+            Ok(plan) if plan.planned.is_empty() => {
+                self.message = Some("The filter changes nothing — no edits".into());
+            }
+            Ok(plan) => {
+                let snap = self.snapshot_time.map_or(String::new(), |t| {
+                    format!(" · index snapshot {} ms", t.as_millis())
+                });
+                let timing = format!(
+                    "worker run {:.1} s ({}){snap} · planning {} ms · worker peak {}",
+                    self.elapsed.map_or(0.0, |d| d.as_secs_f64()),
+                    self.engine.as_deref().unwrap_or(""),
+                    planning.as_millis(),
+                    human_bytes(self.peak_rss)
+                );
+                self.mutation = Some(ReadyMutation {
+                    plan,
+                    label: p.label,
+                    timing,
+                    planning,
+                });
+            }
+            Err(e) => self.message = Some(format!("Not changed: {e}")),
+        }
+    }
+
+    /// The mutation preview; `Some` when it is approved (the app commits it).
+    pub fn show_mutation(&mut self, ctx: &egui::Context) -> Option<ReadyMutation> {
+        let m = self.mutation.as_ref()?;
+        match mutate::show(ctx, &m.plan.preview, &m.label, &m.timing) {
+            mutate::Choice::None => None,
+            mutate::Choice::Cancel => {
+                self.mutation = None;
+                self.message = Some("Not changed (cancelled)".into());
+                None
+            }
+            mutate::Choice::Apply => self.mutation.take(),
+        }
+    }
+
     /// The selected output, pretty-printed when it is complete JSON (computed once per selection).
     fn detail(&mut self) -> Option<(String, bool)> {
         let i = self.selected?;
@@ -776,12 +1062,14 @@ impl QueryUi {
         format!("cut at {}", human_bytes(u64::from(n)))
     }
 
-    /// `can_replace`: whether the document may be edited now (else why not).
+    /// `can_replace`: whether the document may be edited now (else why not); `can_mutate`:
+    /// whether the whole file may be changed now.
     pub fn panel(
         &mut self,
         ui: &mut egui::Ui,
         target: &Result<Target, String>,
         can_replace: Result<(), &str>,
+        can_mutate: Result<(), &str>,
     ) -> PanelAction {
         let mut act = PanelAction::default();
         ui.horizontal(|ui| {
@@ -908,6 +1196,28 @@ impl QueryUi {
                     if resp.clicked() {
                         act.replace = true;
                     }
+                }
+                let blocker = match &can_mutate {
+                    Err(e) => Some((*e).to_owned()),
+                    Ok(()) if self.text.trim().is_empty() => Some("Enter a filter".to_owned()),
+                    Ok(()) => None,
+                };
+                let resp = ui
+                    .add_enabled(blocker.is_none(), egui::Button::new("Whole-file mutation…"))
+                    .on_hover_text(
+                        "Run the filter on the whole file and change the document with its \
+                         result — after a preview of the edits; one Ctrl+Z undoes them. \
+                         Element-wise shapes (.users[] |= f, (.users[] | select(.id == 5)).x \
+                         = v, del(.users[] | select(…))) run on every thread with a prefilter; \
+                         anything else (.meta.x = 1, del(.users[5]), setpath, walk) on the \
+                         general engine, one thread.",
+                    );
+                let resp = match &blocker {
+                    Some(b) => resp.on_disabled_hover_text(b.as_str()),
+                    None => resp,
+                };
+                if resp.clicked() {
+                    act.mutate = true;
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

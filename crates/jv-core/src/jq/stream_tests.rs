@@ -109,11 +109,23 @@ fn number_prefilter_lets_every_spelling_through() {
     assert!(may_num(-5, r#"{"id":-5.0}"#));
     assert!(may_num(0, r#"{"id":-0}"#));
     assert!(may_num(0, r#"{"id":0E0}"#));
+    assert!(may_num(2_530_000, r#"{"id":0.253E+7}"#));
+    assert!(may_num(2_530_000, r#"{"id":2530000.00000000000000001}"#));
+    assert!(may_num(0, r#"{"id":253e-400}"#));
+    // Non-integer tokens with other digits or the other sign: skipped.
+    assert!(!may_num(
+        2_530_000,
+        r#"{"id":1,"score":893.17,"geo":[46.0000,17.25]}"#
+    ));
+    assert!(!may_num(2_530_000, r#"{"id":-2.53e6}"#));
+    assert!(!may_num(-5, r#"{"id":5.0}"#));
+    assert!(!may_num(25_300, r#"{"id":1,"score":12650.0}"#));
     // Only integer tokens without the digits: skipped.
     assert!(!may_num(2_530_000, r#"{"id":2530001,"n":[1,2,-3]}"#));
     assert!(!may_num(7, r#"{"id":12,"s":"e5 . x"}"#));
-    // A string that looks like an exponent only costs a parse.
-    assert!(may_num(7, r#"{"id":12,"s":"1e5"}"#));
+    // A string that looks like an exponent with the digits only costs a parse.
+    assert!(may_num(100_000, r#"{"id":12,"s":"1e5"}"#));
+    assert!(!may_num(7, r#"{"id":12,"s":"1e5"}"#));
     // The literal of a stream query: numbers as well as strings, the string first.
     use super::mutation::{Literal, stream_literal};
     assert_eq!(
@@ -281,7 +293,7 @@ proptest! {
         how in any::<u8>(),
         lit_how in any::<u8>(),
         other in any::<i32>(),
-        noise in prop::sample::select(vec!["1", "-2", "0", "17", "\"e\"", "[3,4]"]),
+        noise in prop::sample::select(vec!["1", "-2", "0", "17", "\"e\"", "[3,4]", "893.17", "-0.5e3", "4.6E1"]),
     ) {
         let id = if other % 3 == 0 { other.to_string() } else { spell(n, how) };
         let record = format!("{{\"a\":{noise},\"id\":{id},\"b\":[{noise}]}}");

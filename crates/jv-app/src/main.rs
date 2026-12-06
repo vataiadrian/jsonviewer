@@ -16,6 +16,7 @@ mod edit_ui;
 mod editing;
 mod finalize;
 mod measure;
+mod mutate;
 mod query;
 mod restore;
 mod tree;
@@ -27,7 +28,7 @@ use eframe::egui;
 use std::path::PathBuf;
 use std::time::Instant;
 
-const USAGE: &str = "Usage: jsonviewer [FILE] [--mmap | --no-mmap] [--measure OUT.json] [--search TEXT] [--screenshot IMAGE.png]
+const USAGE: &str = "Usage: jsonviewer [FILE] [--mmap | --no-mmap] [--measure OUT.json] [--search TEXT] [--mutate FILTER] [--screenshot IMAGE.png]
        jsonviewer FILE --export OUT|-   (including the .jvedit sidecar's modifications; '-' = stdout)";
 
 fn parse_args() -> Result<Args, String> {
@@ -35,6 +36,7 @@ fn parse_args() -> Result<Args, String> {
         file: None,
         measure_out: None,
         measure_search: None,
+        measure_mutate: None,
         screenshot: None,
         no_mmap: false,
         mmap: false,
@@ -48,6 +50,10 @@ fn parse_args() -> Result<Args, String> {
             }
             Some("--search") => {
                 args.measure_search =
+                    Some(it.next().and_then(|s| s.into_string().ok()).ok_or(USAGE)?)
+            }
+            Some("--mutate") => {
+                args.measure_mutate =
                     Some(it.next().and_then(|s| s.into_string().ok()).ok_or(USAGE)?)
             }
             Some("--screenshot") => {

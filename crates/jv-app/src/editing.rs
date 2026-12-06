@@ -7,6 +7,7 @@
 //!   deleted and the lock is released IMMEDIATELY.
 
 use crate::doc::OpenDoc;
+use crate::mutate::{self, Preview};
 use jv_core::IndexConfig;
 use jv_core::edit::EditedSource;
 use jv_core::edit::guard::{BaseGuard, GuardError};
@@ -21,16 +22,23 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-/// A batch being planned on another thread ([`OpenDoc::plan_batch`]).
-#[cfg_attr(not(test), allow(dead_code))]
-pub struct PendingBatch {
-    rx: std::sync::mpsc::Receiver<Result<Planned, String>>,
+/// Work done on another thread: a planned batch ([`OpenDoc::plan_batch`]) or a mutation
+/// with its preview ([`OpenDoc::plan_mutation_preview`]).
+pub struct Pending<T> {
+    rx: std::sync::mpsc::Receiver<Result<T, String>>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-impl PendingBatch {
-    /// The plan, once ready (`None` while the thread still works).
-    pub fn try_take(&self) -> Option<Result<Planned, String>> {
+pub type PendingBatch = Pending<Planned>;
+
+/// A planned whole-file mutation and its preview.
+pub struct MutationPlan {
+    pub planned: Planned,
+    pub preview: Preview,
+}
+
+impl<T> Pending<T> {
+    /// The result, once ready (`None` while the thread still works).
+    pub fn try_take(&self) -> Option<Result<T, String>> {
         match self.rx.try_recv() {
             Ok(r) => Some(r),
             Err(std::sync::mpsc::TryRecvError::Empty) => None,
@@ -337,7 +345,8 @@ impl OpenDoc {
     /// Executes and journals several edits as one transaction (one Ctrl+Z), e.g. the leaf edits of
     /// a whole-file `jq` mutation. Nothing changes on error. Plans on this thread; large batches
     /// go through [`Self::plan_batch`] instead.
-    // The whole-file jq mutation (F4-4) calls these; until then only the tests do.
+    // The whole-file jq mutation plans with a preview (`plan_mutation_preview`); these stay
+    // for the tests and other batch callers.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn commit_batch(&mut self, ops: &[Op], label: &str) -> Result<BatchOutcome, String> {
         let planned = self.src.plan_many(&self.skel, &self.cfg, ops, label)?;
@@ -395,12 +404,48 @@ impl OpenDoc {
                 notify();
             })
             .map_err(|e| format!("cannot start the planning thread: {e}"))?;
-        Ok(PendingBatch { rx })
+        Ok(Pending { rx })
+    }
+
+    /// [`Self::plan_mutation`] with a preview: the edit counts, the first edits by path, and
+    /// what saving will take once they are applied (computed on the planning thread).
+    pub fn plan_mutation_preview(
+        &self,
+        target: edits::Target,
+        file: PathBuf,
+        label: String,
+    ) -> Result<Pending<MutationPlan>, String> {
+        if self.edit.conflict.is_some() {
+            return Err("decide about the inapplicable sidecar first".into());
+        }
+        let copy = self.src.planning_copy();
+        let (skel, cfg, notify) = (self.skel.clone(), self.cfg.clone(), self.notify.clone());
+        let path = self.path.clone();
+        let dir = path
+            .parent()
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("jv-plan-mutation".into())
+            .spawn(move || {
+                let r = copy.open(&path).and_then(|src| {
+                    let ops = edits::load(&src, &skel, &cfg, &target, &file);
+                    let _ = std::fs::remove_file(&file);
+                    let ops = ops?;
+                    let planned = src.plan_many(&skel, &cfg, &ops, &label)?;
+                    let mut preview = mutate::preview(&src, &skel, &cfg, &ops, &planned);
+                    preview.save = mutate::save_cost(src, &cfg, planned.clone(), &dir);
+                    Ok(MutationPlan { planned, preview })
+                });
+                let _ = tx.send(r);
+                notify();
+            })
+            .map_err(|e| format!("cannot start the planning thread: {e}"))?;
+        Ok(Pending { rx })
     }
 
     /// Applies and journals a planned batch as one transaction. Nothing changes on error
     /// (including "the document changed while the edits were prepared").
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn commit_planned(&mut self, planned: Planned) -> Result<BatchOutcome, String> {
         if self.edit.conflict.is_some() {
             return Err("decide about the inapplicable sidecar first".into());

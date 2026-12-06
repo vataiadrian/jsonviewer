@@ -694,6 +694,10 @@ from `testdata/measure.ps1` (`--measure`), library numbers from `cargo bench` /
 | Edited navigation (`benches/editmap.rs`, `children(…, 50)`; 1 / 1,001 / 10,001 / 20,001 / 30,001 pieces) | mmap 85 / 135 / 140 / 138 / 142 µs, pread 250 / 211 / 301 / 439 / 523 µs; anchor translation 8.8–18.7 ns (binary search over prefix sums, no further index needed) |
 | One 10,000-op batch (`edit_many`, replaces spread evenly over a 64 MiB array) | 1.44 s before the planning cursors, 0.20 s with them (~20 µs / op); one op per > 64 KiB gap ~80 µs / op; its undo 2.2 ms |
 | Element-wise mutation, 10,000 edits (`jq_worker::measure_mutation`, 4 threads; dense: 10,000 elements all changed, sparse: 1 in 20 of 200,000) | worker 0.16–0.18 / 0.58 s; load + verify + plan + apply: mmap 55 / 111 ms, pread 1.5 / 2.2 s (window copies from the page cache; on the planning thread) |
+| Whole-file mutation, 1 GiB JSON, element engine with number prefilter (`(.users[] \| select(.id == 2530000)).score \|= 999`, 15 threads; app, `--mutate`) | worker 1.28 s (5,073,685 of 5,073,894 elements skipped), worker peak 24.9 MiB; planning 16 ms, apply 32 ms, undo 0.3 ms; save: in place |
+| Whole-file mutation, 1 GiB JSON, element engine, 5,021 edits (`select(.id % 1000 == 0)`, no prefilter: every element parsed) | worker 7.6 s, peak 64 MiB; planning 2.3 s (pread, on the planning thread), apply 70 ms, undo 1.2 ms; save: in place, 5,021 sections |
+| Whole-file mutation, 1 GiB JSON, general engine (`del(.users[5]) \| .meta.version = 2`) | index snapshot 4 ms, worker 0.17 s, peak 15.2 MiB; planning 17 ms, apply 63 ms |
+| Whole-file mutation, 1 GiB NDJSON, per line with string prefilter (`(select(.user == "u2530000@pelda.hu")).level = "audit"`) | worker 0.51 s (5,060,023 of 5,060,024 lines skipped), peak 23.5 MiB; planning 49 ms, apply 54 ms; +1 B on a minified line: save is a tail shift of 512.5 MiB (HDD, no reflink) |
 | In-place save, 1 GiB JSON (pread, one value shortened) | **8.3–10.8 ms**, 0 bytes copied |
 | Reflink, 1 GiB on ReFS Dev Drive | **273 ms**, 8.1 KiB written, 1.0 GiB cloned (incl. rename + reopen) |
 | Tail shift, 1 GiB NDJSON on HDD (+395 B, minified) | estimate 21–54 s; actual ~8–9 s (file in page cache) |
@@ -918,6 +922,9 @@ A bottom panel, **Query (jq)** in the toolbar or Ctrl/Cmd+J; Ctrl+Enter runs, Es
   Cancel or failure.
 - **Replace node…** (node scope, editing mode only; otherwise disabled with the reason): runs the
   filter, shows a preview and on Apply replaces the node (§16.6).
+- **Whole-file mutation…** (editing mode, fully indexed; otherwise disabled with the reason): runs
+  the filter on the whole file with the engine it fits (§16.9), plans its edits, shows a preview
+  and on Apply commits them as one transaction (one Ctrl+Z).
 - Live line while running: elapsed time, bytes read and MiB/s, records (skipped by the
   prefilter), record errors, outputs, worker RSS. Afterwards: output count, time, compile time,
   worker peak; jq errors, compile errors, stack overflow, memory limit and crashes in red, each
@@ -967,10 +974,15 @@ uses the same test with the typed text.
 **Number prefilter.** `select(PATH == 2530000)` (also written `2.53e6`; any integer below 2^53
 in magnitude, taken from jaq's AST) prefilters on the digits: an integer token equal to n is
 written exactly as n's decimal digits (`-0` contains `0`). Every other token equal to it has a
-fraction or an exponent, so a record also runs when it holds a `.` between digits or an `e` / `E`
-after a digit and before a digit or a sign (inside strings that only adds false positives). A
-proptest writes the value as an integer, `n.0`, `d.ddde±k`, `n0e-1` … and checks the prefilter
-against jaq's own `==`.
+fraction or an exponent, and the same **significant digits** (`2530000` → `253`: leading and
+trailing zeros dropped, the `.` ignored) and sign — so a record also runs when it holds such a
+token (a `.` between digits or an `e` / `E` after a digit and before a digit or a sign; inside
+strings that only adds false positives). jaq compares as `f64`, so a token with more than 15
+significant digits (`f64::DIGITS`: fewer never round to the same `f64` as another decimal) always
+passes, and so does any non-integer token for 0 (`253e-400` underflows to it). Records full of
+fractions (`"score": 893.17`, coordinates) are therefore still skipped. A proptest writes the value
+as an integer, `n.0`, `d.ddde±k`, `n0e-1` … beside fraction noise and checks the prefilter against
+jaq's own `==`.
 
 **Self-disable.** The prefilter costs a scan of every record. The jq threads share counters of
 tested bytes, tested and passed records; once 64 MiB of records were tested and more than half
@@ -1032,8 +1044,7 @@ than one output …").
 
 A whole-file `|=` / `=` / `del` over the elements of one array (or every NDJSON line) runs in
 the stream pipeline and comes back as **one batch of local edits** (§10.7): one undo step, and the
-untouched bytes of the file stay as they are. The UI (preview, Apply) is still to come; this is
-the engine and the parent-side API.
+untouched bytes of the file stay as they are. The UI is §16.9.
 
 - **Recognizer** (jaq's own parser, `load::parse(…, term)`): `LHS (|= | = | op= | //=) RHS`,
   `del(LHS)` and `P |= map(f)` / `map_values(f)`, a leading `def` peeled. `LHS` is `P[]` followed
@@ -1122,3 +1133,38 @@ engine against the lazy one byte for byte. `jq_worker` runs the real binary: jaq
 1 / 15-thread element-engine equality on a 3 MiB document, an edited view, the clean refusal on
 an 11 MiB document under the 256 MiB memory limit, the `walk` 10,000-edit limit, Cancel leaving
 neither the snapshot nor an edits file nor anything beside the document, a mismatched snapshot.
+
+### 16.9 Whole-file mutation in the app (`jv-app/src/mutate.rs`)
+
+**Whole-file mutation…** in the Query panel (editing mode, complete index) runs `self.text` on
+the whole file and changes the document with the result.
+
+- **Engine choice** (`mutate::choose`): JSON whose filter the recognizer accepts (§16.7) over an
+  array that exists → the element engine (`Mode::Elements`, `default_threads()` threads, the
+  prefilter of the left side's `select`); NDJSON → always the element engine per line, with the
+  prefilter of `mutation::line_literal` — only from `select(…)` stages on the left side of
+  `|=` / `=` / `op=` / `del`, since `select(…) | .x = 1` deletes the lines it does not select and a
+  prefilter would keep them; anything else (`.meta.x = 1`, `del(.users[5])`, `setpath`, `walk`,
+  a missing array) → the general engine (§16.8): the parent writes the `JVSKEL01` snapshot into
+  the temp folder first (timed), then a `Mode::Document` job on one thread.
+- **Run:** the status line names the engine ("element mode, 15 threads, prefilter 2530000
+  (number)" / "general engine (single thread)") with time, bytes and MiB/s, records skipped by
+  the prefilter, worker RSS, the snapshot time; Cancel kills the worker (§16.8 for the scratch
+  files). Errors say "Not changed: …".
+- **Planning** (`OpenDoc::plan_mutation_preview`, background thread): the edits file is loaded
+  and checked (§16.7), planned (`plan_many`) and previewed on a private copy of the pending
+  state; the copy then applies the plan (`Planned` is `Clone`) and `inplace::plan` classifies the
+  result for the save cost. Nothing on the UI thread but `commit_planned` (milliseconds).
+- **Preview** (modal): the filter, "N edits (k replace, j delete, …) · ±B", the save cost — "in
+  place (n sections written)", "n sections in place, then m grown sections by block cloning
+  (ReFS reflink)" or "a tail shift rewrites X after byte P" (with every pending edit, as the
+  commit will find them) —, run / snapshot / planning times and the worker peak, warnings, and
+  the first 200 edits as JSON Path, old → new (one line each, cut at 160 characters). More than
+  10,000 edits never get here: the worker stops with the Transformed export… hint.
+- **Apply:** `commit_planned` → one `K_BATCH` transaction in the sidecar, labelled `jq: <filter>`
+  (shortened); one Ctrl+Z undoes it. A document changed since the planning refuses it ("the
+  document changed while the edits were prepared"); any edit meanwhile drops the run, the plan
+  and the preview (`QueryUi::invalidate`).
+- **Measure mode:** `--mutate FILTER` adds a phase after the search: run, preview, apply and undo,
+  with the engine, snapshot / run / planning / apply / undo times, the worker peak, the edit
+  count, the save cost and the first edit (`testdata/measure.ps1`, §12).

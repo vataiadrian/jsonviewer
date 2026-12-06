@@ -17,16 +17,29 @@ use memchr::memmem;
 pub struct Prefilter {
     finder: memmem::Finder<'static>,
     /// An integer: the record may also hold it as `2.53e6`, `2530000.0` … (jq compares
-    /// numbers by value), so any non-integer number token lets it through.
-    number: bool,
+    /// numbers by value), so a non-integer number token with its significant digits lets it
+    /// through ([`has_equal_non_integer`]).
+    number: Option<NumberKey>,
 }
+
+/// What a non-integer token equal to an integer `n` must have.
+struct NumberKey {
+    /// The significant digits of `|n|` (`2530000` → `253`); `None`: any non-integer token
+    /// passes (0, whose spellings may underflow, and more than [`EXACT_DIGITS`] digits).
+    sig: Option<Vec<u8>>,
+    neg: bool,
+}
+
+/// Significant digits a decimal survives an `f64` round trip with (`f64::DIGITS`): two
+/// different decimals of at most this many digits never parse to the same `f64`.
+const EXACT_DIGITS: usize = 15;
 
 impl Prefilter {
     /// A string value. `None` for an empty pattern (it would match everything).
     pub fn new(pattern: &[u8]) -> Option<Self> {
         (!pattern.is_empty()).then(|| Self {
             finder: memmem::Finder::new(pattern).into_owned(),
-            number: false,
+            number: None,
         })
     }
 
@@ -34,9 +47,14 @@ impl Prefilter {
     /// its decimal digits (an integer token is exact below 2^53 and at least 2^53 above), any
     /// other token equal to it has a `.` or an exponent.
     pub fn number(n: i64) -> Self {
+        let digits = n.unsigned_abs().to_string();
+        let sig = significant(digits.as_bytes());
         Self {
             finder: memmem::Finder::new(n.to_string().as_bytes()).into_owned(),
-            number: true,
+            number: Some(NumberKey {
+                sig: (n != 0 && sig.len() <= EXACT_DIGITS).then_some(sig),
+                neg: n < 0,
+            }),
         }
     }
 
@@ -53,7 +71,7 @@ impl Prefilter {
     }
 
     pub fn is_number(&self) -> bool {
-        self.number
+        self.number.is_some()
     }
 
     /// Whether the record can contain the pattern as (part of) a decoded string, or for a
@@ -62,8 +80,11 @@ impl Prefilter {
         if self.finder.find(record).is_some() {
             return true;
         }
-        if self.number {
-            return has_non_integer_number(record);
+        if let Some(k) = &self.number {
+            return match &k.sig {
+                Some(sig) => has_equal_non_integer(record, sig, k.neg),
+                None => has_non_integer_number(record),
+            };
         }
         if memchr::memchr(b'\\', record).is_none() {
             return false;
@@ -87,6 +108,62 @@ pub fn has_non_integer_number(b: &[u8]) -> bool {
                 Some(b'.') => digit(i + 1),
                 _ => digit(i + 1) || matches!(b.get(i + 1), Some(b'+' | b'-')),
             }
+    })
+}
+
+/// The digits without leading and trailing zeros (`0025300` → `253`, `000` → empty).
+fn significant(digits: &[u8]) -> Vec<u8> {
+    let start = digits
+        .iter()
+        .position(|&c| c != b'0')
+        .unwrap_or(digits.len());
+    let end = digits
+        .iter()
+        .rposition(|&c| c != b'0')
+        .map_or(start, |i| i + 1);
+    digits.get(start..end).unwrap_or_default().to_vec()
+}
+
+/// Whether `b` may hold a non-integer number token (a fraction or an exponent) equal to the
+/// integer with significant digits `sig` (non-empty, at most [`EXACT_DIGITS`]) and sign
+/// `neg`: its own significant digits are `sig` (`2.53e6`, `2530000.0`, `0.253E+7`), or more
+/// than [`EXACT_DIGITS`] of them (it may round to the integer as an `f64`). Inside strings
+/// this only adds false positives.
+pub fn has_equal_non_integer(b: &[u8], sig: &[u8], neg: bool) -> bool {
+    let digit = |i: usize| b.get(i).is_some_and(u8::is_ascii_digit);
+    let mant = |i: usize| b.get(i).is_some_and(|c| c.is_ascii_digit() || *c == b'.');
+    memchr::memchr3_iter(b'.', b'e', b'E', b).any(|i| {
+        let number = i > 0
+            && digit(i - 1)
+            && match b.get(i) {
+                Some(b'.') => digit(i + 1),
+                _ => digit(i + 1) || matches!(b.get(i + 1), Some(b'+' | b'-')),
+            };
+        if !number {
+            return false;
+        }
+        // The mantissa of the token: digits and its `.`, up to the exponent.
+        let mut s = i;
+        while s > 0 && mant(s - 1) {
+            s -= 1;
+        }
+        let mut e = s;
+        while mant(e) {
+            e += 1;
+        }
+        let digits: Vec<u8> = b
+            .get(s..e)
+            .unwrap_or_default()
+            .iter()
+            .copied()
+            .filter(u8::is_ascii_digit)
+            .collect();
+        let own = significant(&digits);
+        if own.len() > EXACT_DIGITS {
+            return true;
+        }
+        let minus = s > 0 && b.get(s - 1) == Some(&b'-');
+        own == sig && minus == neg
     })
 }
 
