@@ -1529,17 +1529,18 @@ fn exclusive_open_waits_for_a_closing_handle() {
 
 // ---------------- E3: live reflink with a real block clone (JV_REFLINK_DIR) ----------------
 
-/// A directory on a ReFS / Dev Drive volume; when unset, the live tests are skipped.
-#[cfg(windows)]
+/// A directory on a volume with block cloning (Windows: ReFS / Dev Drive; Linux: XFS with
+/// reflink, Btrfs …); when unset, the live tests are skipped.
+#[cfg(any(windows, target_os = "linux"))]
 fn live_dir() -> Option<PathBuf> {
     let d = PathBuf::from(std::env::var_os("JV_REFLINK_DIR")?);
     std::fs::create_dir_all(&d).ok()?;
     Some(d)
 }
 
-/// The real `FSCTL_DUPLICATE_EXTENTS_TO_FILE` with the full oracle: random edits, with / without
+/// The real `FSCTL_DUPLICATE_EXTENTS_TO_FILE` / `FICLONERANGE` with the full oracle: random edits, with / without
 /// E2 first, crash after the commit point, mmap and pread — cluster size comes from the probe.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn live_reflink_with_real_block_clone() {
     let Some(dir) = live_dir() else { return };
@@ -1585,7 +1586,7 @@ fn live_reflink_with_real_block_clone() {
 /// Larger file (several MiB, length not a cluster multiple) with a real clone: the cloned part
 /// is almost the whole file, the tail's partial cluster is written physically, clone targets
 /// are aligned.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn live_reflink_large_file_clones_almost_everything() {
     let Some(dir) = live_dir() else { return };
@@ -1626,6 +1627,77 @@ fn live_reflink_large_file_clones_almost_everything() {
         drop(r);
         let _ = std::fs::remove_file(&c.path);
     }
+}
+
+/// Fallback contract on Linux: the probe says `None` exactly when `FICLONERANGE` does not work
+/// in that directory (ext4 / tmpfs here → tail shift); with `JV_REFLINK_DIR` set it must say
+/// `Some` and a real clone must be byte-exact.
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_probe_matches_ficlonerange() {
+    use reflink::Cloner;
+    let dir = live_dir().unwrap_or_else(std::env::temp_dir);
+    let probe = reflink::probe(&dir);
+    if std::env::var_os("JV_REFLINK_DIR").is_some() {
+        assert!(probe.is_some(), "JV_REFLINK_DIR must support block cloning");
+    }
+    let b = probe.unwrap_or(4096);
+    let (ps, pd) = (
+        dir.join(format!("jv-ficlone-{}.a", std::process::id())),
+        dir.join(format!("jv-ficlone-{}.b", std::process::id())),
+    );
+    let data: Vec<u8> = (0..2 * b).map(|i| (i % 253) as u8).collect();
+    std::fs::write(&ps, &data).unwrap();
+    let src = std::fs::File::open(&ps).unwrap();
+    let dst = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&pd)
+        .unwrap();
+    dst.set_len(3 * b).unwrap();
+    let r = reflink::BlockClone.clone_range(&src, &dst, b, 2 * b, b);
+    match probe {
+        Some(_) => {
+            r.unwrap();
+            let got = std::fs::read(&pd).unwrap();
+            assert_eq!(got.get(2 * b as usize..), data.get(b as usize..));
+            // Unaligned offsets are refused by the kernel, never silently copied.
+            assert!(
+                reflink::BlockClone
+                    .clone_range(&src, &dst, 1, 0, b)
+                    .is_err()
+            );
+        }
+        None => assert!(r.is_err(), "probe said None but FICLONERANGE worked"),
+    }
+    drop((src, dst));
+    let _ = std::fs::remove_file(&ps);
+    let _ = std::fs::remove_file(&pd);
+}
+
+/// The reflink commit replaces the file: on Unix the original's mode bits survive.
+#[cfg(unix)]
+#[test]
+fn reflink_splice_keeps_unix_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let doc = br#"[1, "a", {"k": true}]"#;
+    let mut c = open_in(None, doc, Format::Json, Mode::Pread);
+    std::fs::set_permissions(&c.path, std::fs::Permissions::from_mode(0o640)).unwrap();
+    c.apply(&Op::Replace {
+        path: vec![0, 1],
+        value: format!("\"{}\"", "x".repeat(300)),
+    })
+    .unwrap();
+    let out = reflink::new_path(&c.path);
+    let cl = reflink::CopyCloner { cluster: 16 };
+    reflink::splice(&c.src, &c.path, &out, 16, &cl).unwrap();
+    let mode = std::fs::metadata(&out).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o640);
+    drop(c.src);
+    let _ = std::fs::remove_file(&out);
+    let _ = std::fs::remove_file(&c.path);
 }
 
 // ---- Batches (F4-1): one transaction of many edits ≡ the same edits one by one, back to front ----

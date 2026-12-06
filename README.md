@@ -57,9 +57,9 @@ details in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)):
   - every change goes first into a crash-safe **sidecar journal** (`<file>.jvedit`), with undo /
     redo; the original file is untouched until you commit;
   - **Commit to .json** writes the changes into the file itself: in place when they fit (padding
-    with whitespace, borrowing nearby whitespace), by reflink on ReFS / Dev Drive, or — after a
-    confirmation that shows the tail size, disk space, write traffic and an estimated time — by a
-    journaled tail shift that resumes after a power loss;
+    with whitespace, borrowing nearby whitespace), by reflink on ReFS / Dev Drive or Linux XFS /
+    Btrfs, or — after a confirmation that shows the tail size, disk space, write traffic and an
+    estimated time — by a journaled tail shift that resumes after a power loss;
   - **Export…** writes the edited content to a new file instead.
 - **Change detection:** notices when the file changes on disk; F5 reloads and restores the view
   (expanded branches, selection, scroll position).

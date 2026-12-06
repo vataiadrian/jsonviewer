@@ -993,9 +993,9 @@ impl App {
         let path = d.path.clone();
         let out = reflink::new_path(&path);
         let t = Instant::now();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let st = reflink::splice(&d.src, &path, &out, cluster, &reflink::BlockClone);
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         let st: std::io::Result<reflink::SpliceStats> = {
             let _ = cluster;
             Err(std::io::Error::other("no block cloning"))
@@ -1286,7 +1286,7 @@ impl App {
                             "Same-length / shorter values, deletions, NDJSON lines appended at the end \
                              of the file and longer values that fit into nearby whitespace are written \
                              into the .json in place, with an undo journal (Ctrl+S: this step only). \
-                             The remaining longer values use reflink (ReFS / Dev Drive), otherwise a \
+                             The remaining longer values use reflink (ReFS / Dev Drive, XFS / Btrfs), otherwise a \
                              tail shift after confirmation.",
                         )
                         .on_disabled_hover_text(can_commit.unwrap_or_default())
