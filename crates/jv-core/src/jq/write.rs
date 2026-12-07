@@ -67,6 +67,22 @@ impl<'a> Fmt<'a> {
 
 fn string(out: &mut Vec<u8>, s: &[u8]) {
     out.push(b'"');
+    // Lone surrogates (WTF-8, see `val`) go back out as their escapes; the parts between them
+    // as UTF-8.
+    let mut rest = s;
+    while let Some(i) =
+        (0..rest.len()).find(|&i| super::val::surrogate_at(rest.get(i..).unwrap_or(&[])).is_some())
+    {
+        let cp = super::val::surrogate_at(rest.get(i..).unwrap_or(&[])).unwrap_or(0xFFFD);
+        utf8_part(out, rest.get(..i).unwrap_or(&[]));
+        let _ = std::io::Write::write_fmt(out, format_args!("\\u{cp:04x}"));
+        rest = rest.get(i + 3..).unwrap_or(&[]);
+    }
+    utf8_part(out, rest);
+    out.push(b'"');
+}
+
+fn utf8_part(out: &mut Vec<u8>, s: &[u8]) {
     for chunk in s.utf8_chunks() {
         for &c in chunk.valid().as_bytes() {
             match c {
@@ -90,7 +106,6 @@ fn string(out: &mut Vec<u8>, s: &[u8]) {
             out.extend_from_slice("\u{FFFD}".as_bytes());
         }
     }
-    out.push(b'"');
 }
 
 fn scalar(out: &mut Vec<u8>, v: &Val) {

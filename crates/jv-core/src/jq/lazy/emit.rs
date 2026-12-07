@@ -156,7 +156,7 @@ impl Em<'_> {
             if let Lv::V(v) = new {
                 let ov = val::parse(&b, self.ctx.depth)
                     .map_err(|e| format!("not valid JSON at byte {}: {}", orig.value, e.msg))?;
-                if ov == *v {
+                if val::identical(&ov, v) {
                     return Ok(());
                 }
                 for e in elementwise::diff_value(&b, &ov, v, &prefix, &self.head)? {

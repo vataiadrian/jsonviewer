@@ -3,6 +3,11 @@
 //! `jaq-json`'s own parser recurses per nesting level and overflows the stack on deep input
 //! (100,000 levels: measured, `docs/JQ-RESEARCH.md` §5). This one keeps an explicit stack, and
 //! the limit also bounds the recursive `Drop` / `Display` of the resulting value.
+//!
+//! Lossless where jaq's own reader is not: a lone surrogate escape (`"\ud800"`) becomes its
+//! WTF-8 bytes (not U+FFFD, which would make `"\ud800"` and `"\udfff"` equal), and [`crate::jq::write`]
+//! escapes it back; `-0` keeps its sign as a decimal. [`identical`] tells such values apart
+//! where jq equality does not.
 
 use jaq_json::{Map, Rc, Val};
 
@@ -103,6 +108,10 @@ impl P<'_> {
             }
         }
         let lit = self.b.get(s..self.i).unwrap_or(&[]);
+        if lit == b"-0" {
+            // An integer would drop the sign (`0`); a decimal keeps the literal.
+            return Ok(Val::Num(jaq_json::Num::Dec(Rc::new("-0".to_owned()))));
+        }
         match jaq_json::read::parse_single_num(lit) {
             Some(n) => Ok(Val::Num(n)),
             None => self.err("invalid number"),
@@ -168,12 +177,19 @@ impl P<'_> {
                             0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
                         } else {
                             self.i = save; // lone high surrogate; the next escape stands alone
-                            0xFFFD
+                            hi
                         }
                     } else {
                         hi
                     };
-                    char::from_u32(cp).unwrap_or('\u{FFFD}')
+                    match char::from_u32(cp) {
+                        Some(c) => c,
+                        None => {
+                            // A lone surrogate: its WTF-8 bytes (three, `ED A0..BF 80..BF`).
+                            out.extend_from_slice(&wtf8_surrogate(cp));
+                            continue;
+                        }
+                    }
                 }
                 _ => {
                     self.i -= 1;
@@ -193,6 +209,53 @@ impl P<'_> {
         let k = self.string()?;
         self.expect(b':')?;
         Ok(Val::utf8_str(k))
+    }
+}
+
+/// The WTF-8 bytes of a surrogate code point (`0xD800..=0xDFFF`).
+fn wtf8_surrogate(cp: u32) -> [u8; 3] {
+    [
+        0xE0 | (cp >> 12) as u8,
+        0x80 | ((cp >> 6) & 0x3F) as u8,
+        0x80 | (cp & 0x3F) as u8,
+    ]
+}
+
+/// The surrogate code point a WTF-8 sequence at the start of `b` encodes, if it does.
+pub(crate) fn surrogate_at(b: &[u8]) -> Option<u32> {
+    match b {
+        [0xED, m @ 0xA0..=0xBF, l @ 0x80..=0xBF, ..] => {
+            Some(0xD000 | (u32::from(*m & 0x3F) << 6) | u32::from(*l & 0x3F))
+        }
+        _ => None,
+    }
+}
+
+/// Equal AND written the same: jq equality, plus numbers of the same kind and literal
+/// (`1` / `1.0`, `-0` / `0`) and strings of the same bytes (lone surrogates). The test for "this
+/// value is unchanged, keep its original bytes".
+pub fn identical(a: &Val, b: &Val) -> bool {
+    use jaq_json::Num;
+    match (a, b) {
+        (Val::Num(x), Val::Num(y)) => match (x, y) {
+            (Num::Int(x), Num::Int(y)) => x == y,
+            (Num::BigInt(x), Num::BigInt(y)) => x == y,
+            (Num::Float(x), Num::Float(y)) => x.to_bits() == y.to_bits(),
+            (Num::Dec(x), Num::Dec(y)) => x == y,
+            _ => false,
+        },
+        (Val::TStr(x), Val::TStr(y)) | (Val::BStr(x), Val::BStr(y)) => x == y,
+        (Val::Arr(x), Val::Arr(y)) => {
+            x.len() == y.len() && x.iter().zip(y.iter()).all(|(p, q)| identical(p, q))
+        }
+        (Val::Obj(x), Val::Obj(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .all(|(k, v)| y.get(k).is_some_and(|w| identical(v, w)))
+        }
+        (Val::Null, Val::Null) => true,
+        (Val::Bool(x), Val::Bool(y)) => x == y,
+        _ => false,
     }
 }
 

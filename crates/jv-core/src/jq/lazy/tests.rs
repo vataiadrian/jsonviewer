@@ -604,3 +604,27 @@ fn lazy_edits_round_trip_through_the_file() {
     assert_eq!(edits::decode(&file[..]).unwrap(), vec![rec]);
     let _ = std::fs::remove_file(&path);
 }
+
+/// QA 5: records moved by the general engine carry their own lone surrogates and negative zeros
+/// (jq equality calls `"\ud800"` / `"\udfff"` and `-0` / `-0.0` equal, so the old diff left the
+/// first record's text in place).
+#[test]
+fn moved_records_keep_their_own_lossy_looking_values() {
+    let doc = br#"[{"id":1,"lone":"\ud800","neg":-0.0},{"id":2,"lone":"\udfff","neg":-0}]"#;
+    for small in [Small(None), Small(Some((1, 1)))] {
+        let got = lazy(doc, "sort_by(.id) | reverse", small).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&got),
+            r#"[{"id":2,"lone":"\udfff","neg":-0},{"id":1,"lone":"\ud800","neg":-0.0}]"#,
+            "{small:?}"
+        );
+        // A no-op keeps the bytes; a change elsewhere leaves them alone.
+        assert_eq!(lazy(doc, ".", small).unwrap(), doc);
+        let got = lazy(doc, ".[0].id = 5", small).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&got),
+            r#"[{"id":5,"lone":"\ud800","neg":-0.0},{"id":2,"lone":"\udfff","neg":-0}]"#,
+            "{small:?}"
+        );
+    }
+}
