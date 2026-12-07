@@ -553,6 +553,30 @@ impl QueryUi {
         }
     }
 
+    /// Why a transformed export of `self.text` should not start (checked before the file dialog):
+    /// the filter needs the general engine, or it is already applied to the document — the
+    /// export runs on the pending modifications, so it would run a second time.
+    pub fn mutation_export_blocker(&self, d: &OpenDoc) -> Option<String> {
+        let label = mutate::label(&self.text);
+        if d.src.map.applied().iter().any(|t| t.label == label) {
+            return Some(
+                "this filter is already applied to the document (uncommitted modifications) — a \
+                 transformed export would run it a second time. Use Export… to write the document \
+                 as it is, or undo the mutation first"
+                    .into(),
+            );
+        }
+        match mutate::choose(&d.src, &d.skel, &d.cfg, &self.text) {
+            Err(e) => Some(e),
+            Ok((Engine::Element { .. }, _)) => None,
+            Ok(_) => Some(format!(
+                "Transformed export… writes element-wise mutations ({}) or any filter on NDJSON; \
+                 this one needs the general engine",
+                mutation::SHAPES
+            )),
+        }
+    }
+
     /// Starts `self.text` on the whole file as a mutation whose result goes into the new file
     /// `path` instead of the document (ARCHITECTURE.md §16.10): no edit limit, nothing to
     /// undo. Element-wise mutations and NDJSON only.
@@ -1694,5 +1718,40 @@ mod tests {
         );
         std::fs::remove_file(&f).unwrap();
         assert!(read_replacement(&f, false).is_err());
+    }
+
+    /// QA 8: after Apply, a transformed export with the same filter ran on the pending result and
+    /// applied it twice. It is refused before the file dialog, as is a general-engine filter.
+    #[test]
+    fn transformed_export_refuses_an_applied_filter_and_the_general_engine() {
+        use jv_core::edit::ops::Op;
+        let mut d = open("txtwice.json", r#"{"items":[{"price":1},{"price":2}]}"#);
+        let q = QueryUi {
+            text: ".items[].price |= . * 2".into(),
+            ..QueryUi::default()
+        };
+        assert_eq!(q.mutation_export_blocker(&d), None);
+        let general = QueryUi {
+            text: "sort_by(.x)".into(),
+            ..QueryUi::default()
+        };
+        assert!(
+            general
+                .mutation_export_blocker(&d)
+                .is_some_and(|e| e.contains("general engine"))
+        );
+        d.commit_batch(
+            &[Op::Replace {
+                path: vec![0, 0, 0, 0],
+                value: "2".into(),
+            }],
+            &mutate::label(&q.text),
+        )
+        .unwrap();
+        assert!(
+            q.mutation_export_blocker(&d)
+                .is_some_and(|e| e.contains("already applied"))
+        );
+        drop(d);
     }
 }

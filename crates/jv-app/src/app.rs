@@ -683,6 +683,10 @@ impl App {
     /// (suggested: `name.jq.ext` with the document's extension) and starts it.
     fn start_mutation_export(&mut self) {
         let Some(d) = self.doc.as_ref() else { return };
+        if let Some(why) = self.query.mutation_export_blocker(d) {
+            self.flash(format!("Not exported: {why}"));
+            return;
+        }
         let ext = d
             .path
             .extension()
