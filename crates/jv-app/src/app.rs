@@ -1826,7 +1826,7 @@ impl App {
                     ui.separator();
                 }
                 if d.indexing() {
-                    let pct = d.skel.indexed_until as f64 * 100.0 / d.src.len().max(1) as f64;
+                    let pct = d.skel.indexed_until as f64 * 100.0 / d.src.base.len().max(1) as f64;
                     ui.add(egui::ProgressBar::new((pct / 100.0) as f32).desired_width(120.0).text(format!("index {pct:.0}%")));
                     // A message from a reopen after a commit (reflink / tail shift) must stay
                     // visible during

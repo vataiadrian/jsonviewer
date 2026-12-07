@@ -147,9 +147,11 @@ impl OpenDoc {
             return Ok(());
         }
         let n = Arc::clone(&self.notify);
+        // The index covers the file on disk: its length, not the logical one (a replayed
+        // sidecar may have shrunk or grown the document).
         self.index = Some(spawn_index_file(
             &self.path,
-            self.src.len(),
+            self.src.base.len(),
             self.cfg.clone(),
             move || n(),
         )?);
