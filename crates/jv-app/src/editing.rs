@@ -237,7 +237,12 @@ impl OpenDoc {
                 return;
             }
         };
-        if loaded.header.base != fp || loaded.header.format != self.cfg.format {
+        // A touch (or a failed save that rewrote nothing) moves only the mtime: the content
+        // hash recorded in the header tells such a file apart from a really changed one.
+        let same = File::open(&self.path)
+            .map(|f| sidecar::base_matches(&loaded.header, &f, &fp))
+            .unwrap_or(false);
+        if !same || loaded.header.format != self.cfg.format {
             self.edit.conflict = Some(SidecarConflict {
                 path,
                 reason: "the .json has changed since the sidecar was created — the modifications \
@@ -267,9 +272,46 @@ impl OpenDoc {
             return;
         }
         let add_logged = self.src.map.add.len() as u64;
-        self.edit.header = Some(loaded.header.clone());
-        match SidecarWriter::resume(&path, sidecar::end_of(&loaded, n), add_logged) {
-            Ok(w) => self.edit.writer = Some(w),
+        let valid_end = sidecar::end_of(&loaded, n);
+        if torn {
+            // Resuming cuts the damaged tail off: keep a copy of the journal as it was, so the
+            // bytes past the cut can still be inspected or recovered.
+            let note = match back_up(&path) {
+                Ok(bak) => format!(
+                    "The sidecar's tail was damaged and has been cut off; the original journal \
+                     is kept as {}",
+                    bak.display()
+                ),
+                Err(e) => format!(
+                    "The sidecar's tail was damaged and has been cut off (no backup could be \
+                     made: {e})"
+                ),
+            };
+            self.edit.recovered = Some(match self.edit.recovered.take() {
+                Some(prev) => format!("{prev}\n{note}"),
+                None => note,
+            });
+        }
+        let mut header = loaded.header.clone();
+        match SidecarWriter::resume(&path, valid_end, add_logged) {
+            Ok(mut w) => {
+                if header.base != fp {
+                    // Same content, new mtime: re-anchor the journal to the file as it is now.
+                    header.seq += 1;
+                    header.base = fp.clone();
+                    if let Err(e) = w.update_header(&header) {
+                        self.src.map.reset();
+                        self.edit.conflict = Some(SidecarConflict {
+                            path,
+                            reason: format!("the sidecar cannot be written: {e}"),
+                            busy: false,
+                        });
+                        return;
+                    }
+                }
+                self.edit.header = Some(header);
+                self.edit.writer = Some(w);
+            }
             Err(e) => {
                 self.src.map.reset();
                 self.edit.conflict = Some(SidecarConflict {
@@ -302,6 +344,9 @@ impl OpenDoc {
             flags: 0,
             format: self.cfg.format,
             base: fp,
+            content: File::open(&self.path)
+                .ok()
+                .and_then(|f| sidecar::content_crc(&f)),
         };
         let w = sidecar::create_for(&self.path, &header).map_err(|e| {
             if e.kind() == std::io::ErrorKind::AlreadyExists {
@@ -691,6 +736,22 @@ impl OpenDoc {
 /// Renames a sidecar to `.jvedit.bak`, or to `.jvedit.N.bak` if that exists already (an earlier
 /// set-aside copy is never overwritten). Returns the new path.
 fn set_aside(path: &Path) -> Result<PathBuf, String> {
+    let bak = free_bak(path)?;
+    std::fs::rename(path, &bak)
+        .map(|()| bak)
+        .map_err(|e| e.to_string())
+}
+
+/// Copies the sidecar to a free `.bak` name beside it (the original stays in place).
+fn back_up(path: &Path) -> Result<PathBuf, String> {
+    let bak = free_bak(path)?;
+    std::fs::copy(path, &bak)
+        .map(|_| bak)
+        .map_err(|e| e.to_string())
+}
+
+/// The first `.bak` / `.N.bak` name beside `path` that does not exist yet.
+fn free_bak(path: &Path) -> Result<PathBuf, String> {
     for n in 0..1000u32 {
         let mut bak = path.as_os_str().to_owned();
         if n == 0 {
@@ -699,12 +760,9 @@ fn set_aside(path: &Path) -> Result<PathBuf, String> {
             bak.push(format!(".{n}.bak"));
         }
         let bak = PathBuf::from(bak);
-        if bak.exists() {
-            continue;
+        if !bak.exists() {
+            return Ok(bak);
         }
-        return std::fs::rename(path, &bak)
-            .map(|()| bak)
-            .map_err(|e| e.to_string());
     }
     Err("no free .bak name beside the sidecar".into())
 }
@@ -741,7 +799,10 @@ pub fn export_cli(file: &std::path::Path, out: &std::ffi::OsStr) -> Result<u64, 
         let l = sidecar::read(&path)
             .map_err(|e| e.to_string())?
             .ok_or("the sidecar header is corrupt")?;
-        if l.header.base != fp {
+        let same = File::open(file)
+            .map(|f| sidecar::base_matches(&l.header, &f, &fp))
+            .unwrap_or(false);
+        if !same {
             return Err(format!(
                 "the .json has changed since the sidecar ({}) — cannot be applied",
                 path.display()
@@ -1884,6 +1945,104 @@ mod e2_tests {
         drop(d);
         let _ = std::fs::remove_file(&bak);
         let _ = std::fs::remove_file(&bak1);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// One pending edit on a fresh file; returns the base file and its sidecar.
+    fn pending_edit(name: &str) -> (PathBuf, PathBuf) {
+        let p = dir().join(name);
+        std::fs::write(&p, users(10)).unwrap();
+        let side = sidecar::beside(&p);
+        let _ = std::fs::remove_file(&side);
+        let mut d = open(&p, Mode::Pread);
+        d.commit(&replace(&[0, 0, 0], "77")).unwrap();
+        drop(d);
+        assert!(side.is_file());
+        (p, side)
+    }
+
+    fn bak_of(side: &Path) -> PathBuf {
+        let mut b = side.as_os_str().to_owned();
+        b.push(".bak");
+        PathBuf::from(b)
+    }
+
+    /// QA round 2, 1: a sidecar cut short (an interrupted copy) lost its records with no torn
+    /// tail to show for it, and was deleted as "everything undone". It is kept and reported now.
+    #[test]
+    fn a_truncated_sidecar_is_kept() {
+        let (p, side) = pending_edit("trunc.json");
+        let bytes = std::fs::read(&side).unwrap();
+        for len in [5000, 8192 + 20] {
+            std::fs::write(&side, &bytes[..len]).unwrap();
+            let d = open(&p, Mode::Pread);
+            let c = d.edit.conflict.clone().expect("conflict");
+            assert!(c.reason.contains("damaged"), "{}", c.reason);
+            drop(d);
+            assert_eq!(std::fs::read(&side).unwrap().len(), len, "kept untouched");
+            assert!(export_cli(&p, std::ffi::OsStr::new("-")).is_err());
+        }
+        let _ = std::fs::remove_file(&side);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// QA round 2, 2: a new mtime alone (touch, backup tools, a failed save) no longer strands
+    /// the pending edits: the content hash in the header proves the file is the same.
+    #[test]
+    fn a_touched_file_keeps_its_pending_edits() {
+        let (p, side) = pending_edit("touch.json");
+        let later = std::time::SystemTime::now() + Duration::from_secs(3600);
+        let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+        f.set_modified(later).unwrap();
+        drop(f);
+        let d = open(&p, Mode::Pread);
+        assert!(
+            d.edit.conflict.is_none(),
+            "{:?}",
+            d.edit.conflict.as_ref().map(|c| &c.reason)
+        );
+        assert_eq!(d.src.map.pending(), 1);
+        drop(d);
+        // The header was re-anchored: a second open matches on the fingerprint alone.
+        let l = sidecar::read(&side).unwrap().unwrap();
+        let fp = Fingerprint::of(&File::open(&p).unwrap()).unwrap();
+        assert!(l.header.base == fp);
+        assert!(export_cli(&p, std::ffi::OsStr::new("-")).is_ok());
+        // The same size and a new mtime, but a different byte: still a conflict.
+        let mut s = std::fs::read(&p).unwrap();
+        let at = s.len() - 10;
+        s[at] = if s[at] == b'1' { b'2' } else { b'1' };
+        std::fs::write(&p, &s).unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+        f.set_modified(later + Duration::from_secs(60)).unwrap();
+        drop(f);
+        let d = open(&p, Mode::Pread);
+        assert!(d.edit.conflict.is_some());
+        drop(d);
+        assert!(export_cli(&p, std::ffi::OsStr::new("-")).is_err());
+        let _ = std::fs::remove_file(&side);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// QA round 2, minor: a damaged tail is cut off on resume — the journal as it was is copied
+    /// to a `.bak` first, and the open reports it in a note that stays.
+    #[test]
+    fn a_torn_tail_is_backed_up_before_the_cut() {
+        let (p, side) = pending_edit("tail.json");
+        let _ = std::fs::remove_file(bak_of(&side));
+        let mut bytes = std::fs::read(&side).unwrap();
+        bytes.extend_from_slice(b"garbage appended by something else");
+        std::fs::write(&side, &bytes).unwrap();
+        let d = open(&p, Mode::Pread);
+        assert!(d.edit.conflict.is_none());
+        assert_eq!(d.edit.loaded, Some((1, true)));
+        let note = d.edit.recovered.clone().unwrap_or_default();
+        assert!(note.contains(".bak"), "{note}");
+        drop(d);
+        assert_eq!(std::fs::read(bak_of(&side)).unwrap(), bytes);
+        assert!(std::fs::read(&side).unwrap().len() < bytes.len());
+        let _ = std::fs::remove_file(bak_of(&side));
+        let _ = std::fs::remove_file(&side);
         let _ = std::fs::remove_file(&p);
     }
 }

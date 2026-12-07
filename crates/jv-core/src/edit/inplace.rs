@@ -802,6 +802,7 @@ pub fn commit(
                 flags: header.flags,
                 format: header.format,
                 base: fp,
+                content: sidecar::content_crc(&rw),
             };
             SidecarWriter::replace(w.path(), &h, &next.add, &next.snapshot())
                 .map(|neww| *w = neww)

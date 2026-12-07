@@ -283,6 +283,7 @@ fn run_case(bytes: &[u8], format: Format, mode: Mode, ops: &[(usize, usize, usiz
         flags: 0,
         format,
         base: Fingerprint::of(&std::fs::File::open(&c.path).unwrap()).unwrap(),
+        content: None,
     };
     let side = tmp("doc.jvedit", b"");
     let mut log = SidecarWriter::create(&side, &header).unwrap();
@@ -527,6 +528,7 @@ fn torn_sidecar_tail_is_cut_at_last_good_record() {
         flags: 0,
         format: Format::Json,
         base: Fingerprint::of(&std::fs::File::open(&c.path).unwrap()).unwrap(),
+        content: None,
     };
     let side = tmp("t.jvedit", b"");
     let mut log = SidecarWriter::create(&side, &header).unwrap();
@@ -624,6 +626,7 @@ fn header_for(path: &std::path::Path, format: Format) -> Header {
         flags: 0,
         format,
         base: Fingerprint::of(&std::fs::File::open(path).unwrap()).unwrap(),
+        content: None,
     }
 }
 
