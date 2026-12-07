@@ -252,12 +252,23 @@ impl OpenDoc {
             });
             return;
         }
+        // Cut exactly at a record boundary: what is left would replay as a shorter, valid
+        // history — the later modifications would vanish without a trace.
+        if loaded.missing > 0 {
+            self.edit.conflict = Some(SidecarConflict {
+                path,
+                reason: incomplete(&loaded),
+                busy: false,
+            });
+            return;
+        }
         let (n, err) = sidecar::replay(&mut self.src.map, &loaded.records);
         let torn = loaded.torn || err.is_some();
         if self.src.map.pending() == 0 {
-            // A journal without a single record is never one whose edits were all undone: it
-            // was cut short (an interrupted copy) or never got its first record. Kept either way.
-            if torn || loaded.records.is_empty() {
+            // Only a journal that held a transaction can have had all its edits undone. One
+            // without (nothing, or add-buffer bytes only) was cut short or never got its first
+            // transaction: kept either way.
+            if torn || !sidecar::has_history(&loaded.records) {
                 // Nothing could be restored from a damaged journal: it is kept (to be set aside
                 // or inspected), never deleted unread.
                 self.src.map.reset();
@@ -353,6 +364,7 @@ impl OpenDoc {
             content: File::open(&self.path)
                 .ok()
                 .and_then(|f| sidecar::content_crc(&f)),
+            records: None,
         };
         let w = sidecar::create_for(&self.path, &header).map_err(|e| {
             if e.kind() == std::io::ErrorKind::AlreadyExists {
@@ -756,6 +768,22 @@ fn back_up(path: &Path) -> Result<PathBuf, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Why a sidecar missing records at its end is not applied.
+fn incomplete(l: &sidecar::Loaded) -> String {
+    let all = l.records.len() as u64 + l.missing;
+    format!(
+        "the sidecar is {} — {} of its {all} records {} (it may have been cut short); applying \
+         the rest would silently drop the later modifications",
+        if l.torn { "damaged" } else { "incomplete" },
+        l.missing,
+        if l.torn {
+            "cannot be read"
+        } else {
+            "are missing"
+        }
+    )
+}
+
 /// The first `.bak` / `.N.bak` name beside `path` that does not exist yet.
 fn free_bak(path: &Path) -> Result<PathBuf, String> {
     for n in 0..1000u32 {
@@ -814,10 +842,13 @@ pub fn export_cli(file: &std::path::Path, out: &std::ffi::OsStr) -> Result<u64, 
                 path.display()
             ));
         }
+        if l.missing > 0 {
+            return Err(format!("{} — {}", path.display(), incomplete(&l)));
+        }
         if let (_, Some(e)) = sidecar::replay(&mut src.map, &l.records) {
             return Err(format!("the sidecar cannot be replayed: {e}"));
         }
-        if src.map.pending() == 0 && (l.torn || l.records.is_empty()) {
+        if src.map.pending() == 0 && (l.torn || !sidecar::has_history(&l.records)) {
             // Nothing of it would reach the export: writing the plain file with exit 0 would
             // pass for a successful export of the edits.
             return Err(format!(
@@ -826,7 +857,7 @@ pub fn export_cli(file: &std::path::Path, out: &std::ffi::OsStr) -> Result<u64, 
                 if l.torn {
                     "damaged"
                 } else {
-                    "empty (it may have been cut short)"
+                    "without a single modification (it may have been cut short)"
                 }
             ));
         }
@@ -2002,6 +2033,45 @@ mod e2_tests {
             assert_eq!(std::fs::read(&side).unwrap().len(), len, "kept untouched");
             assert!(export_cli(&p, std::ffi::OsStr::new("-")).is_err());
         }
+        let _ = std::fs::remove_file(&side);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// QA round 4: cut exactly at a record boundary — after the first record (an Add, no
+    /// transaction yet) or after a later transaction — the journal reads as a shorter valid
+    /// history. Neither is deleted nor partially applied: a conflict in the GUI, an error in the
+    /// CLI; the whole journal still loads.
+    #[test]
+    fn a_sidecar_cut_at_a_record_boundary_is_kept() {
+        let p = dir().join("bound.json");
+        std::fs::write(&p, users(10)).unwrap();
+        let side = sidecar::beside(&p);
+        let _ = std::fs::remove_file(&side);
+        let mut d = open(&p, Mode::Pread);
+        for v in ["77", "78", "79"] {
+            d.commit(&replace(&[0, 0, 0], v)).unwrap();
+        }
+        drop(d);
+        let bytes = std::fs::read(&side).unwrap();
+        let ends = sidecar::read(&side).unwrap().unwrap().ends;
+        assert!(ends.len() >= 4, "{ends:?}");
+        for &end in &ends[..ends.len() - 1] {
+            let end = end as usize;
+            std::fs::write(&side, &bytes[..end]).unwrap();
+            let d = open(&p, Mode::Pread);
+            let c = d.edit.conflict.clone().expect("conflict");
+            assert!(c.reason.contains("incomplete"), "{end}: {}", c.reason);
+            assert_eq!(d.src.map.pending(), 0);
+            drop(d);
+            assert_eq!(std::fs::read(&side).unwrap().len(), end, "kept untouched");
+            let e = export_cli(&p, std::ffi::OsStr::new("-")).unwrap_err();
+            assert!(e.contains("incomplete"), "{e}");
+        }
+        std::fs::write(&side, &bytes).unwrap();
+        let d = open(&p, Mode::Pread);
+        assert!(d.edit.conflict.is_none());
+        assert_eq!(d.edit.loaded, Some((3, false)));
+        drop(d);
         let _ = std::fs::remove_file(&side);
         let _ = std::fs::remove_file(&p);
     }
