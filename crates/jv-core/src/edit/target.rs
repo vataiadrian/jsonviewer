@@ -86,7 +86,22 @@ pub fn export_refusal(source: &Path, target: &Path) -> Option<String> {
     if same_file(source, target) {
         return Some("you cannot export onto the open file — choose another name".into());
     }
+    if is_stream(target) {
+        return Some(format!(
+            "{} names an alternate data stream (a ':' in the file name) — choose a plain file name",
+            target.display()
+        ));
+    }
     None
+}
+
+/// `name.json:stream` on Windows writes into a hidden NTFS stream of `name.json` — of the open
+/// file itself, if that is the name — instead of a file of its own.
+fn is_stream(target: &Path) -> bool {
+    cfg!(windows)
+        && target
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().contains(':'))
 }
 
 /// Creates the scratch file of a write to `target` beside it: `name.ext.tmp`, or
@@ -143,6 +158,21 @@ mod tests {
         for n in ["a.json", "a.jvedited.json", "jvedit", "a.json.tmp"] {
             assert!(!is_reserved(Path::new(n)), "{n}");
         }
+    }
+
+    #[test]
+    fn alternate_data_streams_are_refused_on_windows() {
+        let d = dir("ads");
+        let a = d.join("a.json");
+        std::fs::write(&a, b"[1]").unwrap();
+        let stream = d.join("a.json:x");
+        assert_eq!(export_refusal(&a, &stream).is_some(), cfg!(windows));
+        assert_eq!(
+            export_refusal(&a, &d.join("b.json:x")).is_some(),
+            cfg!(windows)
+        );
+        assert!(export_refusal(&a, &d.join("b.json")).is_none());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

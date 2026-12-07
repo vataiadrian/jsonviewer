@@ -166,6 +166,48 @@ pub struct Header {
     pub flags: u16,
     pub format: Format,
     pub base: Fingerprint,
+    /// CRC32 of the whole base file when the sidecar was created ([`content_crc`]); `None` for
+    /// files above [`CONTENT_HASH_MAX`] and for older sidecars. Lets a file whose mtime alone
+    /// changed (touch, a backup tool, a failed write attempt) keep its pending modifications.
+    pub content: Option<u32>,
+}
+
+/// Files up to this size get a whole-content CRC in the header (read once, at the first edit).
+pub const CONTENT_HASH_MAX: u64 = 512 << 20;
+
+/// CRC32 of the whole file, if it is at most [`CONTENT_HASH_MAX`] bytes.
+pub fn content_crc(f: &File) -> Option<u32> {
+    let len = f.metadata().ok()?.len();
+    if len > CONTENT_HASH_MAX {
+        return None;
+    }
+    let mut h = crc32fast::Hasher::new();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut off = 0u64;
+    while off < len {
+        let n = read_at(f, &mut buf, off).ok()?;
+        if n == 0 {
+            return None;
+        }
+        h.update(buf.get(..n)?);
+        off += n as u64;
+    }
+    Some(h.finalize())
+}
+
+/// Whether a sidecar written against `header` still applies to the base file `f` (whose
+/// fingerprint is `fp`). The fingerprint must match; if only the mtime differs, the whole content
+/// must still have the recorded CRC.
+pub fn base_matches(header: &Header, f: &File, fp: &Fingerprint) -> bool {
+    if header.base == *fp {
+        return true;
+    }
+    let b = &header.base;
+    let only_mtime = b.len == fp.len
+        && b.volume == fp.volume
+        && b.file_id == fp.file_id
+        && b.samples == fp.samples;
+    only_mtime && header.content.is_some() && content_crc(f) == header.content
 }
 
 impl Header {
@@ -185,6 +227,9 @@ impl Header {
             w.u32(self.base.samples.get(i).copied().unwrap_or(0));
         }
         w.u8(u8::from(self.format == Format::Ndjson));
+        // Optional since 0.2.1; older readers stop before it (the CRC covers the whole slot).
+        w.u8(u8::from(self.content.is_some()));
+        w.u32(self.content.unwrap_or(0));
         let n = w.0.len().min(SLOT - 4);
         if let (Some(dst), Some(src)) = (b.get_mut(..n), w.0.get(..n)) {
             dst.copy_from_slice(src);
@@ -224,11 +269,16 @@ impl Header {
         } else {
             Format::Json
         };
+        let content = match (r.u8(), r.u32()) {
+            (Some(1), Some(c)) => Some(c),
+            _ => None,
+        };
         Some((
             Self {
                 seq,
                 flags,
                 format,
+                content,
                 base: Fingerprint {
                     len,
                     mtime_ns,
@@ -751,7 +801,9 @@ pub fn read(path: &Path) -> io::Result<Option<Loaded>> {
     let mut records = Vec::new();
     let mut ends = Vec::new();
     let mut i = RECORDS_AT as usize;
-    let mut torn = false;
+    // Shorter than the two header slots (an interrupted copy): whatever records it had are gone —
+    // damaged, not "nothing to replay".
+    let mut torn = data.len() < RECORDS_AT as usize;
     while i < data.len() {
         let rec = (|| {
             let len = u32::from_le_bytes(data.get(i..i + 4)?.try_into().ok()?);

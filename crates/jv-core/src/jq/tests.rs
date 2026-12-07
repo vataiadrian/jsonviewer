@@ -313,6 +313,14 @@ fn syntax_errors_point_at_the_problem() {
     assert!(e.starts_with("expected"), "{e}");
     let e = Program::compile("foo(1)").err().unwrap();
     assert!(e.contains("undefined filter `foo/1` at byte 0"), "{e}");
+    // QA: a name used three times was reported three times.
+    let e = Program::compile("foo | foo | foo | bar").err().unwrap();
+    assert_eq!(e.lines().count(), 2, "{e}");
+    assert!(
+        e.contains("`foo/0` at byte 0, near `foo` (and 2 more uses)"),
+        "{e}"
+    );
+    assert!(e.contains("`bar/0` at byte 18"), "{e}");
 }
 
 #[test]
