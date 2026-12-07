@@ -770,17 +770,20 @@ fn back_up(path: &Path) -> Result<PathBuf, String> {
 
 /// Why a sidecar missing records at its end is not applied.
 fn incomplete(l: &sidecar::Loaded) -> String {
+    let tail = "(it may have been cut short); applying the rest would silently drop the later \
+                modifications";
+    if l.torn {
+        // The count comes from the newest header still intact — after a cut into the header
+        // area that is the older slot, written before the last records: a lower bound only.
+        return format!(
+            "the sidecar is damaged — at least {} of its records cannot be read {tail}",
+            l.missing
+        );
+    }
     let all = l.records.len() as u64 + l.missing;
     format!(
-        "the sidecar is {} — {} of its {all} records {} (it may have been cut short); applying \
-         the rest would silently drop the later modifications",
-        if l.torn { "damaged" } else { "incomplete" },
-        l.missing,
-        if l.torn {
-            "cannot be read"
-        } else {
-            "are missing"
-        }
+        "the sidecar is incomplete — {} of its {all} records are missing {tail}",
+        l.missing
     )
 }
 
@@ -2067,6 +2070,19 @@ mod e2_tests {
             let e = export_cli(&p, std::ffi::OsStr::new("-")).unwrap_err();
             assert!(e.contains("incomplete"), "{e}");
         }
+        // Cut inside the second header slot: the older slot's count is all that is left — the
+        // message must not present it as the total (QA round 5: "4 of its 4" for 6 records).
+        std::fs::write(&side, &bytes[..6000]).unwrap();
+        let d = open(&p, Mode::Pread);
+        let c = d.edit.conflict.clone().expect("conflict");
+        assert!(
+            c.reason.contains("at least") && !c.reason.contains("of its 4 records"),
+            "{}",
+            c.reason
+        );
+        drop(d);
+        let e = export_cli(&p, std::ffi::OsStr::new("-")).unwrap_err();
+        assert!(e.contains("at least"), "{e}");
         std::fs::write(&side, &bytes).unwrap();
         let d = open(&p, Mode::Pread);
         assert!(d.edit.conflict.is_none());
