@@ -1428,10 +1428,12 @@ impl QueryUi {
         let (status, is_err) = self.status();
         ui.horizontal_wrapped(|ui| {
             if let Some(m) = &self.message {
-                ui.colored_label(ui.visuals().warn_fg_color, m);
+                ui.colored_label(ui.visuals().warn_fg_color, clip_message(m))
+                    .on_hover_text(m.as_str());
             }
             if is_err {
-                ui.colored_label(ui.visuals().error_fg_color, status);
+                ui.colored_label(ui.visuals().error_fg_color, clip_message(&status))
+                    .on_hover_text(status.as_str());
             } else {
                 ui.label(status);
             }
@@ -1446,7 +1448,11 @@ impl QueryUi {
             ui.horizontal(|ui| {
                 ui.colored_label(
                     ui.visuals().error_fg_color,
-                    format!("First record error (byte {}): {msg}", group(*off)),
+                    format!(
+                        "First record error (byte {}): {}",
+                        group(*off),
+                        clip_message(msg)
+                    ),
                 );
                 if ui
                     .small_button("Go")
@@ -1533,6 +1539,16 @@ impl QueryUi {
                     }
                 });
         });
+    }
+}
+
+/// A message as the panel shows it: long ones (a jq error can quote the whole input) are cut to a
+/// few lines, so the panel never pushes the tree off the window; the full text is on hover.
+fn clip_message(m: &str) -> std::borrow::Cow<'_, str> {
+    const MAX: usize = 400;
+    match m.char_indices().nth(MAX) {
+        Some((i, _)) => format!("{}…", m.get(..i).unwrap_or(m)).into(),
+        None => m.into(),
     }
 }
 
@@ -1753,5 +1769,19 @@ mod tests {
                 .is_some_and(|e| e.contains("already applied"))
         );
         drop(d);
+    }
+}
+
+#[cfg(test)]
+mod clip_tests {
+    use super::clip_message;
+
+    #[test]
+    fn long_messages_are_cut_on_a_char_boundary() {
+        assert_eq!(clip_message("short"), "short");
+        let long = "é".repeat(5000);
+        let c = clip_message(&long);
+        assert_eq!(c.chars().count(), 401);
+        assert!(c.ends_with('…'));
     }
 }

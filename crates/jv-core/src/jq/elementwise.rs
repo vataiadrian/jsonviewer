@@ -498,7 +498,9 @@ impl Differ<'_, '_> {
         e: usize,
         path: &mut Vec<u64>,
     ) -> Result<(), String> {
-        if self.overflow || orig == new {
+        // Identical, not merely jq-equal: `"\ud800"` / `"\udfff"` or `-0` / `-0.0` moved between
+        // records must not keep the other record's text.
+        if self.overflow || super::val::identical(orig, new) {
             return Ok(());
         }
         match (orig, new) {

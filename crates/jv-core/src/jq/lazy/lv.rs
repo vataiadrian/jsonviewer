@@ -585,7 +585,7 @@ pub(super) fn same(new: &Lv, orig: &Lv) -> bool {
         (Lv::N(a), Lv::N(b)) => {
             Rc::ptr_eq(a, b) || (a.start == b.start && a.is_plain() && b.is_plain())
         }
-        (Lv::V(a), Lv::V(b)) => a == b,
+        (Lv::V(a), Lv::V(b)) => crate::jq::val::identical(a, b),
         _ => false,
     }
 }

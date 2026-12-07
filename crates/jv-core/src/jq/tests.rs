@@ -49,13 +49,16 @@ fn strings_and_escapes() {
         bs(r#""éA/~n~t~"~~""#)
     );
     assert_eq!(roundtrip(&bs(r#""~ud83d~ude00""#)), "\"\u{1F600}\"");
-    assert_eq!(roundtrip(&bs(r#""~ud800x""#)), "\"\u{FFFD}x\"");
-    assert_eq!(roundtrip(&bs(r#""~udc00""#)), "\"\u{FFFD}\"");
+    // Lone surrogates survive (WTF-8 inside, escaped on the way out).
+    assert_eq!(roundtrip(&bs(r#""~ud800x""#)), bs(r#""~ud800x""#));
+    assert_eq!(roundtrip(&bs(r#""~udc00""#)), bs(r#""~udc00""#));
     assert_eq!(
         roundtrip(&bs(r#""~ud800~u0041""#)),
-        "\"\u{FFFD}A\"",
+        bs(r#""~ud800A""#),
         "a high surrogate followed by a non-surrogate escape"
     );
+    assert_eq!(roundtrip(&bs(r#""~udbff~ud800""#)), bs(r#""~udbff~ud800""#));
+    assert_eq!(roundtrip("[-0, -0.0, 0]"), "[-0,-0.0,0]");
     assert_eq!(roundtrip("\"a\u{7f}b\""), bs(r#""a~u007fb""#));
     assert_eq!(roundtrip(&bs(r#""~u0001""#)), bs(r#""~u0001""#));
 }

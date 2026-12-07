@@ -108,7 +108,8 @@ impl Drop for RemoveOnDrop {
     }
 }
 
-/// Temporary file of an export to `target`: `name.ext.tmp` beside it (as the document export).
+/// First choice of the scratch file of an export to `target`: `name.ext.tmp` beside it (a
+/// numbered one if that exists, see [`crate::edit::target::create_scratch`]).
 pub fn export_tmp(target: &Path) -> PathBuf {
     let mut tmp: PathBuf = target.as_os_str().to_owned().into();
     tmp.set_extension(match target.extension() {
@@ -121,7 +122,7 @@ pub fn export_tmp(target: &Path) -> PathBuf {
 /// Starts the worker (`exe --jq-worker`) for `job`. `notify` is called after every event.
 ///
 /// The worker writes and syncs `job.sink`, if any. With `export`, the sink goes to
-/// [`export_tmp`] (JSON Lines if the job has no sink format) and is renamed to `export` only when
+/// a new scratch file beside it (JSON Lines if the job has no sink format) and is renamed to `export` only when
 /// the run ends with `Done`. Without it the sink file is the caller's after `Done` (it reads and
 /// removes it). Either way the file is removed when the run ends any other way.
 pub fn spawn(
@@ -133,12 +134,14 @@ pub fn spawn(
 ) -> io::Result<QueryHandle> {
     if let Some(target) = &export {
         let format = job.sink.take().map_or(SinkFormat::Lines, |s| s.format);
-        job.sink = Some(Sink {
-            path: export_tmp(target),
-            format,
-        });
+        // Reserved here, never an existing file: `name.ext.tmp` may be the open document.
+        let (path, file) = crate::edit::target::create_scratch(target)?;
+        drop(file);
+        job.sink = Some(Sink { path, format });
     }
     let sink_file = job.sink.as_ref().map(|s| s.path.clone());
+    // Until the run's thread owns it, a failed start removes the reserved scratch file.
+    let mut scratch = RemoveOnDrop(export.as_ref().and(sink_file.clone()));
     // The index snapshot is the worker's to read: removed when the run ends, also when it
     // cannot start (the guard drops) or is cancelled (the worker is killed).
     let index_file = RemoveOnDrop(job.index.clone());
@@ -238,6 +241,7 @@ pub fn spawn(
                 send(QueryEvent::Finished(outcome));
             })?;
     }
+    scratch.0 = None;
     Ok(QueryHandle {
         events: rx,
         child,

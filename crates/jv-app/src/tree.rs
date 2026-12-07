@@ -420,8 +420,7 @@ impl OpenDoc {
             && max_top > 0
             && let Some(p) = sb.interact_pointer_pos()
         {
-            let thumb_h = (sb_rect.height() * full_rows as f32 / total.max(1) as f32)
-                .clamp(24.0, sb_rect.height());
+            let thumb_h = thumb_height(sb_rect.height(), full_rows, total);
             let t = ((p.y - sb_rect.top() - thumb_h / 2.0) / (sb_rect.height() - thumb_h).max(1.0))
                 .clamp(0.0, 1.0);
             self.view.top_row = (f64::from(t) * max_top as f64).round() as u64;
@@ -558,8 +557,7 @@ impl OpenDoc {
         let sb_painter = ui.painter_at(sb_rect);
         sb_painter.rect_filled(sb_rect, CornerRadius::ZERO, ui.visuals().extreme_bg_color);
         if total > full_rows {
-            let thumb_h =
-                (sb_rect.height() * full_rows as f32 / total as f32).clamp(24.0, sb_rect.height());
+            let thumb_h = thumb_height(sb_rect.height(), full_rows, total);
             let t = self.view.top_row as f64 / max_top.max(1) as f64;
             let y = sb_rect.top() + (sb_rect.height() - thumb_h) * t as f32;
             let thumb = Rect::from_min_size(
@@ -574,5 +572,33 @@ impl OpenDoc {
             sb_painter.rect_filled(thumb, CornerRadius::same(3), c.gamma_multiply(0.6));
         }
         actions
+    }
+}
+
+/// Height of the scrollbar thumb: proportional, at least 24 px, never taller than the track.
+/// The track can be squeezed to nothing (a long message above the tree): no panic then.
+fn thumb_height(track: f32, full_rows: u64, total: u64) -> f32 {
+    let track = if track.is_finite() {
+        track.max(0.0)
+    } else {
+        0.0
+    };
+    (track * full_rows as f32 / total.max(1) as f32).clamp(24.0_f32.min(track), track)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::thumb_height;
+
+    /// QA: after a long jq error the tree area was 0 px high and `clamp(24, 0)` panicked.
+    #[test]
+    fn thumb_fits_any_track() {
+        assert_eq!(thumb_height(0.0, 1, 1000), 0.0);
+        assert_eq!(thumb_height(10.0, 1, 1000), 10.0);
+        assert_eq!(thumb_height(-5.0, 1, 1000), 0.0);
+        assert_eq!(thumb_height(f32::NAN, 1, 1000), 0.0);
+        assert_eq!(thumb_height(400.0, 1, 1000), 24.0);
+        assert_eq!(thumb_height(400.0, 50, 100), 200.0);
+        assert_eq!(thumb_height(400.0, 50, 0), 400.0);
     }
 }
