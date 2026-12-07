@@ -255,14 +255,20 @@ impl OpenDoc {
         let (n, err) = sidecar::replay(&mut self.src.map, &loaded.records);
         let torn = loaded.torn || err.is_some();
         if self.src.map.pending() == 0 {
-            if torn {
+            // A journal without a single record is never one whose edits were all undone: it
+            // was cut short (an interrupted copy) or never got its first record. Kept either way.
+            if torn || loaded.records.is_empty() {
                 // Nothing could be restored from a damaged journal: it is kept (to be set aside
                 // or inspected), never deleted unread.
                 self.src.map.reset();
                 self.edit.conflict = Some(SidecarConflict {
                     path,
-                    reason: "the sidecar is damaged — none of its modifications could be restored"
-                        .into(),
+                    reason: if torn {
+                        "the sidecar is damaged — none of its modifications could be restored"
+                    } else {
+                        "the sidecar holds no modifications at all — it may have been cut short"
+                    }
+                    .into(),
                     busy: false,
                 });
                 return;
@@ -811,13 +817,20 @@ pub fn export_cli(file: &std::path::Path, out: &std::ffi::OsStr) -> Result<u64, 
         if let (_, Some(e)) = sidecar::replay(&mut src.map, &l.records) {
             return Err(format!("the sidecar cannot be replayed: {e}"));
         }
+        if src.map.pending() == 0 && (l.torn || l.records.is_empty()) {
+            // Nothing of it would reach the export: writing the plain file with exit 0 would
+            // pass for a successful export of the edits.
+            return Err(format!(
+                "the sidecar ({}) is {} — none of its modifications can be read",
+                path.display(),
+                if l.torn {
+                    "damaged"
+                } else {
+                    "empty (it may have been cut short)"
+                }
+            ));
+        }
         if l.torn {
-            if l.records.is_empty() {
-                return Err(format!(
-                    "the sidecar ({}) is damaged — none of its modifications can be read",
-                    path.display()
-                ));
-            }
             eprintln!(
                 "warning: the sidecar ({}) is damaged after byte {} — the modifications logged \
                  after that point are not in the export",
@@ -1973,11 +1986,18 @@ mod e2_tests {
     fn a_truncated_sidecar_is_kept() {
         let (p, side) = pending_edit("trunc.json");
         let bytes = std::fs::read(&side).unwrap();
-        for len in [5000, 8192 + 20] {
+        // Inside the header slots; exactly at their end (both headers intact, no record); in the
+        // middle of the first record (a valid Add record, the Txn cut — QA round 3).
+        assert!(bytes.len() > 8300, "{}", bytes.len());
+        for len in [5000, 8192, 8192 + 20, 8300] {
             std::fs::write(&side, &bytes[..len]).unwrap();
             let d = open(&p, Mode::Pread);
             let c = d.edit.conflict.clone().expect("conflict");
-            assert!(c.reason.contains("damaged"), "{}", c.reason);
+            assert!(
+                c.reason.contains("damaged") || c.reason.contains("cut short"),
+                "{len}: {}",
+                c.reason
+            );
             drop(d);
             assert_eq!(std::fs::read(&side).unwrap().len(), len, "kept untouched");
             assert!(export_cli(&p, std::ffi::OsStr::new("-")).is_err());
