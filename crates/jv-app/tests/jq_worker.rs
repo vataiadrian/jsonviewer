@@ -1570,3 +1570,19 @@ fn a_lazy_mutation_needs_a_matching_snapshot() {
     );
     let _ = std::fs::remove_file(index);
 }
+
+/// QA 1: the document is `<target>.tmp`. The export's scratch file must be a new file, never the
+/// document (it was truncated under the worker, and the cleanup deleted it).
+#[test]
+fn export_never_writes_into_a_document_named_like_its_scratch_file() {
+    let src = tmp("scratch.json.tmp", b"{\"a\":[1,2,3]}");
+    let out = src.with_file_name("scratch.json");
+    let _ = std::fs::remove_file(&out);
+    let r = run_full(job(&src, 0, 13, ".a[]"), CAPS, Some(out.clone()), |_, _| {});
+    assert_eq!(r.outcome, Some(Outcome::Done { halt: None }));
+    assert_eq!(std::fs::read(&src).unwrap(), b"{\"a\":[1,2,3]}");
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "1\n2\n3\n");
+    assert!(!src.with_file_name("scratch.json.1.tmp").exists());
+    let _ = std::fs::remove_file(&out);
+    let _ = std::fs::remove_file(&src);
+}

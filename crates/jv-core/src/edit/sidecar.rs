@@ -56,7 +56,7 @@ pub struct Fingerprint {
 }
 
 #[cfg(windows)]
-fn file_id(f: &File) -> (u64, [u8; 16]) {
+pub(crate) fn file_id(f: &File) -> (u64, [u8; 16]) {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
@@ -84,7 +84,7 @@ fn file_id(f: &File) -> (u64, [u8; 16]) {
 }
 
 #[cfg(unix)]
-fn file_id(f: &File) -> (u64, [u8; 16]) {
+pub(crate) fn file_id(f: &File) -> (u64, [u8; 16]) {
     use std::os::unix::fs::MetadataExt;
     match f.metadata() {
         Ok(m) => {
@@ -97,7 +97,7 @@ fn file_id(f: &File) -> (u64, [u8; 16]) {
 }
 
 #[cfg(not(any(windows, unix)))]
-fn file_id(_: &File) -> (u64, [u8; 16]) {
+pub(crate) fn file_id(_: &File) -> (u64, [u8; 16]) {
     (0, [0; 16])
 }
 
@@ -861,15 +861,26 @@ pub struct SidecarWriter {
 impl SidecarWriter {
     /// New sidecar (overwrites the old one): header A + empty B slot, flush.
     pub fn create(path: &Path, header: &Header) -> io::Result<Self> {
+        Self::create_with(path, header, false)
+    }
+
+    /// New sidecar where none exists (`AlreadyExists` otherwise).
+    pub fn create_new(path: &Path, header: &Header) -> io::Result<Self> {
+        Self::create_with(path, header, true)
+    }
+
+    fn create_with(path: &Path, header: &Header, new: bool) -> io::Result<Self> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(path)?;
+        let mut o = OpenOptions::new();
+        o.read(true).write(true);
+        if new {
+            o.create_new(true);
+        } else {
+            o.create(true).truncate(true);
+        }
+        let mut file = o.open(path)?;
         file.write_all(&header.encode(VERSION_PLAIN))?;
         file.write_all(&[0u8; SLOT])?;
         file.sync_all()?;
@@ -1082,23 +1093,81 @@ pub fn beside(base: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// Fallback location if the file's directory is not writable.
-pub fn fallback(fp: &Fingerprint) -> Option<PathBuf> {
+/// jsonviewer's per-user state directory (`%LOCALAPPDATA%\jsonviewer`, XDG state on Unix).
+fn state_dir() -> Option<PathBuf> {
     let root = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("XDG_STATE_HOME").map(PathBuf::from))
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
-    let id: String = fp
-        .file_id
+    Some(root.join("jsonviewer"))
+}
+
+/// The base file's identity as a file name stem (volume + file id).
+fn id_name(fp: &Fingerprint) -> String {
+    fp.file_id
         .iter()
         .chain(fp.volume.to_le_bytes().iter())
         .map(|b| format!("{b:02x}"))
-        .collect();
+        .collect()
+}
+
+/// Fallback location if the file's directory is not writable.
+pub fn fallback(fp: &Fingerprint) -> Option<PathBuf> {
     Some(
-        root.join("jsonviewer")
+        state_dir()?
             .join("sidecar")
-            .join(format!("{id}.jvedit")),
+            .join(format!("{}.jvedit", id_name(fp))),
     )
+}
+
+/// Another jsonviewer window (or process) edits the same file.
+#[derive(Debug)]
+pub struct SessionBusy;
+
+impl std::fmt::Display for SessionBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the file is being edited in another jsonviewer window")
+    }
+}
+
+/// The editing session of one base file: one writer of its sidecar at a time, across windows
+/// and processes. An advisory lock on a file in the state directory, keyed by the base file's
+/// identity (so every spelling of its path, UNC included, meets the same lock); the operating
+/// system releases it when the process ends. The lock file itself is never deleted (deleting
+/// it would let two holders lock two different files).
+#[derive(Debug)]
+pub struct SessionLock {
+    _file: Option<File>,
+}
+
+impl SessionLock {
+    /// Takes the session of the file `fp` describes. Without a usable state directory or file
+    /// identity the session is not locked (editing still works, as before the lock existed).
+    pub fn acquire(fp: &Fingerprint) -> Result<Self, SessionBusy> {
+        if fp.file_id == [0; 16] && fp.volume == 0 {
+            return Ok(Self { _file: None });
+        }
+        let Some(dir) = state_dir().map(|d| d.join("locks")) else {
+            return Ok(Self { _file: None });
+        };
+        let path = dir.join(format!("{}.lock", id_name(fp)));
+        let file = std::fs::create_dir_all(&dir).and_then(|()| {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+        });
+        let Ok(file) = file else {
+            return Ok(Self { _file: None });
+        };
+        match file.try_lock() {
+            Ok(()) => Ok(Self { _file: Some(file) }),
+            Err(std::fs::TryLockError::WouldBlock) => Err(SessionBusy),
+            Err(std::fs::TryLockError::Error(_)) => Ok(Self { _file: None }),
+        }
+    }
 }
 
 /// Find the existing sidecar (next to the file first).
@@ -1111,12 +1180,14 @@ pub fn find(base: &Path, fp: &Fingerprint) -> Option<PathBuf> {
 }
 
 /// New sidecar: next to the file, or at the fallback location if the directory is not
-/// writable.
+/// writable. Never replaces an existing sidecar (`AlreadyExists`): one that appeared since the
+/// file was opened holds another session's modifications.
 pub fn create_for(base: &Path, header: &Header) -> io::Result<SidecarWriter> {
-    match SidecarWriter::create(&beside(base), header) {
+    match SidecarWriter::create_new(&beside(base), header) {
         Ok(w) => Ok(w),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
         Err(e) => match fallback(&header.base) {
-            Some(p) => SidecarWriter::create(&p, header),
+            Some(p) => SidecarWriter::create_new(&p, header),
             None => Err(e),
         },
     }

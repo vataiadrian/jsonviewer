@@ -12,6 +12,7 @@ pub mod reader;
 pub mod reflink;
 pub mod shift;
 pub mod sidecar;
+pub mod target;
 pub mod validate;
 pub mod view;
 
