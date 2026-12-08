@@ -1051,6 +1051,46 @@ mod tests {
         }
     }
 
+    /// A replayed sidecar changes the logical length, but the background index covers the file
+    /// on disk: replacing an object with a shorter (or longer) string, then reopening, must not
+    /// cut the index short (it reported "unexpected end of input" errors).
+    #[test]
+    fn reopen_with_sidecar_indexes_the_whole_file() {
+        for mode in [Mode::Mmap, Mode::Pread] {
+            for value in ["\"s\"", "\"a string value much longer than the replaced object\""] {
+                let p = dir().join(format!("reopen-len-{mode:?}-{}.json", value.len()));
+                let original = "{
+  \"a\": {
+    \"x\": 1,
+    \"y\": [1, 2]
+  },
+  \"b\": 2
+}
+";
+                std::fs::write(&p, original).unwrap();
+                let side = sidecar::beside(&p);
+                let _ = std::fs::remove_file(&side);
+                let mut d = open(&p, mode);
+                d.commit(&Op::Replace {
+                    path: vec![0, 0],
+                    value: value.into(),
+                })
+                .unwrap();
+                d.flush_sidecar().unwrap();
+                drop(d);
+                let d = open(&p, mode);
+                assert_eq!(d.edit.loaded, Some((1, false)));
+                assert_eq!(d.skel.error_count, 0, "{:?}", d.skel.errors);
+                assert_eq!(d.skel.indexed_until, original.len() as u64);
+                assert_eq!(text_at(&d, &[0, 0]), value.trim_matches('"'));
+                assert_eq!(text_at(&d, &[0, 1]), "2");
+                drop(d);
+                let _ = std::fs::remove_file(&side);
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+
     #[test]
     fn changed_base_makes_sidecar_inapplicable_until_set_aside() {
         let p = dir().join("conflict.json");
