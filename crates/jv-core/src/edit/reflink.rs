@@ -1,6 +1,7 @@
 //! E3, class C fast path: **reflink splice** where the filesystem supports block cloning
-//! (Windows: ReFS / Dev Drive, `FSCTL_DUPLICATE_EXTENTS_TO_FILE`). The capability is decided
-//! at runtime by a single-cluster probe, not by the filesystem name.
+//! (Windows: ReFS / Dev Drive, `FSCTL_DUPLICATE_EXTENTS_TO_FILE`; Linux: XFS / Btrfs / bcachefs /
+//! OCFS2 …, `FICLONERANGE`). The capability is decided at runtime by a single-cluster probe, not
+//! by the filesystem name.
 //!
 //! Recipe (EDITING-RESEARCH direction 1): a new file in the same directory; unchanged,
 //! cluster-aligned ranges are clones (metadata only), a cluster-aligned "bridge" around the
@@ -8,8 +9,9 @@
 //! next clone's target is cluster-aligned too; flush → atomic rename over the original. A crash
 //! before the rename leaves the original untouched.
 //!
-//! Linux (XFS / Btrfs `FICLONERANGE`) and macOS are not implemented: there the probe returns
-//! `None` and the tail shift runs.
+//! macOS (APFS) is not implemented (it has no range clone, only whole-file `clonefile`): there
+//! the probe returns `None` and the tail shift runs — as on any filesystem without cloning
+//! (ext4, NTFS, tmpfs …).
 
 use super::pieces::Anchor;
 use super::view::EditedSource;
@@ -99,10 +101,11 @@ impl Cloner for CopyCloner {
     }
 }
 
-/// Real block clone (ReFS / Dev Drive). Each call < 4 GiB (the documented limit).
-#[cfg(windows)]
+/// Real block clone of the platform (Windows: ReFS / Dev Drive; Linux: `FICLONERANGE`).
+#[cfg(any(windows, target_os = "linux"))]
 pub struct BlockClone;
 
+/// Windows: each call < 4 GiB (the documented limit).
 #[cfg(windows)]
 impl Cloner for BlockClone {
     fn clone_range(
@@ -151,6 +154,43 @@ impl Cloner for BlockClone {
     }
 }
 
+/// Real block clone (Linux `FICLONERANGE`: XFS with reflink, Btrfs, bcachefs, OCFS2 …).
+/// Offsets and lengths must be multiples of the filesystem block size (the splice guarantees it;
+/// the unaligned last piece is copied). Chunked like the Windows path to keep each call short.
+#[cfg(target_os = "linux")]
+impl Cloner for BlockClone {
+    fn clone_range(
+        &self,
+        src: &File,
+        dst: &File,
+        src_off: u64,
+        dst_off: u64,
+        len: u64,
+    ) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        const MAX: u64 = 1 << 31; // 2 GiB per call (a multiple of any block size)
+        let mut done = 0;
+        while done < len {
+            let n = MAX.min(len - done);
+            let arg = libc::file_clone_range {
+                src_fd: i64::from(src.as_raw_fd()),
+                src_offset: src_off + done,
+                // Never 0: that would mean "to the end of the source".
+                src_length: n,
+                dest_offset: dst_off + done,
+            };
+            // SAFETY: valid, open descriptors; `arg` is a correctly sized, initialised struct
+            // that the kernel only reads.
+            let r = unsafe { libc::ioctl(dst.as_raw_fd(), libc::FICLONERANGE, &raw const arg) };
+            if r != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            done += n;
+        }
+        Ok(())
+    }
+}
+
 /// Cluster size of the volume.
 #[cfg(windows)]
 fn cluster_of(dir: &Path) -> Option<u64> {
@@ -169,12 +209,34 @@ fn cluster_of(dir: &Path) -> Option<u64> {
     (ok != 0).then_some(u64::from(spc) * u64::from(bps))
 }
 
+/// Block size of the filesystem holding `dir` (`f_bsize`: the clone granularity of XFS / Btrfs).
+#[cfg(target_os = "linux")]
+fn cluster_of(dir: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    // SAFETY: zeroed POD output struct, NUL-terminated path.
+    let mut sv: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: see above; `sv` is writable and correctly sized.
+    if unsafe { libc::statvfs(c.as_ptr(), &raw mut sv) } != 0 {
+        return None;
+    }
+    #[allow(clippy::useless_conversion)] // `c_ulong` is u32 on 32-bit targets
+    let b = u64::try_from(sv.f_bsize).ok()?;
+    (b.is_power_of_two() && b >= 512).then_some(b)
+}
+
 /// Capability probe: clones one cluster between two temp files in the given directory.
 /// `Some(cluster_size)` if block cloning works (and is byte-exact).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub fn probe(dir: &Path) -> Option<u64> {
     let b = cluster_of(dir)?;
-    let tag = std::process::id();
+    // Unique per call: concurrent probes (tests, a background save estimate) must not collide.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tag = format!(
+        "{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
     let (ps, pd) = (
         dir.join(format!(".jvprobe-{tag}.a")),
         dir.join(format!(".jvprobe-{tag}.b")),
@@ -208,7 +270,7 @@ pub fn probe(dir: &Path) -> Option<u64> {
     matches!(result, Ok(true)).then_some(b)
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn probe(_: &Path) -> Option<u64> {
     None
 }
@@ -326,6 +388,9 @@ pub fn splice(
         .create(true)
         .truncate(true)
         .open(out)?;
+    // The new file replaces the original: keep its mode bits (owner / group stay the creator's).
+    #[cfg(unix)]
+    dst.set_permissions(f.metadata()?.permissions())?;
     let mut st = SpliceStats::default();
     let (mut cur_old, mut cur_new) = (0u64, 0u64);
     let new_len = bridges.iter().fold(old_len, |n, br| {

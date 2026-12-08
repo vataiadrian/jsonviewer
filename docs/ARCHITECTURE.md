@@ -625,16 +625,18 @@ region must not reach the next section.
 ### 11.4 Class C fast path: reflink splice
 
 - **Probe:** two temporary files in the target directory, one cluster of
-  `FSCTL_DUPLICATE_EXTENTS_TO_FILE`, verified byte for byte — capability, not filesystem name.
-  Windows only (ReFS / Dev Drive); elsewhere the probe returns `None`.
+  `FSCTL_DUPLICATE_EXTENTS_TO_FILE` (Windows; cluster from `GetDiskFreeSpaceW`) or `FICLONERANGE`
+  (Linux; block size from `statvfs` `f_bsize`), verified byte for byte — capability, not
+  filesystem name. Works on ReFS / Dev Drive and on XFS (reflink=1) / Btrfs / bcachefs; ext4,
+  NTFS, tmpfs, network shares and macOS return `None`, and the tail shift runs.
 - **Splice:** `.jvnew` in the same directory, sized up front. Unchanged cluster-aligned ranges are
   **cloned** (≤ 2 GiB per call); a cluster-aligned **bridge** around each changed section is written
   physically and ends (after `L`, at a token boundary) with enough spaces that the next clone target
   is cluster-aligned (< 1 cluster per bridge). The partial last cluster is copied.
 - **Commit:** flush `.jvnew` → `Replace(new length)` record + flush (commit point) → atomic rename
   over the original → delete the sidecar → reopen with view restore.
-- The result is a new file: the original's custom ACLs, alternate data streams and hard links are
-  lost. ReFS credits the old file's clusters back with a delay (6–20 s observed); no lasting double
+- The result is a new file: the original's custom ACLs, alternate data streams, xattrs and hard
+  links are lost; on Unix the mode bits are copied, owner / group become the committing user's. ReFS credits the old file's clusters back with a delay (6–20 s observed); no lasting double
   allocation.
 
 ### 11.5 Class C last resort: tail shift
@@ -679,7 +681,7 @@ region must not reach the next section.
 | `retry_busy` codes | 5, 32, 33 | `EWOULDBLOCK` |
 | Drive type | `IOCTL_STORAGE_QUERY_PROPERTY` | Linux: `st_dev` → `/sys/dev/block/<maj>:<min>`; if not a block device (btrfs, overlay: major 0) the mount source from `/proc/self/mountinfo` → `/sys/class/block/<name>`; partition → parent disk's `queue/`, dm / md → first slave; `rotational` 1 = HDD, `nvme*` = NVMe, else SSD. macOS: unknown |
 | Free space | `GetDiskFreeSpaceExW` | `statvfs` (`f_bavail × f_frsize`) |
-| Reflink | ReFS / Dev Drive | not implemented (tail shift) |
+| Reflink | ReFS / Dev Drive | Linux: `FICLONERANGE` (XFS reflink, Btrfs, bcachefs); macOS: not implemented (tail shift) |
 
 ## 12. Memory and performance
 
@@ -813,8 +815,9 @@ cache pages, and the first commit's flush writes out the whole copy (seconds).
   reopen (the in-memory line table is not rebased). The leftover leading spaces may surprise strict
   line filters (`^{`); JSON parsers accept them.
 - Class B steals ≤ 64 KiB within 4 MiB, only from its own container or ancestors.
-- Reflink is Windows-only; Linux `FICLONERANGE` / macOS clones are not used. A reflink commit
-  replaces the file (ACLs, ADS, hard links lost).
+- Reflink: Windows (ReFS / Dev Drive) and Linux (`FICLONERANGE`: XFS reflink, Btrfs …); macOS
+  clones are not used. A reflink commit replaces the file (ACLs, ADS, xattrs, hard links lost;
+  Unix mode bits kept).
 - The tail shift cannot be cancelled gracefully (only by closing; resumed on next open); meanwhile
   the file is locked (advisory on Unix) and invalid JSON. The time estimate is a coarse model.
 - No NDJSON "delete + append new version at end" mode (it would reorder records).

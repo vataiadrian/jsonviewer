@@ -362,7 +362,7 @@ pub fn preview(
 }
 
 /// What saving to the .json will take once `planned` is applied to `src` (with every other
-/// pending edit): in place, a reflink splice of the grown sections (ReFS block cloning), or a
+/// pending edit): in place, a reflink splice of the grown sections (ReFS / XFS / Btrfs block cloning), or a
 /// tail shift rewriting the file after the first grown section. `dir`: the document's folder.
 pub fn save_cost(mut src: EditedSource, cfg: &IndexConfig, planned: Planned, dir: &Path) -> String {
     if let Err(e) = src.apply_planned(cfg, planned) {
@@ -389,7 +389,7 @@ pub fn save_cost(mut src: EditedSource, cfg: &IndexConfig, planned: Planned, dir
     };
     if jv_core::edit::reflink::probe(dir).is_some() {
         format!(
-            "save: {head}{} by block cloning (ReFS reflink): only the changed clusters are written",
+            "save: {head}{} by block cloning (reflink): only the changed clusters are written",
             count(grown.len() as u64, "grown section")
         )
     } else {
