@@ -79,6 +79,8 @@ pub struct TextState {
     /// Line ends of the file (`LF` / `CRLF`, from its first line break; `None`: none seen).
     pub eol: Option<&'static str>,
     eol_checked: bool,
+    /// Column that vertical moves aim for (kept across shorter lines, like an editor).
+    goal_col: Option<usize>,
     /// Horizontal scroll in points (Shift+wheel, or following the cursor).
     hscroll: f32,
 }
@@ -177,6 +179,21 @@ impl TextState {
         self.fold_gen += 1;
         self.fold_key = None;
         self.cache = None;
+    }
+
+    /// Opens every fold that hides `path` (its folded ancestors); `true` if one was opened.
+    fn unfold_to(&mut self, doc: &D<'_>, version: u64, path: &[u64], l: Layout) -> bool {
+        let n = self.folds.len();
+        self.folds
+            .retain(|f| !(f.len() < path.len() && path.starts_with(f)));
+        if self.folds.len() == n {
+            return false;
+        }
+        self.fold_gen += 1;
+        self.fold_key = None;
+        self.cache = None;
+        self.refresh_folds(doc, version, l);
+        true
     }
 
     pub fn unfold_all(&mut self) {
@@ -357,6 +374,7 @@ impl Ctx<'_, '_> {
     }
 
     fn jump_to_path(&mut self, path: &[u64], rows: u64, center: bool) {
+        self.st.unfold_to(self.doc, self.key.0, path, self.l);
         if let Some(f) = self.doc.text_line_of(path, false, self.l) {
             let v = self.st.vis_of(f);
             self.st.move_to(TextPos { line: v, col: 0 }, false);
@@ -440,14 +458,17 @@ impl Ctx<'_, '_> {
             let Some((x, _)) = self.st.line_at(self.doc, vis, c.line, self.l) else {
                 return false;
             };
-            // The container on the cursor's line, or the one around it.
-            let path = match x.part {
-                Part::Open => Some(x.path),
-                _ => x
-                    .path
-                    .split_last()
+            // The container on the cursor's line, or the one around it; folding a folded line
+            // folds its parent (repeated Ctrl+Shift+[ climbs, like in an editor).
+            let parent = |p: &[u64]| {
+                p.split_last()
                     .map(|(_, p)| p.to_vec())
-                    .filter(|p| !p.is_empty()),
+                    .filter(|p| !p.is_empty())
+            };
+            let path = match x.part {
+                Part::Open if fold && self.st.folds.contains(&x.path) => parent(&x.path),
+                Part::Open => Some(x.path),
+                _ => parent(&x.path),
             };
             if let Some(p) = path
                 && self.st.folds.contains(&p) != fold
@@ -468,14 +489,18 @@ impl Ctx<'_, '_> {
             return true;
         }
         let at = |line: u64, col: usize| TextPos { line, col };
+        let vertical = |line: u64, this: &mut Self| {
+            let goal = *this.st.goal_col.get_or_insert(c.col);
+            at(line, goal.min(this.line_len(vis, line)))
+        };
         let target = if down {
-            Some(at((c.line + 1).min(last), c.col))
+            Some(vertical((c.line + 1).min(last), self))
         } else if up {
-            Some(at(c.line.saturating_sub(1), c.col))
+            Some(vertical(c.line.saturating_sub(1), self))
         } else if pgdn {
-            Some(at((c.line + rows).min(last), c.col))
+            Some(vertical((c.line + rows).min(last), self))
         } else if pgup {
-            Some(at(c.line.saturating_sub(rows), c.col))
+            Some(vertical(c.line.saturating_sub(rows), self))
         } else if doc_home {
             Some(TextPos::default())
         } else if doc_end {
@@ -509,6 +534,9 @@ impl Ctx<'_, '_> {
             None
         };
         let Some(t) = target else { return false };
+        if !(down || up || pgdn || pgup) {
+            self.st.goal_col = None;
+        }
         self.st.move_to(t, shift);
         self.st.reveal_line(t.line, rows);
         true
@@ -675,7 +703,8 @@ impl Ctx<'_, '_> {
     }
 
     fn goto_box(&mut self, ui: &mut Ui, area: Rect, rows: u64) {
-        let total = self.total();
+        // Line numbers of the fully expanded document, as in the gutter.
+        let total = self.doc.text_line_estimate(self.l).max(1);
         let mut close = false;
         let mut go: Option<String> = None;
         egui::Area::new(ui.scope_id().with("jv-goto"))
@@ -708,12 +737,15 @@ impl Ctx<'_, '_> {
         if let Some(s) = go
             && let Ok(n) = s.trim().replace([' ', '_', ','], "").parse::<u64>()
         {
-            let v = self
-                .st
-                .vis_of(n.saturating_sub(1))
-                .min(total.saturating_sub(1));
+            let f = n.saturating_sub(1).min(total.saturating_sub(1));
+            // A line inside a fold opens it.
+            if let Some(line) = self.doc.text_lines(f, self.l).next() {
+                self.st.unfold_to(self.doc, self.key.0, &line.path, self.l);
+            }
+            let v = self.st.vis_of(f).min(self.total().saturating_sub(1));
             self.st.move_to(TextPos { line: v, col: 0 }, false);
-            self.st.top = v.saturating_sub(rows / 3);
+            self.st.goal_col = None;
+            self.st.top = v.saturating_sub(rows / 2);
             self.st.frac = 0.0;
             let vis = self
                 .st
@@ -789,13 +821,28 @@ fn show(
     let full_rect = ui.available_rect_before_wrap();
     if !cx.doc.text_supported() {
         cx.st.status = None;
+        let saved = cx.doc.src.map.pending() == 0;
+        let msg = if saved {
+            "Saved. The text view needs the file indexed again."
+        } else {
+            "The text view does not show uncommitted edits yet: use the tree view (Ctrl+1)"
+        };
         ui.painter().text(
             full_rect.center(),
             Align2::CENTER_CENTER,
-            "The text view does not show uncommitted edits yet: use the tree view (Ctrl+1)",
+            msg,
             FontId::proportional(14.0),
             pal.dim,
         );
+        if saved {
+            let r = Rect::from_center_size(
+                full_rect.center() + Vec2::new(0.0, 32.0),
+                Vec2::new(140.0, 24.0),
+            );
+            if ui.put(r, egui::Button::new("Reindex (F5)")).clicked() {
+                actions.push(TreeAction::Reload);
+            }
+        }
         return actions;
     }
     if cx.st.layout.is_some_and(|l| l != cx.l) {
@@ -847,6 +894,16 @@ fn show(
     );
     let full_rows = ((text_rect.height() / ROW_H).floor() as u64).max(1);
     let max_top = total.saturating_sub(full_rows);
+    // While indexing the line count is an estimate: a cursor placed past the real end comes back.
+    let last = total.saturating_sub(1);
+    if cx.st.cursor.line > last {
+        cx.st.cursor = TextPos { line: last, col: 0 };
+    }
+    if let Some(a) = cx.st.anchor.as_mut()
+        && a.line > last
+    {
+        *a = TextPos { line: last, col: 0 };
+    }
 
     // A selection made elsewhere (tree, search, jq) → scroll to it.
     if cx.view.selected != cx.st.synced {
@@ -854,6 +911,8 @@ fn show(
         if let Some(p) = cx.view.selected.clone()
             && let Some(f) = cx.doc.text_line_of(&p, false, cx.l)
         {
+            // A hit inside a folded block opens the fold.
+            cx.st.unfold_to(cx.doc, cx.key.0, &p, cx.l);
             let v = cx.st.vis_of(f);
             cx.st.cursor = TextPos { line: v, col: 0 };
             cx.st.anchor = None;
@@ -946,6 +1005,10 @@ fn show(
         && let Some(p) = press
     {
         let tp = pos_at(p, cx.st.top, cx.st.frac);
+        let tp = TextPos {
+            col: tp.col.min(cx.line_len(&vis, tp.line)),
+            ..tp
+        };
         if p.x < text_rect.left() {
             let i = usize::try_from(tp.line - cx.st.top).unwrap_or(usize::MAX);
             if p.x >= text_rect.left() - FOLD_W - 2.0
@@ -962,6 +1025,7 @@ fn show(
         } else {
             let extend = ui.input(|i| i.modifiers.shift);
             cx.st.move_to(tp, extend);
+            cx.st.goal_col = None;
             cx.st.drag = resp.drag_started();
             moved = true;
         }
@@ -995,6 +1059,10 @@ fn show(
         && let Some(p) = resp.interact_pointer_pos()
     {
         let tp = pos_at(p, cx.st.top, cx.st.frac);
+        let tp = TextPos {
+            col: tp.col.min(cx.line_len(&vis, tp.line)),
+            ..tp
+        };
         cx.st.anchor.get_or_insert(cx.st.cursor);
         cx.st.cursor = tp;
         // Auto-scroll at the edges.
@@ -1523,6 +1591,48 @@ mod tests {
         let max = (410.0 + 2.0) * cw - r.width(); // `  "a": "x…x",` plus two columns
         let hs = h.doc.text.hscroll;
         assert!(hs > 0.0 && hs <= max + 0.5, "{hs} {max}");
+    }
+
+    #[test]
+    fn retest_findings() {
+        let mut h = Harness::new(SAMPLE, "retest.json");
+        // A click far right of a line's end puts the cursor at its end.
+        let p = h.at(1, 60.0);
+        h.click(p);
+        assert_eq!(h.doc.text.cursor, TextPos { line: 1, col: 9 }); // `  "a": 1,`
+        // Down keeps aiming for the column: row 2 `  "list": [` is 11 long, so 9 fits.
+        h.frame(vec![key(Key::ArrowDown, Modifiers::NONE)]);
+        assert_eq!(h.doc.text.cursor, TextPos { line: 2, col: 9 });
+        h.frame(vec![key(Key::ArrowDown, Modifiers::NONE)]);
+        assert_eq!(h.doc.text.cursor, TextPos { line: 3, col: 5 }); // `    {`
+        h.frame(vec![key(Key::ArrowDown, Modifiers::NONE)]);
+        assert_eq!(h.doc.text.cursor, TextPos { line: 4, col: 9 });
+
+        // Fold the element, then repeated Ctrl+Shift+[ folds its parent ("list").
+        let fold = Modifiers::COMMAND | Modifiers::SHIFT;
+        h.frame(vec![key(Key::OpenBracket, fold)]);
+        assert_eq!(h.row_text(3), "    { … },");
+        h.frame(vec![key(Key::OpenBracket, fold)]);
+        assert_eq!(h.row_text(2), "  \"list\": [ … ],");
+        assert_eq!(h.row_text(3), "  \"z\": \"end\"");
+
+        // A selection made elsewhere (search hit) inside the folds opens them.
+        h.doc.view.selected = Some(vec![0, 1, 1, 0]);
+        h.frame(vec![]);
+        // (the first element stays folded: 3 lines hidden above)
+        assert_eq!(h.doc.text.cursor.line, 5);
+        assert_eq!(h.row_text(5), "      \"x\": 2,");
+
+        // Ctrl+G takes the gutter's line numbers and opens a fold around the target.
+        h.frame(vec![key(Key::OpenBracket, fold)]); // folds [0, 1, 1]
+        h.frame(vec![key(Key::OpenBracket, fold)]); // and "list"
+        h.frame(vec![key(Key::G, Modifiers::COMMAND)]);
+        h.frame(vec![]);
+        h.frame(vec![Event::Text("10".into())]);
+        h.frame(vec![key(Key::Enter, Modifiers::NONE)]);
+        h.frame(vec![]);
+        assert_eq!(h.doc.text.cursor.line, 6);
+        assert_eq!(h.doc.view.selected.as_deref(), Some(&[0, 1, 1, 1][..]));
     }
 
     #[test]

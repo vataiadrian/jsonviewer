@@ -83,6 +83,8 @@ pub enum TreeAction {
     CopyText,
     /// Breadcrumb: open a file from this folder.
     OpenIn(std::path::PathBuf),
+    /// Read the file again (text view after a save).
+    Reload,
 }
 
 const ROW_H: f32 = 20.0;

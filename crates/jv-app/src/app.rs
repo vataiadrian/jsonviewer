@@ -210,6 +210,8 @@ pub struct App {
     pub dark: bool,
     /// The window title last sent (see `sync_title`).
     title: String,
+    /// The text view was drawn last: the tree follows its cursor when shown again.
+    was_text: bool,
     /// Text view instead of the tree (Ctrl+2 / Ctrl+1; persisted, text by default).
     pub text_view: bool,
     /// Text view: short leaf containers on one line (persisted, on by default).
@@ -277,6 +279,7 @@ impl App {
             status: None,
             dark,
             title: String::new(),
+            was_text: false,
             text_view: cc
                 .storage
                 .and_then(|s| eframe::get_value::<bool>(s, TEXT_VIEW_KEY))
@@ -846,6 +849,10 @@ impl App {
                         });
                     }
                 }
+                TreeAction::Reload => {
+                    self.reload();
+                    return;
+                }
                 TreeAction::OpenIn(dir) => {
                     if let Some(p) = Self::open_dialog().set_directory(dir).pick_file() {
                         self.open(p);
@@ -1046,6 +1053,15 @@ impl App {
                     )
                 };
                 self.flash(format!("{head}{tail}"));
+                // The text view's line counts come from the index, which the save does not
+                // update: read the saved file again (the selection is kept).
+                if pending == 0
+                    && self.text_view
+                    && self.doc.as_ref().is_some_and(|d| !d.src.map.is_identity())
+                {
+                    self.reload();
+                    self.flash(format!("{head}{tail}"));
+                }
                 true
             }
             Err(e) => {
@@ -1677,8 +1693,11 @@ impl App {
                     );
             }
             ui.separator();
-            if ui
-                .add_enabled(has_doc && !self.text_view, egui::Button::new("Expand"))
+            // Tree-only buttons: the text view folds from its gutter (and keeps the toolbar
+            // narrow enough for a half-screen window).
+            if !self.text_view
+                && ui
+                .add_enabled(has_doc, egui::Button::new("Expand"))
                 .on_hover_text(
                     "Under the selection (or the root), max 10,000 containers / 5 levels",
                 )
@@ -1689,8 +1708,9 @@ impl App {
                 let n = d.expand_all(&p, 10_000, 5);
                 self.flash(format!("{} expanded", count(n as u64, "container")));
             }
-            if ui
-                .add_enabled(has_doc && !self.text_view, egui::Button::new("Collapse"))
+            if !self.text_view
+                && ui
+                .add_enabled(has_doc, egui::Button::new("Collapse"))
                 .on_hover_text("Collapse all")
                 .clicked()
                 && let Some(d) = &mut self.doc
@@ -1755,6 +1775,10 @@ impl App {
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // A narrow window drops these settings rather than drawing them over the buttons.
+                if ui.available_width() < 100.0 {
+                    return;
+                }
                 let label = if self.dark {
                     "Light theme"
                 } else {
@@ -1767,6 +1791,9 @@ impl App {
                     } else {
                         ThemePreference::Light
                     });
+                }
+                if ui.available_width() < 80.0 {
+                    return;
                 }
                 // pread mode (no mmap) — takes effect from the next open.
                 let resp = ui
@@ -2036,10 +2063,15 @@ impl App {
                         egui::Label::new(RichText::new(m).italics()).truncate(),
                     )
                     .on_hover_text(m);
-                } else if let Some(t) = d.indexed_after {
+                } else if let Some(t) = d.indexed_after
+                    && ui.available_width() > reserve
+                {
                     ui.label(format!("index done: {:.2} s", t.as_secs_f64()));
                 }
-                if flash.is_none() && let Some(t) = d.first_rows_after {
+                if flash.is_none()
+                    && ui.available_width() > reserve
+                    && let Some(t) = d.first_rows_after
+                {
                     ui.label(format!("first rows: {} ms", t.as_millis()));
                 }
                 if let Some(e) = &d.index_error {
@@ -2301,10 +2333,21 @@ impl eframe::App for App {
                         }
                     }
                     Some(d) if self.text_view => {
+                        self.was_text = true;
                         let layout = jv_core::nav::lines::Layout { inline: self.inline };
                         actions = d.show_text(ui, &pal, keyboard, layout);
                     }
-                    Some(d) => actions = d.show_tree(ui, &pal, keyboard, editing),
+                    Some(d) => {
+                        // Back from the text view: the tree opens at the text cursor's node.
+                        if std::mem::take(&mut self.was_text)
+                            && let Some(p) = d.view.selected.clone()
+                            && let Some(row) = d.reveal_path(&p)
+                        {
+                            d.view.top_row = row.saturating_sub(d.view.visible_rows / 2);
+                            d.view.frac = 0.0;
+                        }
+                        actions = d.show_tree(ui, &pal, keyboard, editing);
+                    }
                     None => {
                         ui.centered_and_justified(|ui| {
                             ui.label(
