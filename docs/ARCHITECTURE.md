@@ -559,18 +559,21 @@ exactly this (bytes, structural `check()`, sidecar replay, undo → identity, re
   history; the planning thread opens its own `Source` (a pread `Source` is not `Send`). The app's
   `OpenDoc::plan_batch` / `plan_mutation` plan there and `commit_planned` applies and journals the
   result as one transaction.
-- **Why sparse batches cost ~75 µs per edit:** edits farther apart than `C` (64 KiB) cannot reuse
-  the cursor, so every lookup tape-parses from the nearest checkpoint to the element (C/2 = 32 KiB
-  on average, a hundred-odd small elements with all their nested values), and an element-wise
-  mutation looks every element up twice (`edits::verify`, then `plan_many`). With pread each
-  lookup also copies a `2 × (T + C)` + 64 KiB window (704 KiB) from the page cache. Measured
-  (`editing::measure_mutation_planning`, ignored test; 9,000 edits spread evenly over
-  `users_1g.json`, ~4 M users, 16 logical cores): load + verify 0.71 s and plan 0.67 s with mmap,
-  1.14 s and 3.14 s with pread; the preview and the save cost take 16–55 ms. The same edits over
-  300k generated users (gaps < C, the cursor helps): 46 + 70 ms. A weak 2-core laptop needs
-  ~7 s for 8,999 sparse edits. No simple change gives a 10× gain — folding the verify into the
-  plan halves it, a count-only sibling skipper (no tape for skipped siblings) or denser
-  checkpoints would be the real fix — so planning stays on its background thread.
+- **Sparse batches: count-only skipper and small windows.** Edits farther apart than `C`
+  (64 KiB) cannot reuse the cursor, so each lookup starts at the nearest checkpoint (C/2 = 32 KiB
+  away on average, a hundred-odd small elements). `children` now steps over those siblings with
+  `window::skip_siblings` (no tape: bracket / string / scalar grammar only, strict; anything in
+  the tolerant parser's recovery territory, a window end or the parent's closer returns `None`
+  and the tape scan runs as before) and parses only the target. With pread, short runs
+  (≤ 64 children) and small containers are first parsed over a 64 KiB window instead of the
+  704 KiB budget window; the result is taken only if the run ended inside it with nothing
+  partial and no error (or ended on a big stub whose end lies past the full window too), so it
+  equals the full-window tape. A finished `children` run no longer looks for where the run would
+  continue (that cost a `skip_gap` pass at the JSON root per lookup). Measured
+  (`editing::measure_mutation_planning`, 9,000 edits spread evenly over a 900 MB generated
+  `users` file, 4 M users, 4 cores): load + verify / plan mmap 0.60 / 0.61 s → 0.29 / 0.35 s,
+  pread 0.89 / 2.5 s → 0.49 / 0.68 s. `jq_worker::measure_mutation` sparse pread plan
+  2.04 s → 0.28 s. Left: dense pread plan (0.62 s, the cursor path still parses full windows).
 
 ## 11. Committing to the .json
 

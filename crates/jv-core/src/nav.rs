@@ -6,9 +6,9 @@
 use crate::bytes::{ByteSource, Bytes};
 use crate::config::{Format, IndexConfig};
 use crate::edit::IndexView;
-use crate::index::{ContainerKind, Skeleton};
+use crate::index::{ContainerKind, OPEN_END, Skeleton};
 use crate::text::{decode_string, key_segment, value_after_key};
-use crate::window::{Context, Kind, NoBig, Stop, Tape, parse_siblings, parse_value};
+use crate::window::{Context, Kind, NoBig, Stop, Tape, parse_siblings, parse_value, skip_siblings};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NodeRef {
@@ -49,6 +49,19 @@ impl ChildInfo {
 
 /// Big containers a `Doc` keeps a lookup cursor for.
 const CURSORS: usize = 16;
+
+/// From this many siblings ahead, `children` first tries the count-only skipper
+/// ([`skip_siblings`]) instead of a tape parse over the skipped siblings.
+const SKIP_MIN: u64 = 4;
+
+/// Window requested for the skipper: the gap to the next checkpoint is < `C` (64 KiB) plus one
+/// child; a longer stretch falls back to the tape.
+/// Tests use tiny windows so every fallback path runs.
+const SKIP_WINDOW: usize = if cfg!(test) { 256 } else { 192 * 1024 };
+
+/// Short sibling runs are first parsed over a window this large ([`Doc::siblings_small`]).
+const SMALL_WINDOW: usize = if cfg!(test) { 96 } else { 64 * 1024 };
+const SMALL_WANT: u64 = 64;
 
 /// Number of siblings parsed in one pass when advancing from a checkpoint.
 const SCAN_BATCH: u64 = 4096;
@@ -166,6 +179,44 @@ impl<'a, S: ByteSource + ?Sized> Doc<'a, S> {
         }
     }
 
+    /// A short sibling run (≤ [`SMALL_WANT`] children) parsed over a [`SMALL_WINDOW`] instead of
+    /// the full budget window, which with pread is a 704 KiB copy per lookup. Taken only when the
+    /// run ended inside the small window on its own terms — the count reached or the parent
+    /// closed, nothing partial, no error — so the tape is the one the full window would give;
+    /// otherwise `None` and the caller parses the full window.
+    fn siblings_small(
+        &self,
+        pos: u64,
+        ctx: Context,
+        want: u64,
+    ) -> Option<(crate::bytes::Win<'a>, Tape)> {
+        if want > SMALL_WANT {
+            return None;
+        }
+        let w = self.src.window(pos, SMALL_WINDOW);
+        let b = w.bytes();
+        if b.end() as u64 >= self.src.len() || b.end() - b.base() >= self.win_len() {
+            return None; // the small window is the full one (mmap, end of file): nothing to save
+        }
+        let tape = parse_siblings(b, pos, ctx, want, self.budget, &self.ix);
+        if tape.error.is_some() || tape.nodes.iter().any(|n| n.partial()) {
+            return None;
+        }
+        let ended_inside = matches!(tape.stop, Stop::Count | Stop::Complete)
+            && tape.end < b.end() as u64
+            && tape.resume.is_none_or(|r| r < b.end() as u64);
+        // The run's last child is a big stub (the parser jumps to its skeleton end) whose end
+        // lies past the full window too: up to the jump both parses read the same bytes, and
+        // after it neither window holds any.
+        let stub_past_full = tape.end >= pos.saturating_add(self.win_len() as u64)
+            && tape
+                .top_level()
+                .last()
+                .and_then(|i| tape.node(i))
+                .is_some_and(|n| n.big());
+        (ended_inside || stub_past_full).then_some((w, tape))
+    }
+
     fn context(&self, kind: ContainerKind) -> Context {
         match kind {
             ContainerKind::Root => Context::Root {
@@ -177,6 +228,20 @@ impl<'a, S: ByteSource + ?Sized> Doc<'a, S> {
     }
 
     fn small_tape(&self, start: u64) -> (crate::bytes::Win<'a>, Tape) {
+        // Most small containers are far below the budget: try the small window first (see
+        // `siblings_small` for why an accepted tape equals the full-window one).
+        let w = self.src.window(start, SMALL_WINDOW);
+        let b = w.bytes();
+        if (b.end() as u64) < self.src.len() && b.end() - b.base() < self.win_len() {
+            let tape = parse_value(b, start, self.budget, &NoBig);
+            if matches!(tape.stop, Stop::Count | Stop::Complete)
+                && tape.error.is_none()
+                && tape.end < b.end() as u64
+                && !tape.nodes.iter().any(|n| n.partial())
+            {
+                return (w, tape);
+            }
+        }
         let w = self.src.window(start, self.win_len());
         let tape = parse_value(w.bytes(), start, self.budget, &NoBig);
         (w, tape)
@@ -264,9 +329,20 @@ impl<'a, S: ByteSource + ?Sized> Doc<'a, S> {
                     (pos, ord) = (p, o);
                 }
                 let ctx = self.context(c.kind);
+                let mut first = true;
+                if from - ord >= SKIP_MIN && c.end != OPEN_END {
+                    let w = self.src.window(pos, SKIP_WINDOW);
+                    if let Some(p) = skip_siblings(w.bytes(), pos, ctx, from - ord) {
+                        (pos, ord) = (p, from);
+                    }
+                }
                 while out.len() < count && ord < c.child_count {
                     let want = (from.saturating_sub(ord)) + (count - out.len()) as u64;
-                    let (w, tape) = self.siblings_adaptive(pos, ctx, want);
+                    let (w, tape) = match first.then(|| self.siblings_small(pos, ctx, want)) {
+                        Some(Some(hit)) => hit,
+                        _ => self.siblings_adaptive(pos, ctx, want),
+                    };
+                    first = false;
                     for i in tape.top_level() {
                         if ord >= from
                             && out.len() < count
@@ -275,6 +351,9 @@ impl<'a, S: ByteSource + ?Sized> Doc<'a, S> {
                             out.push(info);
                         }
                         ord += 1;
+                    }
+                    if out.len() >= count {
+                        break; // done: no need to find where the run would continue
                     }
                     match (tape.stop, tape.resume) {
                         (Stop::Count | Stop::Budget, Some(r)) if r > pos => pos = r,
