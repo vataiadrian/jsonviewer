@@ -222,8 +222,8 @@ impl OpenDoc {
             Ok(Some(l)) => l,
             Ok(None) => {
                 self.edit.conflict = Some(SidecarConflict {
+                    reason: no_header(&path),
                     path,
-                    reason: "the sidecar header is corrupt or in an unknown format".into(),
                     busy: false,
                 });
                 return;
@@ -787,6 +787,19 @@ fn incomplete(l: &sidecar::Loaded) -> String {
     )
 }
 
+/// Why a sidecar with no readable header is not applied. One shorter than a header slot was
+/// cut short (an interrupted copy), not written in a foreign format: say so.
+fn no_header(path: &Path) -> String {
+    match std::fs::metadata(path).map(|m| m.len()) {
+        Ok(len) if len < sidecar::HEADER_LEN => format!(
+            "the sidecar is incomplete — only {len} bytes of its {}-byte header are left (it was \
+             most likely cut short); none of its modifications can be read",
+            sidecar::HEADER_LEN
+        ),
+        _ => "the sidecar header is corrupt or in an unknown format".into(),
+    }
+}
+
 /// The first `.bak` / `.N.bak` name beside `path` that does not exist yet.
 fn free_bak(path: &Path) -> Result<PathBuf, String> {
     for n in 0..1000u32 {
@@ -835,7 +848,7 @@ pub fn export_cli(file: &std::path::Path, out: &std::ffi::OsStr) -> Result<u64, 
     if let Some(path) = sidecar::find(file, &fp) {
         let l = sidecar::read(&path)
             .map_err(|e| e.to_string())?
-            .ok_or("the sidecar header is corrupt")?;
+            .ok_or_else(|| format!("{} — {}", path.display(), no_header(&path)))?;
         let same = File::open(file)
             .map(|f| sidecar::base_matches(&l.header, &f, &fp))
             .unwrap_or(false);
@@ -2036,6 +2049,43 @@ mod e2_tests {
             assert_eq!(std::fs::read(&side).unwrap().len(), len, "kept untouched");
             assert!(export_cli(&p, std::ffi::OsStr::new("-")).is_err());
         }
+        let _ = std::fs::remove_file(&side);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// Retest: a sidecar cut inside its first header slot was reported only as a corrupt
+    /// header. It is reported as cut short now; still kept untouched, with no `.bak`. A
+    /// full-length header that is damaged keeps the corrupt-header message.
+    #[test]
+    fn a_sidecar_cut_inside_its_header_is_reported_as_cut_short() {
+        let (p, side) = pending_edit("shorthdr.json");
+        let _ = std::fs::remove_file(bak_of(&side));
+        let bytes = std::fs::read(&side).unwrap();
+        for len in [0, 100, sidecar::HEADER_LEN as usize - 1] {
+            std::fs::write(&side, &bytes[..len]).unwrap();
+            let d = open(&p, Mode::Pread);
+            let c = d.edit.conflict.clone().expect("conflict");
+            assert!(
+                c.reason.contains("incomplete") && c.reason.contains("cut short"),
+                "{len}: {}",
+                c.reason
+            );
+            drop(d);
+            assert_eq!(std::fs::read(&side).unwrap().len(), len, "kept untouched");
+            assert!(!bak_of(&side).exists(), "{len}: no .bak");
+            let e = export_cli(&p, std::ffi::OsStr::new("-")).unwrap_err();
+            assert!(e.contains("cut short"), "{len}: {e}");
+        }
+        let mut bad = bytes.clone();
+        bad[0] ^= 0xFF;
+        bad[sidecar::HEADER_LEN as usize] ^= 0xFF;
+        std::fs::write(&side, &bad).unwrap();
+        let d = open(&p, Mode::Pread);
+        let c = d.edit.conflict.clone().expect("conflict");
+        assert!(c.reason.contains("corrupt"), "{}", c.reason);
+        drop(d);
+        let e = export_cli(&p, std::ffi::OsStr::new("-")).unwrap_err();
+        assert!(e.contains("corrupt"), "{e}");
         let _ = std::fs::remove_file(&side);
         let _ = std::fs::remove_file(&p);
     }
