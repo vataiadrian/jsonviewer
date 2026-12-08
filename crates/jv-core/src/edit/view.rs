@@ -114,6 +114,15 @@ impl<'a> IndexView<'a> {
         m.pieces.logical(Anchor::Orig(p))
     }
 
+    /// The indexer's record of a big container, with its pretty line counts (text view). `None`
+    /// for an edited document: the counts do not follow edits yet.
+    pub fn indexed(&self, idx: u32) -> Option<&'a BigContainer> {
+        if self.map.is_some() {
+            return None;
+        }
+        self.skel.container(idx)
+    }
+
     pub fn container(&self, idx: u32) -> Option<CView> {
         let Some(m) = self.map else {
             let c = self.skel.container(idx)?;
