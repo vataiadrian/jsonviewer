@@ -1,0 +1,1281 @@
+//! Text view: the document pretty-printed like in a code editor (line numbers, folding, indent
+//! guides, free selection), generated only for the visible lines (`jv_core::nav::lines`).
+//!
+//! Positions are lines of the *visible* document (folded ranges removed); the gutter shows
+//! the line number of the fully expanded document. The selection of the tree view (a path) is
+//! shared: moving the cursor selects the node, and a selection made elsewhere (tree, search,
+//! jq) scrolls the text to it.
+
+use crate::doc::{OpenDoc, View};
+use crate::tree::{Palette, TreeAction};
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke,
+    StrokeKind, Ui, Vec2,
+    text::{LayoutJob, TextFormat},
+};
+use jv_core::edit::EditedSource;
+use jv_core::nav::Doc;
+use jv_core::nav::lines::{Layout, Line, Part, Rendered, TOKEN_CAP, Tok};
+use jv_core::window::Kind;
+use std::collections::HashSet;
+
+type D<'a> = Doc<'a, EditedSource>;
+
+const ROW_H: f32 = 18.0;
+const FONT: f32 = 13.0;
+const SCROLLBAR_W: f32 = 12.0;
+const GUTTER_PAD: f32 = 10.0;
+const FOLD_W: f32 = 14.0;
+const BREADCRUMB_H: f32 = 22.0;
+/// Copying stops after this many bytes (the clipboard is not the place for gigabytes).
+const COPY_LIMIT: usize = 64 * 1024 * 1024;
+
+/// A position in the visible document: line and character column of the rendered text
+/// (indentation included).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TextPos {
+    pub line: u64,
+    pub col: usize,
+}
+
+#[derive(Clone, Debug)]
+struct VisLine {
+    /// Line number in the fully expanded document.
+    full: u64,
+    line: Line,
+    text: Rendered,
+    folded: bool,
+}
+
+/// Cache key: document version, index progress, folds, first line, layout.
+type CacheKey = (u64, u64, u64, u64, Layout);
+
+#[derive(Default)]
+pub struct TextState {
+    pub top: u64,
+    pub frac: f32,
+    pub cursor: TextPos,
+    /// Other end of the selection (`None`: nothing selected).
+    pub anchor: Option<TextPos>,
+    /// Collapsed containers by path.
+    folds: HashSet<Vec<u64>>,
+    fold_gen: u64,
+    /// Outermost folds: (full line of the fold's opening line, hidden lines after it).
+    fold_map: Vec<(u64, u64)>,
+    fold_key: Option<(u64, u64, Layout)>,
+    /// The tree selection last synchronized with the cursor.
+    synced: Option<Vec<u64>>,
+    /// "Go to line" field (Ctrl+G).
+    pub goto: Option<String>,
+    goto_focus: bool,
+    cache: Option<(CacheKey, Vec<VisLine>)>,
+    drag: bool,
+    /// Layout of the last frame: switching it keeps the top line and the cursor on their nodes.
+    layout: Option<Layout>,
+    /// Where the text was drawn last frame (tests aim the pointer with it).
+    text_rect: Option<Rect>,
+}
+
+fn color_of(t: Tok, pal: &Palette) -> Color32 {
+    match t {
+        Tok::Key => pal.key,
+        Tok::Str => pal.string,
+        Tok::Num => pal.number,
+        Tok::Lit => pal.literal,
+        Tok::Punct => pal.text,
+        Tok::Invalid => pal.error,
+        Tok::More => pal.dim,
+    }
+}
+
+fn chars(s: &str) -> usize {
+    s.chars().count()
+}
+
+fn char_slice(s: &str, from: usize, to: usize) -> &str {
+    let start = s.char_indices().nth(from).map_or(s.len(), |(i, _)| i);
+    let end = s.char_indices().nth(to).map_or(s.len(), |(i, _)| i);
+    s.get(start..end.max(start)).unwrap_or("")
+}
+
+fn closer(kind: Kind) -> &'static str {
+    if kind == Kind::Object { "}" } else { "]" }
+}
+
+impl TextState {
+    /// Rebuilds the fold map if the document, the layout or the folds changed.
+    fn refresh_folds(&mut self, doc: &D<'_>, version: u64, l: Layout) {
+        let key = (version, self.fold_gen, l);
+        if self.fold_key == Some(key) {
+            return;
+        }
+        self.fold_key = Some(key);
+        let mut spans: Vec<(u64, u64)> = self
+            .folds
+            .iter()
+            .filter_map(|p| {
+                let a = doc.text_line_of(p, false, l)?;
+                let b = doc.text_line_of(p, true, l)?;
+                (b > a).then_some((a, b - a))
+            })
+            .collect();
+        spans.sort_unstable();
+        self.fold_map.clear();
+        let mut end = 0u64;
+        for (a, h) in spans {
+            if !self.fold_map.is_empty() && a <= end {
+                continue; // inside an earlier fold
+            }
+            self.fold_map.push((a, h));
+            end = a + h;
+        }
+    }
+
+    fn hidden(&self) -> u64 {
+        self.fold_map.iter().map(|f| f.1).sum()
+    }
+
+    /// Visible line → full line.
+    fn full_of(&self, v: u64) -> u64 {
+        let mut acc = 0u64;
+        for &(s, h) in &self.fold_map {
+            if s - acc < v {
+                acc += h;
+            } else {
+                break;
+            }
+        }
+        v + acc
+    }
+
+    /// Full line → visible line (a hidden line maps to its fold's line).
+    fn vis_of(&self, f: u64) -> u64 {
+        let mut acc = 0u64;
+        for &(s, h) in &self.fold_map {
+            if f <= s {
+                break;
+            }
+            if f <= s + h {
+                return s - acc;
+            }
+            acc += h;
+        }
+        f - acc
+    }
+
+    fn toggle_fold(&mut self, path: &[u64]) {
+        if !self.folds.remove(path) {
+            self.folds.insert(path.to_vec());
+        }
+        self.fold_gen += 1;
+        self.fold_key = None;
+        self.cache = None;
+    }
+
+    pub fn unfold_all(&mut self) {
+        self.folds.clear();
+        self.fold_gen += 1;
+        self.fold_key = None;
+        self.cache = None;
+    }
+
+    /// `n` visible lines from visible line `top`.
+    fn lines(
+        &mut self,
+        doc: &D<'_>,
+        key: (u64, u64),
+        top: u64,
+        n: usize,
+        l: Layout,
+    ) -> Vec<VisLine> {
+        let ck = (key.0, key.1, self.fold_gen, top, l);
+        if let Some((k, v)) = &self.cache
+            && *k == ck
+            && v.len() >= n
+        {
+            return v.clone();
+        }
+        let mut out = Vec::with_capacity(n);
+        let mut full = self.full_of(top);
+        'outer: while out.len() < n {
+            for line in doc.text_lines(full, l) {
+                let folded = line.part == Part::Open && self.folds.contains(&line.path);
+                let mut text = doc.render_line(&line, TOKEN_CAP);
+                if folded {
+                    text.spans.push((Tok::More, " … ".into()));
+                    text.spans.push((Tok::Punct, closer(line.info.kind).into()));
+                    if !line.last {
+                        text.spans.push((Tok::Punct, ",".into()));
+                    }
+                }
+                let path = line.path.clone();
+                out.push(VisLine {
+                    full,
+                    line,
+                    text,
+                    folded,
+                });
+                if out.len() >= n {
+                    break 'outer;
+                }
+                if folded {
+                    match doc.text_line_of(&path, true, l) {
+                        Some(c) => {
+                            full = c + 1;
+                            continue 'outer;
+                        }
+                        None => break 'outer,
+                    }
+                }
+                full += 1;
+            }
+            break;
+        }
+        self.cache = Some((ck, out.clone()));
+        out
+    }
+
+    /// Scrolls so that visible line `v` is on screen (a third from the top if it was away).
+    fn reveal(&mut self, v: u64, rows: u64) {
+        if v < self.top || v >= self.top + rows.saturating_sub(1) {
+            self.top = v.saturating_sub(rows / 3);
+            self.frac = 0.0;
+        }
+    }
+
+    /// Keeps the cursor's line on screen, scrolling as little as possible.
+    fn reveal_line(&mut self, v: u64, rows: u64) {
+        if v < self.top {
+            self.top = v;
+            self.frac = 0.0;
+        } else if v + 1 >= self.top + rows {
+            self.top = (v + 2).saturating_sub(rows);
+            self.frac = 0.0;
+        }
+    }
+
+    /// Moves the cursor (keeping the selection anchor with `extend`).
+    fn move_to(&mut self, p: TextPos, extend: bool) {
+        if extend {
+            self.anchor.get_or_insert(self.cursor);
+        } else {
+            self.anchor = None;
+        }
+        self.cursor = p;
+    }
+
+    fn selection(&self) -> Option<(TextPos, TextPos)> {
+        let a = self.anchor?;
+        (a != self.cursor).then(|| {
+            if a < self.cursor {
+                (a, self.cursor)
+            } else {
+                (self.cursor, a)
+            }
+        })
+    }
+
+    /// The line at visible line `v` (from the visible lines if there, else generated).
+    fn line_at(&self, doc: &D<'_>, vis: &[VisLine], v: u64, l: Layout) -> Option<(Line, String)> {
+        if let Some(x) = v
+            .checked_sub(self.top)
+            .and_then(|i| vis.get(usize::try_from(i).ok()?))
+        {
+            return Some((x.line.clone(), x.text.text()));
+        }
+        let line = doc.text_lines(self.full_of(v), l).next()?;
+        let text = doc.render_line(&line, TOKEN_CAP).text();
+        Some((line, text))
+    }
+
+    /// The selected text as shown, folded parts expanded; `true` if it was cut at
+    /// [`COPY_LIMIT`].
+    fn copy(&self, doc: &D<'_>, l: Layout) -> Option<(String, bool)> {
+        let (a, b) = self.selection()?;
+        let fa = self.full_of(a.line);
+        let mut fb = self.full_of(b.line);
+        let mut b_col = b.col;
+        // A selection ending on a folded line takes the whole container.
+        if let Some(x) = doc.text_lines(fb, l).next()
+            && x.part == Part::Open
+            && self.folds.contains(&x.path)
+            && let Some(c) = doc.text_line_of(&x.path, true, l)
+        {
+            fb = c;
+            b_col = usize::MAX;
+        }
+        let mut out = String::new();
+        for (full, line) in (fa..).zip(doc.text_lines(fa, l)) {
+            let text = doc.render_line(&line, usize::MAX >> 2).text();
+            let n = chars(&text);
+            let from = if full == fa { a.col.min(n) } else { 0 };
+            let to = if full == fb { b_col.min(n) } else { n };
+            out.push_str(char_slice(&text, from, to));
+            if full >= fb {
+                return Some((out, false));
+            }
+            out.push('\n');
+            if out.len() > COPY_LIMIT {
+                return Some((out, true));
+            }
+        }
+        Some((out, false))
+    }
+}
+
+/// Everything the text view needs from the open document, borrowed field by field.
+struct Ctx<'a, 'b> {
+    st: &'a mut TextState,
+    view: &'a mut View,
+    doc: &'a D<'b>,
+    key: (u64, u64),
+    l: Layout,
+}
+
+impl Ctx<'_, '_> {
+    fn total(&self) -> u64 {
+        self.doc
+            .text_line_estimate(self.l)
+            .saturating_sub(self.st.hidden())
+            .max(1)
+    }
+
+    /// The cursor's line selects its node in the shared (tree) selection.
+    fn sync_selection(&mut self, vis: &[VisLine]) {
+        if let Some((line, _)) = self.st.line_at(self.doc, vis, self.st.cursor.line, self.l) {
+            self.view.selected = Some(line.path.clone());
+            self.st.synced = Some(line.path);
+        }
+    }
+
+    fn jump_to_path(&mut self, path: &[u64], rows: u64, center: bool) {
+        if let Some(f) = self.doc.text_line_of(path, false, self.l) {
+            let v = self.st.vis_of(f);
+            self.st.move_to(TextPos { line: v, col: 0 }, false);
+            if center {
+                self.st.reveal(v, rows);
+            } else {
+                self.st.top = v;
+                self.st.frac = 0.0;
+            }
+            self.view.selected = Some(path.to_vec());
+            self.st.synced = Some(path.to_vec());
+        }
+    }
+
+    /// The visible line of the bracket matching the one on the cursor's line.
+    fn matching_bracket(&self, vis: &[VisLine]) -> Option<u64> {
+        let i = self.st.cursor.line.checked_sub(self.st.top)?;
+        let v = vis.get(usize::try_from(i).ok()?)?;
+        let close = match v.line.part {
+            Part::Open if !v.folded => true,
+            Part::Close => false,
+            _ => return None,
+        };
+        let f = self.doc.text_line_of(&v.line.path, close, self.l)?;
+        Some(self.st.vis_of(f))
+    }
+
+    fn line_len(&self, vis: &[VisLine], v: u64) -> usize {
+        self.st
+            .line_at(self.doc, vis, v, self.l)
+            .map_or(0, |(_, t)| chars(&t))
+    }
+
+    /// Keys; `true` if the cursor moved.
+    fn keys(&mut self, ui: &Ui, vis: &[VisLine], rows: u64, actions: &mut Vec<TreeAction>) -> bool {
+        let shift = ui.input(|i| i.modifiers.shift);
+        let m = if shift {
+            Modifiers::SHIFT
+        } else {
+            Modifiers::NONE
+        };
+        let cm = Modifiers::COMMAND | m;
+        let (down, up, pgdn, pgup, home, end, left, right, doc_home, doc_end) = ui.input_mut(|i| {
+            (
+                i.consume_key(m, Key::ArrowDown),
+                i.consume_key(m, Key::ArrowUp),
+                i.consume_key(m, Key::PageDown),
+                i.consume_key(m, Key::PageUp),
+                i.consume_key(m, Key::Home),
+                i.consume_key(m, Key::End),
+                i.consume_key(m, Key::ArrowLeft),
+                i.consume_key(m, Key::ArrowRight),
+                i.consume_key(cm, Key::Home),
+                i.consume_key(cm, Key::End),
+            )
+        });
+        let (copy, select_all, goto, fold, unfold) = ui.input_mut(|i| {
+            (
+                i.consume_key(Modifiers::COMMAND, Key::C),
+                i.consume_key(Modifiers::COMMAND, Key::A),
+                i.consume_key(Modifiers::COMMAND, Key::G),
+                i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::OpenBracket),
+                i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::CloseBracket),
+            )
+        });
+        if copy {
+            if self.st.selection().is_some() {
+                actions.push(TreeAction::CopyText);
+            } else if let Some(p) = self.view.selected.clone() {
+                actions.push(TreeAction::CopyValue(p));
+            }
+        }
+        if goto {
+            self.st.goto = Some(String::new());
+            self.st.goto_focus = true;
+        }
+        let total = self.total();
+        let last = total.saturating_sub(1);
+        let c = self.st.cursor;
+        if fold || unfold {
+            let Some((x, _)) = self.st.line_at(self.doc, vis, c.line, self.l) else {
+                return false;
+            };
+            // The container on the cursor's line, or the one around it.
+            let path = match x.part {
+                Part::Open => Some(x.path),
+                _ => x
+                    .path
+                    .split_last()
+                    .map(|(_, p)| p.to_vec())
+                    .filter(|p| !p.is_empty()),
+            };
+            if let Some(p) = path
+                && self.st.folds.contains(&p) != fold
+            {
+                self.st.toggle_fold(&p);
+                self.st.refresh_folds(self.doc, self.key.0, self.l);
+                self.jump_to_path(&p, rows, true);
+                return true;
+            }
+            return false;
+        }
+        if select_all {
+            self.st.anchor = Some(TextPos::default());
+            self.st.cursor = TextPos {
+                line: last,
+                col: self.line_len(vis, last),
+            };
+            return true;
+        }
+        let at = |line: u64, col: usize| TextPos { line, col };
+        let target = if down {
+            Some(at((c.line + 1).min(last), c.col))
+        } else if up {
+            Some(at(c.line.saturating_sub(1), c.col))
+        } else if pgdn {
+            Some(at((c.line + rows).min(last), c.col))
+        } else if pgup {
+            Some(at(c.line.saturating_sub(rows), c.col))
+        } else if doc_home {
+            Some(TextPos::default())
+        } else if doc_end {
+            Some(at(last, 0))
+        } else if home {
+            // First to the indentation, then to column 0.
+            let indent = self
+                .st
+                .line_at(self.doc, vis, c.line, self.l)
+                .map_or(0, |(x, _)| 2 * x.depth());
+            Some(at(c.line, if c.col == indent { 0 } else { indent }))
+        } else if end {
+            Some(at(c.line, self.line_len(vis, c.line)))
+        } else if left {
+            Some(if c.col > 0 {
+                at(c.line, c.col - 1)
+            } else if c.line > 0 {
+                at(c.line - 1, self.line_len(vis, c.line - 1))
+            } else {
+                c
+            })
+        } else if right {
+            Some(if c.col < self.line_len(vis, c.line) {
+                at(c.line, c.col + 1)
+            } else if c.line < last {
+                at(c.line + 1, 0)
+            } else {
+                c
+            })
+        } else {
+            None
+        };
+        let Some(t) = target else { return false };
+        self.st.move_to(t, shift);
+        self.st.reveal_line(t.line, rows);
+        true
+    }
+
+    fn breadcrumb(
+        &mut self,
+        ui: &mut Ui,
+        rect: Rect,
+        path: Option<&[u64]>,
+        pal: &Palette,
+        rows: u64,
+    ) {
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, CornerRadius::ZERO, ui.visuals().faint_bg_color);
+        let Some(path) = path else { return };
+        // The containers around the top line: its ancestors.
+        let anc: Vec<u64> = path
+            .iter()
+            .copied()
+            .take(path.len().saturating_sub(1))
+            .collect();
+        let Some(infos) = self.doc.resolve(&anc) else {
+            return;
+        };
+        let font = FontId::monospace(12.0);
+        let mut items: Vec<(String, usize)> = vec![("$".to_owned(), 0)];
+        for (d, info) in infos.iter().enumerate() {
+            let label = match info.key {
+                Some(k) => {
+                    let w = jv_core::bytes::ByteSource::window(self.doc.src, k, 256);
+                    let (s, cut) = jv_core::text::decode_string(w.bytes(), k, 120);
+                    if cut { format!("{s}…") } else { s }
+                }
+                // The top-level value itself is `$`; NDJSON records are `#n`.
+                None if d == 0 && self.doc.ix.root_children() == 1 => continue,
+                None if d == 0 => format!("#{}", info.ordinal + 1),
+                None => format!("[{}]", info.ordinal),
+            };
+            items.push((label, d + 1));
+        }
+        let mut x = rect.left() + 8.0;
+        let mut jump = None;
+        for (i, (label, depth)) in items.iter().enumerate() {
+            if i > 0 {
+                let g = painter.layout_no_wrap(" › ".into(), font.clone(), pal.dim);
+                let h = g.size().y;
+                let w = g.size().x;
+                painter.galley(Pos2::new(x, rect.center().y - h / 2.0), g, pal.dim);
+                x += w;
+            }
+            let g = painter.layout_no_wrap(label.clone(), font.clone(), pal.key);
+            let r = Rect::from_min_size(
+                Pos2::new(x, rect.top()),
+                Vec2::new(g.size().x, rect.height()),
+            );
+            let resp = ui.interact(r, ui.scope_id().with(("jv-crumb", i)), Sense::click());
+            let color = if resp.hovered() { pal.text } else { pal.key };
+            let h = g.size().y;
+            painter.galley(Pos2::new(x, rect.center().y - h / 2.0), g, color);
+            if resp.clicked() {
+                jump = Some(anc.get(..*depth).map(<[u64]>::to_vec).unwrap_or_default());
+            }
+            x += r.width();
+            if x > rect.right() {
+                break;
+            }
+        }
+        if let Some(p) = jump {
+            let target = if p.is_empty() { vec![0] } else { p };
+            self.jump_to_path(&target, rows, false);
+        }
+    }
+
+    fn goto_box(&mut self, ui: &mut Ui, area: Rect, rows: u64) {
+        let total = self.total();
+        let mut close = false;
+        let mut go: Option<String> = None;
+        egui::Area::new(ui.scope_id().with("jv-goto"))
+            .fixed_pos(Pos2::new(area.center().x - 150.0, area.top() + 8.0))
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Go to line:");
+                        let Some(s) = self.st.goto.as_mut() else {
+                            return;
+                        };
+                        let r = ui.add(
+                            egui::TextEdit::singleline(s)
+                                .desired_width(140.0)
+                                .hint_text(format!("1 – {total}")),
+                        );
+                        if self.st.goto_focus {
+                            r.request_focus();
+                            self.st.goto_focus = false;
+                        }
+                        if r.lost_focus() {
+                            if ui.input(|i| i.key_pressed(Key::Enter)) {
+                                go = Some(s.clone());
+                            }
+                            close = true;
+                        }
+                    });
+                });
+            });
+        if let Some(s) = go
+            && let Ok(n) = s.trim().replace([' ', '_', ','], "").parse::<u64>()
+        {
+            let v = self
+                .st
+                .vis_of(n.saturating_sub(1))
+                .min(total.saturating_sub(1));
+            self.st.move_to(TextPos { line: v, col: 0 }, false);
+            self.st.top = v.saturating_sub(rows / 3);
+            self.st.frac = 0.0;
+            let vis = self
+                .st
+                .lines(self.doc, self.key, self.st.top, rows as usize, self.l);
+            self.sync_selection(&vis);
+        }
+        if close {
+            self.st.goto = None;
+        }
+    }
+}
+
+impl OpenDoc {
+    /// The selected text for the clipboard (`true`: cut at the copy limit).
+    pub fn text_selection(&self, l: Layout) -> Option<(String, bool)> {
+        let doc = Doc::with_index(&self.src, self.src.index(&self.skel), &self.cfg);
+        self.text.copy(&doc, l)
+    }
+
+    /// Draws the text view.
+    pub fn show_text(
+        &mut self,
+        ui: &mut Ui,
+        pal: &Palette,
+        keyboard: bool,
+        l: Layout,
+    ) -> Vec<TreeAction> {
+        let indexing = self.indexing();
+        let key = (
+            self.version,
+            self.skel.indexed_until ^ u64::from(self.skel.complete),
+        );
+        let doc = Doc::with_index(&self.src, self.src.index(&self.skel), &self.cfg);
+        let mut cx = Ctx {
+            st: &mut self.text,
+            view: &mut self.view,
+            doc: &doc,
+            key,
+            l,
+        };
+        let actions = show(&mut cx, ui, pal, keyboard, indexing);
+        if self.first_rows_after.is_none()
+            && self.text.cache.as_ref().is_some_and(|c| !c.1.is_empty())
+        {
+            self.first_rows_after = Some(self.opened_at.elapsed());
+        }
+        actions
+    }
+}
+
+fn show(
+    cx: &mut Ctx<'_, '_>,
+    ui: &mut Ui,
+    pal: &Palette,
+    keyboard: bool,
+    indexing: bool,
+) -> Vec<TreeAction> {
+    let mut actions = Vec::new();
+    let full_rect = ui.available_rect_before_wrap();
+    if !cx.doc.text_supported() {
+        ui.painter().text(
+            full_rect.center(),
+            Align2::CENTER_CENTER,
+            "The text view does not show uncommitted edits yet: use the tree view (Ctrl+1)",
+            FontId::proportional(14.0),
+            pal.dim,
+        );
+        return actions;
+    }
+    if cx.st.layout.is_some_and(|l| l != cx.l) {
+        // Line numbers change with the layout: keep the top line's node at the top and put
+        // the cursor back on the selected node.
+        let top_path = cx
+            .st
+            .cache
+            .as_ref()
+            .and_then(|c| c.1.first())
+            .map(|v| v.line.path.clone());
+        cx.st.fold_key = None;
+        cx.st.cache = None;
+        cx.st.refresh_folds(cx.doc, cx.key.0, cx.l);
+        if let Some(f) = top_path.and_then(|p| cx.doc.text_line_of(&p, false, cx.l)) {
+            cx.st.top = cx.st.vis_of(f);
+            cx.st.frac = 0.0;
+        }
+        cx.st.anchor = None;
+        cx.st.synced = None; // re-placed on the selection below
+    }
+    cx.st.layout = Some(cx.l);
+    cx.st.refresh_folds(cx.doc, cx.key.0, cx.l);
+    let font = FontId::monospace(FONT);
+    let cw = ui.ctx().fonts_mut(|f| f.glyph_width(&font, 'x')).max(1.0);
+
+    let crumb_rect = Rect::from_min_size(full_rect.min, Vec2::new(full_rect.width(), BREADCRUMB_H));
+    let body = Rect::from_min_max(
+        Pos2::new(full_rect.min.x, full_rect.min.y + BREADCRUMB_H),
+        full_rect.max,
+    );
+    let total = cx.total();
+    let digits = total.to_string().len().max(3) as f32;
+    let gutter_w = digits * cw + GUTTER_PAD + FOLD_W;
+    let text_rect = Rect::from_min_max(
+        Pos2::new(body.min.x + gutter_w, body.min.y),
+        Pos2::new(body.max.x - SCROLLBAR_W, body.max.y),
+    );
+    let sb_rect = Rect::from_min_max(Pos2::new(body.max.x - SCROLLBAR_W, body.min.y), body.max);
+    cx.st.text_rect = Some(text_rect);
+    let resp = ui.allocate_rect(
+        Rect::from_min_max(body.min, text_rect.max),
+        Sense::click_and_drag(),
+    );
+    let sb = ui.interact(
+        sb_rect,
+        ui.scope_id().with("jv-text-sb"),
+        Sense::click_and_drag(),
+    );
+    let full_rows = ((text_rect.height() / ROW_H).floor() as u64).max(1);
+    let max_top = total.saturating_sub(full_rows);
+
+    // A selection made elsewhere (tree, search, jq) → scroll to it.
+    if cx.view.selected != cx.st.synced {
+        cx.st.synced = cx.view.selected.clone();
+        if let Some(p) = cx.view.selected.clone()
+            && let Some(f) = cx.doc.text_line_of(&p, false, cx.l)
+        {
+            let v = cx.st.vis_of(f);
+            cx.st.cursor = TextPos { line: v, col: 0 };
+            cx.st.anchor = None;
+            cx.st.reveal(v, full_rows);
+        }
+    }
+
+    // Scrolling.
+    if resp.hovered() || sb.hovered() {
+        let dy = ui.input(|i| i.smooth_scroll_delta.y);
+        if dy != 0.0 {
+            let t = cx.st.frac - dy;
+            let whole = (t / ROW_H).floor();
+            cx.st.frac = t - whole * ROW_H;
+            if whole < 0.0 {
+                let back = (-whole) as u64;
+                if back > cx.st.top {
+                    cx.st.top = 0;
+                    cx.st.frac = 0.0;
+                } else {
+                    cx.st.top -= back;
+                }
+            } else {
+                cx.st.top = cx.st.top.saturating_add(whole as u64);
+            }
+        }
+    }
+    if (sb.dragged() || sb.clicked())
+        && max_top > 0
+        && let Some(p) = sb.interact_pointer_pos()
+    {
+        let thumb_h = thumb_height(sb_rect.height(), full_rows, total);
+        let t = ((p.y - sb_rect.top() - thumb_h / 2.0) / (sb_rect.height() - thumb_h).max(1.0))
+            .clamp(0.0, 1.0);
+        cx.st.top = (f64::from(t) * max_top as f64).round() as u64;
+        cx.st.frac = 0.0;
+    }
+
+    // Keyboard (on the lines currently on screen, before any move).
+    let mut moved = false;
+    if keyboard && cx.st.goto.is_none() {
+        let vis = cx
+            .st
+            .lines(cx.doc, cx.key, cx.st.top, full_rows as usize + 2, cx.l);
+        moved = cx.keys(ui, &vis, full_rows, &mut actions);
+    }
+    if cx.st.top > max_top {
+        cx.st.top = max_top;
+        cx.st.frac = 0.0;
+    }
+
+    let mut vis = cx
+        .st
+        .lines(cx.doc, cx.key, cx.st.top, full_rows as usize + 2, cx.l);
+    let pos_at = |p: Pos2, top: u64, frac: f32| -> TextPos {
+        let i = ((p.y - text_rect.top() + frac) / ROW_H).floor().max(0.0) as u64;
+        let col = ((p.x - text_rect.left()) / cw).round().max(0.0) as usize;
+        TextPos {
+            line: (top + i).min(total.saturating_sub(1)),
+            col,
+        }
+    };
+
+    // Mouse: click / drag selects, a click on the fold marker folds.
+    // A drag is recognized only after the pointer moved: it starts where the button went down.
+    let press = if resp.drag_started() {
+        ui.input(|i| i.pointer.press_origin())
+    } else {
+        resp.interact_pointer_pos()
+    };
+    if (resp.drag_started() || resp.clicked())
+        && let Some(p) = press
+    {
+        let tp = pos_at(p, cx.st.top, cx.st.frac);
+        if p.x < text_rect.left() {
+            let i = usize::try_from(tp.line - cx.st.top).unwrap_or(usize::MAX);
+            if p.x >= text_rect.left() - FOLD_W - 2.0
+                && let Some(v) = vis.get(i)
+                && v.line.part == Part::Open
+            {
+                let path = v.line.path.clone();
+                cx.st.toggle_fold(&path);
+                cx.st.refresh_folds(cx.doc, cx.key.0, cx.l);
+                vis = cx
+                    .st
+                    .lines(cx.doc, cx.key, cx.st.top, full_rows as usize + 2, cx.l);
+            }
+        } else {
+            let extend = ui.input(|i| i.modifiers.shift);
+            cx.st.move_to(tp, extend);
+            cx.st.drag = resp.drag_started();
+            moved = true;
+        }
+    }
+    if resp.double_clicked()
+        && let Some(p) = resp.interact_pointer_pos()
+        && p.x >= text_rect.left()
+    {
+        // Double click: select the token under the pointer.
+        let tp = pos_at(p, cx.st.top, cx.st.frac);
+        if let Some(v) = vis.get(usize::try_from(tp.line - cx.st.top).unwrap_or(usize::MAX)) {
+            let mut c = 2 * v.text.depth;
+            for (_, s) in &v.text.spans {
+                let n = chars(s);
+                if tp.col >= c && tp.col < c + n && !s.trim().is_empty() {
+                    cx.st.anchor = Some(TextPos {
+                        line: tp.line,
+                        col: c,
+                    });
+                    cx.st.cursor = TextPos {
+                        line: tp.line,
+                        col: c + n,
+                    };
+                }
+                c += n;
+            }
+        }
+    }
+    if cx.st.drag
+        && resp.dragged()
+        && let Some(p) = resp.interact_pointer_pos()
+    {
+        let tp = pos_at(p, cx.st.top, cx.st.frac);
+        cx.st.anchor.get_or_insert(cx.st.cursor);
+        cx.st.cursor = tp;
+        // Auto-scroll at the edges.
+        if p.y < text_rect.top() {
+            cx.st.top = cx.st.top.saturating_sub(1);
+            ui.ctx().request_repaint();
+        } else if p.y > text_rect.bottom() {
+            cx.st.top = (cx.st.top + 1).min(max_top);
+            ui.ctx().request_repaint();
+        }
+    }
+    if resp.drag_stopped() {
+        cx.st.drag = false;
+    }
+    if moved {
+        vis = cx
+            .st
+            .lines(cx.doc, cx.key, cx.st.top, full_rows as usize + 2, cx.l);
+        cx.sync_selection(&vis);
+    }
+
+    // Drawing.
+    let painter = ui.painter_at(body);
+    let cur = cx.st.cursor;
+    let sel = cx.st.selection();
+    let bracket = cx.matching_bracket(&vis);
+    let dim_guide = pal.dim.gamma_multiply(0.35);
+    for (i, v) in vis.iter().enumerate() {
+        let y = text_rect.top() + i as f32 * ROW_H - cx.st.frac;
+        let vl = cx.st.top + i as u64;
+        let row = Rect::from_min_max(
+            Pos2::new(body.left(), y),
+            Pos2::new(text_rect.right(), y + ROW_H),
+        );
+        let text_row = Rect::from_min_max(Pos2::new(text_rect.left(), y), row.max);
+        if vl == cur.line && sel.is_none() {
+            painter.rect_filled(text_row, CornerRadius::ZERO, pal.hover);
+        }
+        let line_text = v.text.text();
+        if let Some((a, b)) = sel
+            && vl >= a.line
+            && vl <= b.line
+        {
+            let n = chars(&line_text);
+            let from = if vl == a.line { a.col } else { 0 };
+            let to = if vl == b.line { b.col } else { n + 1 };
+            if to > from {
+                let r = Rect::from_min_max(
+                    Pos2::new(text_rect.left() + from as f32 * cw, y),
+                    Pos2::new(text_rect.left() + to as f32 * cw, y + ROW_H),
+                );
+                painter.rect_filled(r.intersect(text_rect), CornerRadius::ZERO, pal.selected);
+            }
+        }
+        // Line number (of the fully expanded document).
+        painter.text(
+            Pos2::new(text_rect.left() - FOLD_W - 4.0, y + ROW_H / 2.0),
+            Align2::RIGHT_CENTER,
+            (v.full + 1).to_string(),
+            font.clone(),
+            if vl == cur.line { pal.text } else { pal.dim },
+        );
+        // Fold marker: on hover over the gutter, always when folded.
+        if v.line.part == Part::Open {
+            let hot = resp
+                .hover_pos()
+                .is_some_and(|p| p.x < text_rect.left() && p.y >= y && p.y < y + ROW_H);
+            let gutter_hover = resp.hover_pos().is_some_and(|p| p.x < text_rect.left());
+            if hot || v.folded || gutter_hover {
+                let c = Pos2::new(text_rect.left() - FOLD_W / 2.0 - 1.0, y + ROW_H / 2.0);
+                triangle(&painter, c, !v.folded, if hot { pal.text } else { pal.dim });
+            }
+        }
+        // Indent guides.
+        for d in 1..=v.text.depth {
+            let x = text_rect.left() + ((d - 1) as f32 * 2.0 + 0.5) * cw;
+            painter.line_segment(
+                [Pos2::new(x, y), Pos2::new(x, y + ROW_H)],
+                Stroke::new(1.0, dim_guide),
+            );
+        }
+        // Matching bracket of the cursor's line.
+        if bracket == Some(vl) {
+            let col = 2 * v.text.depth
+                + v.text
+                    .spans
+                    .iter()
+                    .take_while(|(t, s)| {
+                        !(*t == Tok::Punct && matches!(s.as_str(), "{" | "[" | "}" | "]"))
+                    })
+                    .map(|(_, s)| chars(s))
+                    .sum::<usize>();
+            let r = Rect::from_min_size(
+                Pos2::new(text_rect.left() + col as f32 * cw, y + 1.0),
+                Vec2::new(cw, ROW_H - 2.0),
+            );
+            painter.rect_stroke(
+                r,
+                CornerRadius::same(2),
+                Stroke::new(1.0, pal.dim),
+                StrokeKind::Inside,
+            );
+        }
+        let mut job = LayoutJob::default();
+        let fmt = |color| TextFormat {
+            font_id: font.clone(),
+            color,
+            ..Default::default()
+        };
+        job.append(&"  ".repeat(v.text.depth), 0.0, fmt(pal.text));
+        for (t, s) in &v.text.spans {
+            job.append(s, 0.0, fmt(color_of(*t, pal)));
+        }
+        let galley = painter.layout_job(job);
+        let gy = y + (ROW_H - galley.size().y) / 2.0;
+        // Clip per row: stacked combining marks must not bleed into neighboring rows.
+        painter
+            .with_clip_rect(text_row.intersect(text_rect))
+            .galley(Pos2::new(text_rect.left(), gy), galley, pal.text);
+        if vl == cur.line {
+            let x = text_rect.left() + cur.col as f32 * cw;
+            painter.line_segment(
+                [Pos2::new(x, y + 2.0), Pos2::new(x, y + ROW_H - 2.0)],
+                Stroke::new(1.5, pal.text),
+            );
+        }
+    }
+    if vis.is_empty() {
+        let msg = if indexing {
+            "Indexing…"
+        } else {
+            "No value to display"
+        };
+        painter.text(
+            text_rect.center(),
+            Align2::CENTER_CENTER,
+            msg,
+            FontId::proportional(14.0),
+            pal.dim,
+        );
+    }
+
+    // Breadcrumb of the top line.
+    let crumb_path = vis.first().map(|v| v.line.path.clone());
+    cx.breadcrumb(ui, crumb_rect, crumb_path.as_deref(), pal, full_rows);
+
+    resp.context_menu(|ui| {
+        if cx.st.selection().is_some() && ui.button("Copy (Ctrl+C)").clicked() {
+            actions.push(TreeAction::CopyText);
+            ui.close();
+        }
+        if let Some(path) = cx.view.selected.clone() {
+            if ui.button("Copy JSON Path").clicked() {
+                actions.push(TreeAction::CopyPath(path.clone()));
+                ui.close();
+            }
+            if ui.button("Copy value").clicked() {
+                actions.push(TreeAction::CopyValue(path.clone()));
+                ui.close();
+            }
+            if ui.button("Copy subtree (JSON)").clicked() {
+                actions.push(TreeAction::CopySubtree(path));
+                ui.close();
+            }
+        }
+        ui.separator();
+        if ui.button("Go to line… (Ctrl+G)").clicked() {
+            cx.st.goto = Some(String::new());
+            cx.st.goto_focus = true;
+            ui.close();
+        }
+        if ui.button("Unfold all").clicked() {
+            cx.st.unfold_all();
+            ui.close();
+        }
+    });
+
+    if cx.st.goto.is_some() {
+        cx.goto_box(ui, text_rect, full_rows);
+    }
+
+    // Scrollbar.
+    let sbp = ui.painter_at(sb_rect);
+    sbp.rect_filled(sb_rect, CornerRadius::ZERO, ui.visuals().extreme_bg_color);
+    if total > full_rows {
+        let thumb_h = thumb_height(sb_rect.height(), full_rows, total);
+        let t = cx.st.top as f64 / max_top.max(1) as f64;
+        let y = sb_rect.top() + (sb_rect.height() - thumb_h) * t as f32;
+        let thumb = Rect::from_min_size(
+            Pos2::new(sb_rect.left() + 2.0, y),
+            Vec2::new(SCROLLBAR_W - 4.0, thumb_h),
+        );
+        let c = if sb.dragged() || sb.hovered() {
+            pal.text
+        } else {
+            pal.dim
+        };
+        sbp.rect_filled(thumb, CornerRadius::same(3), c.gamma_multiply(0.6));
+    }
+    actions
+}
+
+fn triangle(painter: &egui::Painter, center: Pos2, expanded: bool, color: Color32) {
+    let s = 3.5;
+    let pts = if expanded {
+        vec![
+            center + Vec2::new(-s, -s * 0.5),
+            center + Vec2::new(s, -s * 0.5),
+            center + Vec2::new(0.0, s * 0.7),
+        ]
+    } else {
+        vec![
+            center + Vec2::new(-s * 0.5, -s),
+            center + Vec2::new(-s * 0.5, s),
+            center + Vec2::new(s * 0.7, 0.0),
+        ]
+    };
+    painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+}
+
+fn thumb_height(track: f32, full_rows: u64, total: u64) -> f32 {
+    let track = if track.is_finite() {
+        track.max(0.0)
+    } else {
+        0.0
+    };
+    (track * full_rows as f32 / total.max(1) as f32).clamp(24.0_f32.min(track), track)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fold_map_round_trips() {
+        let st = TextState {
+            fold_map: vec![(2, 3), (10, 4)],
+            ..Default::default()
+        };
+        // Folds: full line 2 hides 3 lines (3..=5), full line 10 hides 4 lines (11..=14).
+        let full: Vec<u64> = (0..12).map(|v| st.full_of(v)).collect();
+        assert_eq!(full, [0, 1, 2, 6, 7, 8, 9, 10, 15, 16, 17, 18]);
+        for (v, f) in full.iter().enumerate() {
+            assert_eq!(st.vis_of(*f), v as u64);
+        }
+        assert_eq!(st.vis_of(4), 2);
+        assert_eq!(st.vis_of(14), 7);
+    }
+
+    use eframe::egui::{Event, PointerButton, RawInput};
+    use jv_core::source::Mode;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    fn open(content: &str, name: &str) -> OpenDoc {
+        let dir = std::env::temp_dir().join(format!("jv-app-text-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(name);
+        std::fs::write(&p, content).unwrap();
+        let mut d = OpenDoc::open(&p, Mode::Pread, Arc::new(|| {})).unwrap();
+        let t = Instant::now();
+        while d.indexing() && t.elapsed() < Duration::from_secs(10) {
+            d.pump();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!d.indexing());
+        d
+    }
+
+    /// Headless egui frames around `show_text`.
+    struct Harness {
+        ctx: egui::Context,
+        doc: OpenDoc,
+        l: Layout,
+        actions: Vec<TreeAction>,
+    }
+
+    impl Harness {
+        fn new(content: &str, name: &str) -> Self {
+            let mut h = Self {
+                ctx: egui::Context::default(),
+                doc: open(content, name),
+                l: Layout { inline: true },
+                actions: Vec::new(),
+            };
+            h.frame(vec![]);
+            h.frame(vec![]);
+            h
+        }
+
+        fn frame(&mut self, events: Vec<Event>) {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                events,
+                ..Default::default()
+            };
+            let pal = crate::tree::palette(true);
+            let (doc, l) = (&mut self.doc, self.l);
+            let mut acts = Vec::new();
+            let mut out = self.ctx.run_ui(input, |ui| {
+                acts = doc.show_text(ui, &pal, true, l);
+            });
+            out.textures_delta.clear();
+            self.actions.extend(acts);
+        }
+
+        /// Pointer position of visible row `i` (from the top of the screen), at text column `col`
+        /// or (negative) in the fold gutter.
+        fn at(&self, i: usize, col: f32) -> Pos2 {
+            let r = self.doc.text.text_rect.unwrap();
+            let y = r.top() + (i as f32 + 0.5) * ROW_H;
+            let x = if col < 0.0 {
+                r.left() - FOLD_W / 2.0
+            } else {
+                let cw = self
+                    .ctx
+                    .fonts_mut(|f| f.glyph_width(&FontId::monospace(FONT), 'x'));
+                r.left() + col * cw + 1.0
+            };
+            Pos2::new(x, y)
+        }
+
+        fn press(&mut self, p: Pos2, pressed: bool) {
+            self.frame(vec![
+                Event::PointerMoved(p),
+                Event::PointerButton {
+                    pos: p,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+        }
+
+        fn click(&mut self, p: Pos2) {
+            self.press(p, true);
+            self.press(p, false);
+            self.frame(vec![]);
+        }
+
+        fn row_text(&mut self, i: usize) -> String {
+            let st = &mut self.doc.text;
+            let doc = Doc::with_index(&self.doc.src, self.doc.src.index(&self.doc.skel), &self.doc.cfg);
+            let key = (self.doc.version, self.doc.skel.indexed_until ^ u64::from(self.doc.skel.complete));
+            let top = st.top;
+            let v = st.lines(&doc, key, top, i + 1, self.l);
+            v[i].text.text()
+        }
+    }
+
+    const SAMPLE: &str = r#"{"a": 1, "list": [{"x": 1, "y": [1, 2]}, {"x": 2, "y": [3, 4]}], "z": "end"}"#;
+
+    #[test]
+    fn click_folds_and_drag_selects() {
+        let mut h = Harness::new(SAMPLE, "fold.json");
+        assert_eq!(h.row_text(2), "  \"list\": [");
+        // Fold the first element of "list" (row 3) by clicking its gutter marker.
+        let p = h.at(3, -1.0);
+        h.click(p);
+        assert_eq!(h.row_text(3), "    { … },");
+        assert_eq!(h.row_text(4), "    {");
+        // Clicking again unfolds it.
+        h.click(p);
+        assert_eq!(h.row_text(4), "      \"x\": 1,");
+
+        // A click on a text row moves the cursor and selects its node.
+        let p = h.at(4, 8.0);
+        h.click(p);
+        assert_eq!(h.doc.text.cursor, TextPos { line: 4, col: 8 });
+        assert_eq!(h.doc.view.selected.as_deref(), Some(&[0, 1, 0, 0][..]));
+
+        // Drag from row 1 col 2 to row 2 col 8, then copy.
+        let (a, b) = (h.at(1, 2.0), h.at(2, 8.0));
+        h.press(a, true);
+        h.frame(vec![Event::PointerMoved(a + Vec2::new(20.0, 4.0))]);
+        h.frame(vec![Event::PointerMoved(b)]);
+        h.press(b, false);
+        let l = h.l;
+        let (text, cut) = h.doc.text_selection(l).unwrap();
+        assert!(!cut);
+        assert_eq!(text, "\"a\": 1,
+  \"list\"");
+
+        // Ctrl+C asks the app to copy the selection.
+        h.frame(vec![Event::Key {
+            key: Key::C,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        }]);
+        assert!(h.actions.iter().any(|a| matches!(a, TreeAction::CopyText)));
+    }
+
+    #[test]
+    fn follows_outside_selection_and_layout_switch() {
+        let mut h = Harness::new(SAMPLE, "sync.json");
+        // A selection made in the tree / by search moves the cursor to the node's line.
+        h.doc.view.selected = Some(vec![0, 1, 1]);
+        h.frame(vec![]);
+        assert_eq!(h.doc.text.cursor.line, 7);
+        assert_eq!(h.row_text(7), "    {");
+        // Every value on its own line: the [1, 2] above takes 3 more lines, the cursor follows.
+        h.l = Layout { inline: false };
+        h.frame(vec![]);
+        assert_eq!(h.doc.text.cursor.line, 10);
+        assert_eq!(h.doc.view.selected.as_deref(), Some(&[0, 1, 1][..]));
+    }
+
+    #[test]
+    fn char_slices() {
+        assert_eq!(char_slice("aé😀b", 1, 3), "é😀");
+        assert_eq!(char_slice("ab", 1, 9), "b");
+        assert_eq!(char_slice("ab", 5, 9), "");
+    }
+}

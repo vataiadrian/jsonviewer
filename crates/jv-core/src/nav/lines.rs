@@ -164,6 +164,42 @@ impl<S: ByteSource + ?Sized> Doc<'_, S> {
         Some(self.big_lines(0, layout))
     }
 
+    /// Total lines, or while indexing an estimate from the lines counted so far along the
+    /// containers still open (lines per byte up to the last checkpoint, scaled to the file).
+    pub fn text_line_estimate(&self, l: Layout) -> u64 {
+        if let Some(n) = self.text_line_count(l) {
+            return n;
+        }
+        let skel = self.ix.skel;
+        let (mut idx, mut lines, mut pos) = (0u32, 0u64, 0u64);
+        while let Some(c) = self.ix.indexed(idx) {
+            if let (Some(m), Some(ck)) = (c.pretty.marks.last(), c.checkpoints.last()) {
+                lines += m.lines_before - if l.inline { m.saved_before } else { 0 };
+                pos = ck.offset;
+            }
+            let child = skel
+                .containers
+                .iter()
+                .enumerate()
+                .rev()
+                .take_while(|(i, _)| *i > idx as usize)
+                .find(|(_, k)| k.parent == idx && k.end == OPEN_END)
+                .and_then(|(i, _)| u32::try_from(i).ok());
+            match child {
+                Some(k) => {
+                    idx = k;
+                    lines += 1;
+                }
+                None => break,
+            }
+        }
+        if pos == 0 {
+            return lines.max(1);
+        }
+        let est = lines as f64 / pos as f64 * skel.file_len as f64;
+        (est as u64).max(lines)
+    }
+
     /// Lines of the subtree at tape node `i` (counted bottom-up over the tape).
     fn tape_lines(&self, b: Bytes<'_>, tape: &Tape, i: usize, info: &ChildInfo, l: Layout) -> u64 {
         if let Some(idx) = info.big {

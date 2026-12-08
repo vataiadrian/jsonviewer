@@ -71,6 +71,8 @@ pub enum TreeAction {
     /// New child at the start of the selected container.
     InsertInto(Vec<u64>),
     Delete(Vec<u64>),
+    /// Text view: copy the selected text.
+    CopyText,
 }
 
 const ROW_H: f32 = 20.0;

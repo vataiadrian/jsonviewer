@@ -40,6 +40,8 @@ struct ExportJob {
 const PREAD_DEFAULT: bool = cfg!(unix);
 /// The Unix key is new, so an older stored `false` (from when mmap was the default everywhere)
 /// doesn't keep the risky mode.
+const TEXT_VIEW_KEY: &str = "text_view";
+const INLINE_KEY: &str = "text_inline";
 const PREAD_KEY: &str = if cfg!(unix) { "pread_unix" } else { "pread" };
 
 const MMAP_HELP: &str = if cfg!(unix) {
@@ -183,6 +185,10 @@ pub struct App {
     pub error: Option<String>,
     pub status: Option<(String, Instant)>,
     pub dark: bool,
+    /// Text view instead of the tree (Ctrl+2 / Ctrl+1; persisted, text by default).
+    pub text_view: bool,
+    /// Text view: short leaf containers on one line (persisted, on by default).
+    pub inline: bool,
     /// User setting: pread mode instead of mmap (persisted; default per platform, see
     /// [`PREAD_DEFAULT`]). `--no-mmap` / `--mmap` override it for one run.
     pub prefer_pread: bool,
@@ -245,6 +251,14 @@ impl App {
             error: None,
             status: None,
             dark,
+            text_view: cc
+                .storage
+                .and_then(|s| eframe::get_value::<bool>(s, TEXT_VIEW_KEY))
+                .unwrap_or(true),
+            inline: cc
+                .storage
+                .and_then(|s| eframe::get_value::<bool>(s, INLINE_KEY))
+                .unwrap_or(true),
             prefer_pread: cc
                 .storage
                 .and_then(|s| eframe::get_value::<bool>(s, PREAD_KEY))
@@ -790,6 +804,20 @@ impl App {
                     ));
                 }
                 TreeAction::CollapseSubtree(p) => d.collapse(&p),
+                TreeAction::CopyText => {
+                    let layout = jv_core::nav::lines::Layout {
+                        inline: self.inline,
+                    };
+                    if let Some((t, cut)) = d.text_selection(layout) {
+                        let n = t.len() as u64;
+                        ctx.copy_text(t);
+                        self.flash(if cut {
+                            format!("Copied the first {} of the selection", human_bytes(n))
+                        } else {
+                            format!("Copied to clipboard ({})", human_bytes(n))
+                        });
+                    }
+                }
             }
         }
     }
@@ -1563,7 +1591,30 @@ impl App {
             ui.separator();
             let has_doc = self.doc.is_some();
             if ui
-                .add_enabled(has_doc, egui::Button::new("Expand"))
+                .selectable_label(!self.text_view, "Tree")
+                .on_hover_text("Ctrl+1 — expandable tree")
+                .clicked()
+            {
+                self.text_view = false;
+            }
+            if ui
+                .selectable_label(self.text_view, "Text")
+                .on_hover_text(
+                    "Ctrl+2 — the document as text, like in an editor: fold with the arrows in the margin or Ctrl+Shift+[ / ], go to line with Ctrl+G, select with the mouse or Shift+arrows, copy with Ctrl+C",
+                )
+                .clicked()
+            {
+                self.text_view = true;
+            }
+            if self.text_view {
+                ui.checkbox(&mut self.inline, "Short arrays on one line")
+                    .on_hover_text(
+                        "Arrays and objects of a few plain values (up to 120 bytes) on one line, e.g. [x, y, z]. Off: every value on its own line, like a formatter would print it.",
+                    );
+            }
+            ui.separator();
+            if ui
+                .add_enabled(has_doc && !self.text_view, egui::Button::new("Expand"))
                 .on_hover_text(
                     "Under the selection (or the root), max 10,000 containers / 5 levels",
                 )
@@ -1575,7 +1626,7 @@ impl App {
                 self.flash(format!("{} expanded", count(n as u64, "container")));
             }
             if ui
-                .add_enabled(has_doc, egui::Button::new("Collapse"))
+                .add_enabled(has_doc && !self.text_view, egui::Button::new("Collapse"))
                 .on_hover_text("Collapse all")
                 .clicked()
                 && let Some(d) = &mut self.doc
@@ -1959,6 +2010,12 @@ impl eframe::App for App {
             self.search.open = true;
             self.search.focus = true;
         }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Num1)) {
+            self.text_view = false;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Num2)) {
+            self.text_view = true;
+        }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::J)) && self.doc.is_some() {
             self.toggle_query();
         }
@@ -2132,6 +2189,10 @@ impl eframe::App for App {
                             self.error = Some(e.to_string());
                         }
                     }
+                    Some(d) if self.text_view => {
+                        let layout = jv_core::nav::lines::Layout { inline: self.inline };
+                        actions = d.show_text(ui, &pal, keyboard, layout);
+                    }
                     Some(d) => actions = d.show_tree(ui, &pal, keyboard, editing),
                     None => {
                         ui.centered_and_justified(|ui| {
@@ -2165,6 +2226,8 @@ impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, "dark", &self.dark);
         eframe::set_value(storage, PREAD_KEY, &self.prefer_pread);
+        eframe::set_value(storage, TEXT_VIEW_KEY, &self.text_view);
+        eframe::set_value(storage, INLINE_KEY, &self.inline);
     }
 
     /// The window clear color follows the theme (fixed dark by default).
