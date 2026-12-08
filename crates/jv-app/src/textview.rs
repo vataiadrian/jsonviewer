@@ -74,6 +74,8 @@ pub struct TextState {
     layout: Option<Layout>,
     /// Where the text was drawn last frame (tests aim the pointer with it).
     text_rect: Option<Rect>,
+    /// Horizontal scroll in points (Shift+wheel, or following the cursor).
+    hscroll: f32,
 }
 
 fn color_of(t: Tok, pal: &Palette) -> Color32 {
@@ -749,7 +751,8 @@ fn show(
 
     // Scrolling.
     if resp.hovered() || sb.hovered() {
-        let dy = ui.input(|i| i.smooth_scroll_delta.y);
+        let (dx, dy) = ui.input(|i| (i.smooth_scroll_delta.x, i.smooth_scroll_delta.y));
+        cx.st.hscroll = (cx.st.hscroll - dx).max(0.0);
         if dy != 0.0 {
             let t = cx.st.frac - dy;
             let whole = (t / ROW_H).floor();
@@ -786,6 +789,7 @@ fn show(
             .lines(cx.doc, cx.key, cx.st.top, full_rows as usize + 2, cx.l);
         moved = cx.keys(ui, &vis, full_rows, &mut actions);
     }
+    let key_moved = moved;
     if cx.st.top > max_top {
         cx.st.top = max_top;
         cx.st.frac = 0.0;
@@ -794,9 +798,25 @@ fn show(
     let mut vis = cx
         .st
         .lines(cx.doc, cx.key, cx.st.top, full_rows as usize + 2, cx.l);
+    // Horizontal: keep the cursor's column in view after a key, never past the longest line.
+    if key_moved {
+        let x = cx.st.cursor.col as f32 * cw;
+        if x < cx.st.hscroll {
+            cx.st.hscroll = (x - 4.0 * cw).max(0.0);
+        } else if x > cx.st.hscroll + text_rect.width() - 2.0 * cw {
+            cx.st.hscroll = x - text_rect.width() + 8.0 * cw;
+        }
+    }
+    let widest = vis.iter().map(|v| chars(&v.text.text())).max().unwrap_or(0) as f32 * cw;
+    let max_h = (widest + 2.0 * cw - text_rect.width()).max(0.0);
+    if !key_moved {
+        cx.st.hscroll = cx.st.hscroll.min(max_h);
+    }
+    let hscroll = cx.st.hscroll;
+    let x0 = text_rect.left() - hscroll;
     let pos_at = |p: Pos2, top: u64, frac: f32| -> TextPos {
         let i = ((p.y - text_rect.top() + frac) / ROW_H).floor().max(0.0) as u64;
-        let col = ((p.x - text_rect.left()) / cw).round().max(0.0) as usize;
+        let col = ((p.x - x0) / cw).round().max(0.0) as usize;
         TextPos {
             line: (top + i).min(total.saturating_sub(1)),
             col,
@@ -890,6 +910,7 @@ fn show(
     let sel = cx.st.selection();
     let bracket = cx.matching_bracket(&vis);
     let dim_guide = pal.dim.gamma_multiply(0.35);
+    let text_painter = painter.with_clip_rect(text_rect);
     for (i, v) in vis.iter().enumerate() {
         let y = text_rect.top() + i as f32 * ROW_H - cx.st.frac;
         let vl = cx.st.top + i as u64;
@@ -911,8 +932,8 @@ fn show(
             let to = if vl == b.line { b.col } else { n + 1 };
             if to > from {
                 let r = Rect::from_min_max(
-                    Pos2::new(text_rect.left() + from as f32 * cw, y),
-                    Pos2::new(text_rect.left() + to as f32 * cw, y + ROW_H),
+                    Pos2::new(x0 + from as f32 * cw, y),
+                    Pos2::new(x0 + to as f32 * cw, y + ROW_H),
                 );
                 painter.rect_filled(r.intersect(text_rect), CornerRadius::ZERO, pal.selected);
             }
@@ -938,8 +959,8 @@ fn show(
         }
         // Indent guides.
         for d in 1..=v.text.depth {
-            let x = text_rect.left() + ((d - 1) as f32 * 2.0 + 0.5) * cw;
-            painter.line_segment(
+            let x = x0 + ((d - 1) as f32 * 2.0 + 0.5) * cw;
+            text_painter.line_segment(
                 [Pos2::new(x, y), Pos2::new(x, y + ROW_H)],
                 Stroke::new(1.0, dim_guide),
             );
@@ -956,10 +977,10 @@ fn show(
                     .map(|(_, s)| chars(s))
                     .sum::<usize>();
             let r = Rect::from_min_size(
-                Pos2::new(text_rect.left() + col as f32 * cw, y + 1.0),
+                Pos2::new(x0 + col as f32 * cw, y + 1.0),
                 Vec2::new(cw, ROW_H - 2.0),
             );
-            painter.rect_stroke(
+            text_painter.rect_stroke(
                 r,
                 CornerRadius::same(2),
                 Stroke::new(1.0, pal.dim),
@@ -981,10 +1002,10 @@ fn show(
         // Clip per row: stacked combining marks must not bleed into neighboring rows.
         painter
             .with_clip_rect(text_row.intersect(text_rect))
-            .galley(Pos2::new(text_rect.left(), gy), galley, pal.text);
+            .galley(Pos2::new(x0, gy), galley, pal.text);
         if vl == cur.line {
-            let x = text_rect.left() + cur.col as f32 * cw;
-            painter.line_segment(
+            let x = x0 + cur.col as f32 * cw;
+            text_painter.line_segment(
                 [Pos2::new(x, y + 2.0), Pos2::new(x, y + ROW_H - 2.0)],
                 Stroke::new(1.5, pal.text),
             );
@@ -1311,6 +1332,45 @@ mod tests {
         assert_eq!(h.row_text(7 - h.doc.text.top as usize), "    { … }");
         h.frame(vec![key(Key::CloseBracket, fold)]);
         assert_eq!(h.row_text(8 - h.doc.text.top as usize), "      \"x\": 2,");
+    }
+
+    #[test]
+    fn long_lines_scroll_sideways() {
+        let long = "x".repeat(400);
+        let mut h = Harness::new(&format!("{{\"a\": \"{long}\", \"b\": 1}}"), "wide.json");
+        h.frame(vec![key(Key::ArrowDown, Modifiers::NONE)]);
+        h.frame(vec![key(Key::End, Modifiers::NONE)]);
+        assert!(h.doc.text.hscroll > 0.0);
+        // Clicking keeps working in the scrolled coordinates: the column under the pointer.
+        let p = h.at(1, 10.0);
+        h.click(p);
+        let cw = h
+            .ctx
+            .fonts_mut(|f| f.glyph_width(&FontId::monospace(FONT), 'x'));
+        let x0 = h.doc.text.text_rect.unwrap().left() - h.doc.text.hscroll;
+        assert!(h.doc.text.hscroll > 100.0);
+        assert_eq!(h.doc.text.cursor.col, ((p.x - x0) / cw).round() as usize);
+        h.frame(vec![key(Key::Home, Modifiers::NONE)]);
+        h.frame(vec![key(Key::Home, Modifiers::NONE)]);
+        assert_eq!(h.doc.text.hscroll, 0.0);
+        // Shift+wheel (a horizontal delta) scrolls, but not past the longest line.
+        h.frame(vec![
+            Event::PointerMoved(p),
+            Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: Vec2::new(-1.0e6, 0.0),
+                modifiers: Modifiers::NONE,
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+            },
+        ]);
+        for _ in 0..30 {
+            h.frame(vec![]);
+        }
+        let r = h.doc.text.text_rect.unwrap();
+        let max = (410.0 + 2.0) * cw - r.width(); // `  "a": "x…x",` plus two columns
+        let hs = h.doc.text.hscroll;
+        assert!(hs > 0.0 && hs <= max + 0.5, "{hs} {max}");
     }
 
     #[test]
