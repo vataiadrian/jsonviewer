@@ -14,7 +14,7 @@ use jv_core::edit::guard::{BaseGuard, GuardError};
 use jv_core::edit::inplace::{self, Class, Lock};
 use jv_core::edit::map::RowSplice;
 use jv_core::edit::ops::{BatchOutcome, Op, Outcome, Planned};
-use jv_core::edit::sidecar::{self, Fingerprint, Header, SidecarWriter};
+use jv_core::edit::sidecar::{self, Fingerprint, Header, SessionLock, SidecarWriter};
 use jv_core::index::Skeleton;
 use jv_core::jq::edits;
 use jv_core::nav::NodeRef;
@@ -54,11 +54,15 @@ impl<T> Pending<T> {
 pub struct SidecarConflict {
     pub path: PathBuf,
     pub reason: String,
+    /// Another window edits the file: its sidecar is live, not to be set aside.
+    pub busy: bool,
 }
 
 #[derive(Default)]
 pub struct EditState {
     writer: Option<SidecarWriter>,
+    /// Held with the writer: no other window writes the same file's sidecar meanwhile.
+    session: Option<SessionLock>,
     guard: Option<BaseGuard>,
     /// Fingerprint of the base file at open time (goes into the sidecar header).
     base: Option<Fingerprint>,
@@ -81,9 +85,13 @@ pub struct CommitSummary {
     pub written: usize,
     pub bytes: u64,
     pub ms: f64,
-    /// Spans left in the sidecar: (JSON Path, reason).
+    /// Spans left in the sidecar: (JSON Path, reason). The path is empty past the first
+    /// [`LABELLED`].
     pub remaining: Vec<(String, String)>,
 }
+
+/// How many remaining spans of a commit get a JSON Path (the note shows the first five).
+pub const LABELLED: usize = 16;
 
 /// At open time, BEFORE the `Source` (and the mapping): if the sidecar ends with the intent record
 /// of
@@ -196,6 +204,19 @@ impl OpenDoc {
         let Some(path) = sidecar::find(&self.path, &quick) else {
             return;
         };
+        // Another window holds the session: its sidecar is live — neither replayed nor resumed
+        // here (two writers would interleave their records).
+        let session = match SessionLock::acquire(&quick) {
+            Ok(l) => l,
+            Err(e) => {
+                self.edit.conflict = Some(SidecarConflict {
+                    path,
+                    reason: format!("{e} — close it there, then reopen the file here"),
+                    busy: true,
+                });
+                return;
+            }
+        };
         let Ok(fp) = self.fingerprint() else { return };
         let loaded = match sidecar::read(&path) {
             Ok(Some(l)) => l,
@@ -203,6 +224,7 @@ impl OpenDoc {
                 self.edit.conflict = Some(SidecarConflict {
                     path,
                     reason: "the sidecar header is corrupt or in an unknown format".into(),
+                    busy: false,
                 });
                 return;
             }
@@ -210,39 +232,114 @@ impl OpenDoc {
                 self.edit.conflict = Some(SidecarConflict {
                     path,
                     reason: format!("the sidecar cannot be read: {e}"),
+                    busy: false,
                 });
                 return;
             }
         };
-        if loaded.header.base != fp || loaded.header.format != self.cfg.format {
+        // A touch (or a failed save that rewrote nothing) moves only the mtime: the content
+        // hash recorded in the header tells such a file apart from a really changed one.
+        let same = File::open(&self.path)
+            .map(|f| sidecar::base_matches(&loaded.header, &f, &fp))
+            .unwrap_or(false);
+        if !same || loaded.header.format != self.cfg.format {
             self.edit.conflict = Some(SidecarConflict {
                 path,
                 reason: "the .json has changed since the sidecar was created — the modifications \
                          cannot be applied to it safely"
                     .into(),
+                busy: false,
+            });
+            return;
+        }
+        // Cut exactly at a record boundary: what is left would replay as a shorter, valid
+        // history — the later modifications would vanish without a trace.
+        if loaded.missing > 0 {
+            self.edit.conflict = Some(SidecarConflict {
+                path,
+                reason: incomplete(&loaded),
+                busy: false,
             });
             return;
         }
         let (n, err) = sidecar::replay(&mut self.src.map, &loaded.records);
         let torn = loaded.torn || err.is_some();
         if self.src.map.pending() == 0 {
+            // Only a journal that held a transaction can have had all its edits undone. One
+            // without (nothing, or add-buffer bytes only) was cut short or never got its first
+            // transaction: kept either way.
+            if torn || !sidecar::has_history(&loaded.records) {
+                // Nothing could be restored from a damaged journal: it is kept (to be set aside
+                // or inspected), never deleted unread.
+                self.src.map.reset();
+                self.edit.conflict = Some(SidecarConflict {
+                    path,
+                    reason: if torn {
+                        "the sidecar is damaged — none of its modifications could be restored"
+                    } else {
+                        "the sidecar holds no modifications at all — it may have been cut short"
+                    }
+                    .into(),
+                    busy: false,
+                });
+                return;
+            }
             // Everything undone: nothing to keep.
             let _ = std::fs::remove_file(&path);
             return;
         }
         let add_logged = self.src.map.add.len() as u64;
-        self.edit.header = Some(loaded.header.clone());
-        match SidecarWriter::resume(&path, sidecar::end_of(&loaded, n), add_logged) {
-            Ok(w) => self.edit.writer = Some(w),
+        let valid_end = sidecar::end_of(&loaded, n);
+        if torn {
+            // Resuming cuts the damaged tail off: keep a copy of the journal as it was, so the
+            // bytes past the cut can still be inspected or recovered.
+            let note = match back_up(&path) {
+                Ok(bak) => format!(
+                    "The sidecar's tail was damaged and has been cut off; the original journal \
+                     is kept as {}",
+                    bak.display()
+                ),
+                Err(e) => format!(
+                    "The sidecar's tail was damaged and has been cut off (no backup could be \
+                     made: {e})"
+                ),
+            };
+            self.edit.recovered = Some(match self.edit.recovered.take() {
+                Some(prev) => format!("{prev}\n{note}"),
+                None => note,
+            });
+        }
+        let mut header = loaded.header.clone();
+        match SidecarWriter::resume(&path, valid_end, add_logged) {
+            Ok(mut w) => {
+                if header.base != fp {
+                    // Same content, new mtime: re-anchor the journal to the file as it is now.
+                    header.seq += 1;
+                    header.base = fp.clone();
+                    if let Err(e) = w.update_header(&header) {
+                        self.src.map.reset();
+                        self.edit.conflict = Some(SidecarConflict {
+                            path,
+                            reason: format!("the sidecar cannot be written: {e}"),
+                            busy: false,
+                        });
+                        return;
+                    }
+                }
+                self.edit.header = Some(header);
+                self.edit.writer = Some(w);
+            }
             Err(e) => {
                 self.src.map.reset();
                 self.edit.conflict = Some(SidecarConflict {
                     path,
                     reason: format!("the sidecar cannot be written: {e}"),
+                    busy: false,
                 });
                 return;
             }
         }
+        self.edit.session = Some(session);
         self.acquire_guard();
         self.edit.loaded = Some((self.src.map.pending(), torn));
         self.after_edit(&[]);
@@ -256,15 +353,30 @@ impl OpenDoc {
         let fp = self
             .fingerprint()
             .map_err(|e| format!("the base file cannot be read: {e}"))?;
+        let session = SessionLock::acquire(&fp).map_err(|e| {
+            format!("{e} — the modifications would overwrite each other; close it there first")
+        })?;
         let header = Header {
             seq: 1,
             flags: 0,
             format: self.cfg.format,
             base: fp,
+            content: File::open(&self.path)
+                .ok()
+                .and_then(|f| sidecar::content_crc(&f)),
+            records: None,
         };
-        let w = sidecar::create_for(&self.path, &header)
-            .map_err(|e| format!("the sidecar cannot be created: {e}"))?;
+        let w = sidecar::create_for(&self.path, &header).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                "a sidecar was created for this file since it was opened (another jsonviewer \
+                 window?) — reopen the file to load its modifications"
+                    .to_owned()
+            } else {
+                format!("the sidecar cannot be created: {e}")
+            }
+        })?;
         self.edit.writer = Some(w);
+        self.edit.session = Some(session);
         self.edit.header = Some(header);
         self.acquire_guard();
         Ok(())
@@ -275,6 +387,7 @@ impl OpenDoc {
         if let Some(w) = self.edit.writer.take() {
             let _ = w.delete();
         }
+        self.edit.session = None;
         self.edit.header = None;
         self.edit.guard = None;
         self.edit.guard_error = None;
@@ -516,10 +629,12 @@ impl OpenDoc {
     /// On a conflict, sets the inapplicable sidecar aside as `.jvedit.bak`.
     pub fn discard_sidecar(&mut self) -> Result<(), String> {
         if let Some(c) = self.edit.conflict.take() {
-            let mut bak = c.path.as_os_str().to_owned();
-            bak.push(".bak");
-            std::fs::rename(&c.path, &bak).map_err(|e| e.to_string())?;
-            return Ok(());
+            if c.busy {
+                let e = format!("{} is in use by another window", c.path.display());
+                self.edit.conflict = Some(c);
+                return Err(e);
+            }
+            return set_aside(&c.path).map(|_| ());
         }
         self.close_session();
         self.src.map.reset();
@@ -557,13 +672,16 @@ impl OpenDoc {
             return Err(b.into());
         }
         let header = self.edit.header.clone().ok_or("no active sidecar")?;
-        // Human-readable locations of the remaining spans (in pre-commit coordinates).
+        // Human-readable locations of the first remaining spans (in pre-commit coordinates). Only
+        // a few are shown, and each costs a walk from the root: thousands of them froze the UI
+        // for minutes on a big file (QA).
         let plan = inplace::plan(&self.src, self.cfg.format);
         let doc = self.doc();
-        let labels: Vec<(u64, String)> = plan
+        let labels: std::collections::HashMap<u64, String> = plan
             .spans
             .iter()
             .filter(|s| matches!(s.class, Class::Remains(_)))
+            .take(LABELLED)
             .map(|s| {
                 let at = doc.locate(s.ls);
                 let path = if at.is_empty() {
@@ -603,6 +721,7 @@ impl OpenDoc {
             .and_then(|w| sidecar::read(w.path()).ok().flatten())
             .map(|l| l.header);
         if !rep.pending_left {
+            self.edit.session = None;
             self.edit.guard = None;
             self.edit.guard_error = None;
             self.edit.loaded = None;
@@ -615,13 +734,7 @@ impl OpenDoc {
             remaining: rep
                 .remaining
                 .iter()
-                .map(|(ls, why)| {
-                    let path = labels
-                        .iter()
-                        .find(|(l, _)| l == ls)
-                        .map_or_else(|| "$".to_owned(), |(_, p)| p.clone());
-                    (path, why.clone())
-                })
+                .map(|(ls, why)| (labels.get(ls).cloned().unwrap_or_default(), why.clone()))
                 .collect(),
         })
     }
@@ -636,6 +749,59 @@ impl OpenDoc {
         }
         None
     }
+}
+
+/// Renames a sidecar to `.jvedit.bak`, or to `.jvedit.N.bak` if that exists already (an earlier
+/// set-aside copy is never overwritten). Returns the new path.
+fn set_aside(path: &Path) -> Result<PathBuf, String> {
+    let bak = free_bak(path)?;
+    std::fs::rename(path, &bak)
+        .map(|()| bak)
+        .map_err(|e| e.to_string())
+}
+
+/// Copies the sidecar to a free `.bak` name beside it (the original stays in place).
+fn back_up(path: &Path) -> Result<PathBuf, String> {
+    let bak = free_bak(path)?;
+    std::fs::copy(path, &bak)
+        .map(|_| bak)
+        .map_err(|e| e.to_string())
+}
+
+/// Why a sidecar missing records at its end is not applied.
+fn incomplete(l: &sidecar::Loaded) -> String {
+    let tail = "(it may have been cut short); applying the rest would silently drop the later \
+                modifications";
+    if l.torn {
+        // The count comes from the newest header still intact — after a cut into the header
+        // area that is the older slot, written before the last records: a lower bound only.
+        return format!(
+            "the sidecar is damaged — at least {} of its records cannot be read {tail}",
+            l.missing
+        );
+    }
+    let all = l.records.len() as u64 + l.missing;
+    format!(
+        "the sidecar is incomplete — {} of its {all} records are missing {tail}",
+        l.missing
+    )
+}
+
+/// The first `.bak` / `.N.bak` name beside `path` that does not exist yet.
+fn free_bak(path: &Path) -> Result<PathBuf, String> {
+    for n in 0..1000u32 {
+        let mut bak = path.as_os_str().to_owned();
+        if n == 0 {
+            bak.push(".bak");
+        } else {
+            bak.push(format!(".{n}.bak"));
+        }
+        let bak = PathBuf::from(bak);
+        if !bak.exists() {
+            return Ok(bak);
+        }
+    }
+    Err("no free .bak name beside the sidecar".into())
 }
 
 /// Streams to a pipe. The reader closing early (`--export - | head -3`) is the reader's choice,
@@ -670,14 +836,41 @@ pub fn export_cli(file: &std::path::Path, out: &std::ffi::OsStr) -> Result<u64, 
         let l = sidecar::read(&path)
             .map_err(|e| e.to_string())?
             .ok_or("the sidecar header is corrupt")?;
-        if l.header.base != fp {
+        let same = File::open(file)
+            .map(|f| sidecar::base_matches(&l.header, &f, &fp))
+            .unwrap_or(false);
+        if !same {
             return Err(format!(
                 "the .json has changed since the sidecar ({}) — cannot be applied",
                 path.display()
             ));
         }
+        if l.missing > 0 {
+            return Err(format!("{} — {}", path.display(), incomplete(&l)));
+        }
         if let (_, Some(e)) = sidecar::replay(&mut src.map, &l.records) {
             return Err(format!("the sidecar cannot be replayed: {e}"));
+        }
+        if src.map.pending() == 0 && (l.torn || !sidecar::has_history(&l.records)) {
+            // Nothing of it would reach the export: writing the plain file with exit 0 would
+            // pass for a successful export of the edits.
+            return Err(format!(
+                "the sidecar ({}) is {} — none of its modifications can be read",
+                path.display(),
+                if l.torn {
+                    "damaged"
+                } else {
+                    "without a single modification (it may have been cut short)"
+                }
+            ));
+        }
+        if l.torn {
+            eprintln!(
+                "warning: the sidecar ({}) is damaged after byte {} — the modifications logged \
+                 after that point are not in the export",
+                path.display(),
+                l.valid_end
+            );
         }
     }
     let reader = src.reader(file).map_err(|e| e.to_string())?;
@@ -687,8 +880,8 @@ pub fn export_cli(file: &std::path::Path, out: &std::ffi::OsStr) -> Result<u64, 
         pipe_out(reader, &mut lock)
     } else {
         let target = std::path::Path::new(out);
-        if std::fs::canonicalize(target).ok() == std::fs::canonicalize(file).ok() {
-            return Err("you cannot export onto the original file".into());
+        if let Some(why) = jv_core::edit::target::export_refusal(file, target) {
+            return Err(why);
         }
         let cancel = std::sync::atomic::AtomicBool::new(false);
         jv_core::edit::reader::export(reader, target, &cancel, |_| {}).map_err(|e| e.to_string())
@@ -1252,6 +1445,55 @@ mod e2_tests {
         let _ = std::fs::remove_file(&p);
     }
 
+    /// QA 10: the journal of an interrupted shift was deleted by hand. Resuming used to "restore"
+    /// the step from a freshly created empty journal (short read, forever). Now the resume says
+    /// the journal is missing, the dialog offers to redo the step from the file, and the shift
+    /// completes: everything outside the interrupted step is the logical document.
+    #[test]
+    fn a_deleted_journal_does_not_loop_the_resume() {
+        use crate::finalize::{ShiftOffer, spawn};
+        use jv_core::edit::shift::{self, CHUNK, ShiftPlan};
+        let p = dir().join("shift-lost.json");
+        let original = minified(2000);
+        std::fs::write(&p, &original).unwrap();
+        let _ = std::fs::remove_file(sidecar::beside(&p));
+        let mut d = open(&p, Mode::Mmap);
+        d.commit(&Op::Replace {
+            path: vec![0, 1, 1500, 0],
+            value: "\"egy-jóval-hosszabb-cím@pelda.hu\"".into(),
+        })
+        .unwrap();
+        d.commit_in_place().unwrap();
+        let side = d.edit.sidecar_path().unwrap().to_path_buf();
+        let plan = ShiftPlan::new(&d.src, CHUNK).unwrap();
+        let add = d.src.map.add.clone();
+        let want = d.src.read_range(0, d.src.len()).into_owned();
+        drop(d);
+        let done = std::sync::atomic::AtomicU64::new(0);
+        assert!(shift::run(&p, &side, &plan, &add, None, &done, Some(0)).is_err());
+        std::fs::remove_file(shift::journal_path(&p)).unwrap();
+        let r = shift::pending(&p).expect("interrupted shift");
+        let step = r.last.expect("a journaled step");
+        assert!(step.slot.is_some() && r.journal_lost(&p));
+        let e = shift::run(&p, &side, &plan, &add, Some(r.last), &done, None).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
+        assert!(
+            !shift::journal_path(&p).exists(),
+            "no empty journal is left behind"
+        );
+        let o = ShiftOffer::resuming(p.clone(), r);
+        assert!(o.journal_lost);
+        let job = spawn(o, None, eframe::egui::Context::default()).unwrap();
+        wait(&job).unwrap();
+        assert!(shift::pending(&p).is_none());
+        let disk = std::fs::read(&p).unwrap();
+        assert_eq!(disk.len(), want.len());
+        let (t0, t1) = (step.t0 as usize, step.t1 as usize);
+        assert_eq!(disk[..t0], want[..t0]);
+        assert_eq!(disk[t1..], want[t1..]);
+        let _ = std::fs::remove_file(&p);
+    }
+
     /// Uninterrupted run: the background thread finishes, the sidecar is deleted.
     #[test]
     fn tail_shift_runs_in_background_to_completion() {
@@ -1363,6 +1605,75 @@ mod e2_tests {
 
     /// Where the time of a big mutation's planning goes (`cargo test --release -p jv-app
     /// measure_mutation_planning -- --ignored --nocapture`): 9,000 edits spread over a
+    /// QA 9: only the first remaining spans of a commit get a JSON Path (each is a walk from the
+    /// root; 9,000 of them froze the UI for minutes on a 216 MiB file).
+    #[test]
+    fn only_the_shown_remaining_spans_are_labelled() {
+        let p = dir().join("labels.json");
+        std::fs::write(&p, minified(2000)).unwrap();
+        let _ = std::fs::remove_file(sidecar::beside(&p));
+        let mut d = open(&p, Mode::Pread);
+        let ops: Vec<Op> = (0..40u64)
+            .map(|k| Op::Replace {
+                path: vec![0, 1, k * 50, 0],
+                value: "\"a-much-longer-address@pelda.hu\"".into(),
+            })
+            .collect();
+        d.commit_batch(&ops, "m").unwrap();
+        let s = d.commit_in_place().unwrap();
+        assert_eq!(s.remaining.len(), 40);
+        for (k, (path, _)) in s.remaining.iter().enumerate() {
+            if k < LABELLED {
+                assert_eq!(*path, format!("$.users[{}].email", k * 50));
+            } else {
+                assert!(path.is_empty());
+            }
+        }
+        drop(d);
+        let _ = std::fs::remove_file(sidecar::beside(&p));
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// QA 9: 9,000 lengthening edits spread over a big file, then Commit to .json: how long the
+    /// UI thread is busy before the tail-shift offer (`commit_in_place` stops at the offer).
+    #[test]
+    #[ignore = "measurement"]
+    fn measure_commit_of_many_lengthening_edits() {
+        let p = dir().join("commitmeasure.json");
+        let n = 300_000usize;
+        std::fs::write(&p, minified(n)).unwrap();
+        let _ = std::fs::remove_file(sidecar::beside(&p));
+        let mut d = open(&p, Mode::Mmap);
+        let ops: Vec<Op> = (0..n)
+            .step_by(n / 9000)
+            .take(9000)
+            .map(|i| Op::Replace {
+                path: vec![0, 1, i as u64, 0],
+                value: format!("\"u{i}@x.hu EXTRA EXTRA EXTRA\""),
+            })
+            .collect();
+        let t = Instant::now();
+        d.commit_batch(&ops, "m").unwrap();
+        println!("batch: {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
+        let t = Instant::now();
+        let s = d.commit_in_place();
+        println!(
+            "commit_in_place: {:.1} ms ({:?} remaining)",
+            t.elapsed().as_secs_f64() * 1000.0,
+            s.map(|s| s.remaining.len())
+        );
+        let t = Instant::now();
+        let plan = jv_core::edit::shift::ShiftPlan::new(&d.src, jv_core::edit::shift::CHUNK);
+        println!(
+            "shift plan: {:.1} ms ({})",
+            t.elapsed().as_secs_f64() * 1000.0,
+            plan.is_ok()
+        );
+        drop(d);
+        let _ = std::fs::remove_file(sidecar::beside(&p));
+        let _ = std::fs::remove_file(&p);
+    }
+
     /// 300,000-element array, every phase of `plan_mutation_preview` timed on its own.
     #[test]
     #[ignore = "measurement"]
@@ -1552,6 +1863,292 @@ mod e2_tests {
             original.as_bytes()
         );
         drop(d);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    fn replace(path: &[u64], value: &str) -> Op {
+        Op::Replace {
+            path: path.to_vec(),
+            value: value.into(),
+        }
+    }
+
+    /// QA 1: the open file is `<target>.tmp`. The export's scratch file must not be the open
+    /// file: it was truncated, the export failed and the cleanup deleted the source.
+    #[test]
+    fn export_never_truncates_a_source_named_like_its_scratch_file() {
+        let src = dir().join("qa1.json.tmp");
+        let target = dir().join("qa1.json");
+        let _ = std::fs::remove_file(&target);
+        std::fs::write(&src, b"[1,2,3]").unwrap();
+        assert_eq!(export_cli(&src, target.as_os_str()), Ok(7));
+        assert_eq!(std::fs::read(&src).unwrap(), b"[1,2,3]");
+        assert_eq!(std::fs::read(&target).unwrap(), b"[1,2,3]");
+        assert!(!dir().join("qa1.json.1.tmp").exists());
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&target);
+    }
+
+    /// QA 3: an export onto the sidecar (or any of jsonviewer's own files) is refused, and so is
+    /// one onto another name of the source (a hard link).
+    #[test]
+    fn export_refuses_jsonviewers_own_files_and_the_source() {
+        let p = dir().join("qa3.json");
+        std::fs::write(&p, users(10)).unwrap();
+        let side = sidecar::beside(&p);
+        let _ = std::fs::remove_file(&side);
+        let mut d = open(&p, Mode::Pread);
+        d.commit(&replace(&[0, 0, 0], "2")).unwrap();
+        drop(d);
+        let before = std::fs::read(&side).unwrap();
+        for name in [
+            "qa3.json.jvedit",
+            "qa3.json.jvshift",
+            "qa3.json.jvnew",
+            "x.jvedit.bak",
+        ] {
+            let r = export_cli(&p, dir().join(name).as_os_str());
+            assert!(
+                r.as_ref().is_err_and(|e| e.contains("own files")),
+                "{name}: {r:?}"
+            );
+        }
+        assert_eq!(std::fs::read(&side).unwrap(), before);
+        let link = dir().join("qa3-link.json");
+        let _ = std::fs::remove_file(&link);
+        std::fs::hard_link(&p, &link).unwrap();
+        assert!(export_cli(&p, link.as_os_str()).is_err());
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_file(&side);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// QA 2: the same file in two windows. The second one neither recreates nor appends to the
+    /// first one's sidecar; after the first closes, the second must reopen to see its edits.
+    #[test]
+    fn a_second_window_never_overwrites_the_first_ones_sidecar() {
+        let p = dir().join("qa2.json");
+        std::fs::write(&p, users(10)).unwrap();
+        let side = sidecar::beside(&p);
+        let _ = std::fs::remove_file(&side);
+        let mut a = open(&p, Mode::Pread);
+        let mut b = open(&p, Mode::Pread);
+        a.commit(&replace(&[0, 0, 0], "11")).unwrap();
+        let err = b.commit(&replace(&[0, 0, 0], "22")).unwrap_err();
+        assert!(err.contains("another jsonviewer window"), "{err}");
+        assert_eq!(text_at(&b, &[0, 0, 0]), "1"); // rolled back
+        // A third window sees the live sidecar as busy and leaves it alone.
+        let mut c = open(&p, Mode::Pread);
+        assert!(c.edit.conflict.as_ref().is_some_and(|c| c.busy));
+        assert!(c.discard_sidecar().is_err());
+        assert!(side.is_file());
+        drop(c);
+        // The first window closes with its edit pending: the sidecar stays, and the second
+        // window (opened before it existed) must not replace it.
+        drop(a);
+        let err = b.commit(&replace(&[0, 0, 0], "22")).unwrap_err();
+        assert!(err.contains("reopen the file"), "{err}");
+        drop(b);
+        let d = open(&p, Mode::Pread);
+        assert_eq!(text_at(&d, &[0, 0, 0]), "11");
+        assert!(d.edit.conflict.is_none());
+        drop(d);
+        let _ = std::fs::remove_file(&side);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// QA 7: a damaged first record used to leave nothing pending, and the sidecar was deleted
+    /// unread. It is kept now and reported; the CLI refuses to export without it.
+    #[test]
+    fn a_damaged_first_record_keeps_the_sidecar() {
+        let p = dir().join("qa7.json");
+        std::fs::write(&p, users(10)).unwrap();
+        let side = sidecar::beside(&p);
+        let _ = std::fs::remove_file(&side);
+        let mut d = open(&p, Mode::Pread);
+        d.commit(&replace(&[0, 0, 0], "77")).unwrap();
+        drop(d);
+        let mut bytes = std::fs::read(&side).unwrap();
+        let at = 8192 + 8; // first record's payload (records start after the two header slots)
+        assert!(bytes.len() > at);
+        bytes[at] ^= 0x40;
+        std::fs::write(&side, &bytes).unwrap();
+        let mut d = open(&p, Mode::Pread);
+        let c = d.edit.conflict.clone().unwrap();
+        assert!(!c.busy && c.reason.contains("damaged"), "{}", c.reason);
+        assert!(side.is_file());
+        assert!(export_cli(&p, std::ffi::OsStr::new("-")).is_err());
+        // Set aside twice: the earlier copy is not overwritten.
+        d.discard_sidecar().unwrap();
+        std::fs::write(&side, &bytes).unwrap();
+        drop(d);
+        let mut d = open(&p, Mode::Pread);
+        d.discard_sidecar().unwrap();
+        let mut bak = side.as_os_str().to_owned();
+        bak.push(".bak");
+        let mut bak1 = side.as_os_str().to_owned();
+        bak1.push(".1.bak");
+        assert!(PathBuf::from(&bak).is_file() && PathBuf::from(&bak1).is_file());
+        drop(d);
+        let _ = std::fs::remove_file(&bak);
+        let _ = std::fs::remove_file(&bak1);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// One pending edit on a fresh file; returns the base file and its sidecar.
+    fn pending_edit(name: &str) -> (PathBuf, PathBuf) {
+        let p = dir().join(name);
+        std::fs::write(&p, users(10)).unwrap();
+        let side = sidecar::beside(&p);
+        let _ = std::fs::remove_file(&side);
+        let mut d = open(&p, Mode::Pread);
+        d.commit(&replace(&[0, 0, 0], "77")).unwrap();
+        drop(d);
+        assert!(side.is_file());
+        (p, side)
+    }
+
+    fn bak_of(side: &Path) -> PathBuf {
+        let mut b = side.as_os_str().to_owned();
+        b.push(".bak");
+        PathBuf::from(b)
+    }
+
+    /// QA round 2, 1: a sidecar cut short (an interrupted copy) lost its records with no torn
+    /// tail to show for it, and was deleted as "everything undone". It is kept and reported now.
+    #[test]
+    fn a_truncated_sidecar_is_kept() {
+        let (p, side) = pending_edit("trunc.json");
+        let bytes = std::fs::read(&side).unwrap();
+        // Inside the header slots; exactly at their end (both headers intact, no record); in the
+        // middle of the first record (a valid Add record, the Txn cut — QA round 3).
+        assert!(bytes.len() > 8300, "{}", bytes.len());
+        for len in [5000, 8192, 8192 + 20, 8300] {
+            std::fs::write(&side, &bytes[..len]).unwrap();
+            let d = open(&p, Mode::Pread);
+            let c = d.edit.conflict.clone().expect("conflict");
+            assert!(
+                c.reason.contains("damaged") || c.reason.contains("cut short"),
+                "{len}: {}",
+                c.reason
+            );
+            drop(d);
+            assert_eq!(std::fs::read(&side).unwrap().len(), len, "kept untouched");
+            assert!(export_cli(&p, std::ffi::OsStr::new("-")).is_err());
+        }
+        let _ = std::fs::remove_file(&side);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// QA round 4: cut exactly at a record boundary — after the first record (an Add, no
+    /// transaction yet) or after a later transaction — the journal reads as a shorter valid
+    /// history. Neither is deleted nor partially applied: a conflict in the GUI, an error in the
+    /// CLI; the whole journal still loads.
+    #[test]
+    fn a_sidecar_cut_at_a_record_boundary_is_kept() {
+        let p = dir().join("bound.json");
+        std::fs::write(&p, users(10)).unwrap();
+        let side = sidecar::beside(&p);
+        let _ = std::fs::remove_file(&side);
+        let mut d = open(&p, Mode::Pread);
+        for v in ["77", "78", "79"] {
+            d.commit(&replace(&[0, 0, 0], v)).unwrap();
+        }
+        drop(d);
+        let bytes = std::fs::read(&side).unwrap();
+        let ends = sidecar::read(&side).unwrap().unwrap().ends;
+        assert!(ends.len() >= 4, "{ends:?}");
+        for &end in &ends[..ends.len() - 1] {
+            let end = end as usize;
+            std::fs::write(&side, &bytes[..end]).unwrap();
+            let d = open(&p, Mode::Pread);
+            let c = d.edit.conflict.clone().expect("conflict");
+            assert!(c.reason.contains("incomplete"), "{end}: {}", c.reason);
+            assert_eq!(d.src.map.pending(), 0);
+            drop(d);
+            assert_eq!(std::fs::read(&side).unwrap().len(), end, "kept untouched");
+            let e = export_cli(&p, std::ffi::OsStr::new("-")).unwrap_err();
+            assert!(e.contains("incomplete"), "{e}");
+        }
+        // Cut inside the second header slot: the older slot's count is all that is left — the
+        // message must not present it as the total (QA round 5: "4 of its 4" for 6 records).
+        std::fs::write(&side, &bytes[..6000]).unwrap();
+        let d = open(&p, Mode::Pread);
+        let c = d.edit.conflict.clone().expect("conflict");
+        assert!(
+            c.reason.contains("at least") && !c.reason.contains("of its 4 records"),
+            "{}",
+            c.reason
+        );
+        drop(d);
+        let e = export_cli(&p, std::ffi::OsStr::new("-")).unwrap_err();
+        assert!(e.contains("at least"), "{e}");
+        std::fs::write(&side, &bytes).unwrap();
+        let d = open(&p, Mode::Pread);
+        assert!(d.edit.conflict.is_none());
+        assert_eq!(d.edit.loaded, Some((3, false)));
+        drop(d);
+        let _ = std::fs::remove_file(&side);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// QA round 2, 2: a new mtime alone (touch, backup tools, a failed save) no longer strands
+    /// the pending edits: the content hash in the header proves the file is the same.
+    #[test]
+    fn a_touched_file_keeps_its_pending_edits() {
+        let (p, side) = pending_edit("touch.json");
+        let later = std::time::SystemTime::now() + Duration::from_secs(3600);
+        let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+        f.set_modified(later).unwrap();
+        drop(f);
+        let d = open(&p, Mode::Pread);
+        assert!(
+            d.edit.conflict.is_none(),
+            "{:?}",
+            d.edit.conflict.as_ref().map(|c| &c.reason)
+        );
+        assert_eq!(d.src.map.pending(), 1);
+        drop(d);
+        // The header was re-anchored: a second open matches on the fingerprint alone.
+        let l = sidecar::read(&side).unwrap().unwrap();
+        let fp = Fingerprint::of(&File::open(&p).unwrap()).unwrap();
+        assert!(l.header.base == fp);
+        assert!(export_cli(&p, std::ffi::OsStr::new("-")).is_ok());
+        // The same size and a new mtime, but a different byte: still a conflict.
+        let mut s = std::fs::read(&p).unwrap();
+        let at = s.len() - 10;
+        s[at] = if s[at] == b'1' { b'2' } else { b'1' };
+        std::fs::write(&p, &s).unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+        f.set_modified(later + Duration::from_secs(60)).unwrap();
+        drop(f);
+        let d = open(&p, Mode::Pread);
+        assert!(d.edit.conflict.is_some());
+        drop(d);
+        assert!(export_cli(&p, std::ffi::OsStr::new("-")).is_err());
+        let _ = std::fs::remove_file(&side);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// QA round 2, minor: a damaged tail is cut off on resume — the journal as it was is copied
+    /// to a `.bak` first, and the open reports it in a note that stays.
+    #[test]
+    fn a_torn_tail_is_backed_up_before_the_cut() {
+        let (p, side) = pending_edit("tail.json");
+        let _ = std::fs::remove_file(bak_of(&side));
+        let mut bytes = std::fs::read(&side).unwrap();
+        bytes.extend_from_slice(b"garbage appended by something else");
+        std::fs::write(&side, &bytes).unwrap();
+        let d = open(&p, Mode::Pread);
+        assert!(d.edit.conflict.is_none());
+        assert_eq!(d.edit.loaded, Some((1, true)));
+        let note = d.edit.recovered.clone().unwrap_or_default();
+        assert!(note.contains(".bak"), "{note}");
+        drop(d);
+        assert_eq!(std::fs::read(bak_of(&side)).unwrap(), bytes);
+        assert!(std::fs::read(&side).unwrap().len() < bytes.len());
+        let _ = std::fs::remove_file(bak_of(&side));
+        let _ = std::fs::remove_file(&side);
         let _ = std::fs::remove_file(&p);
     }
 }

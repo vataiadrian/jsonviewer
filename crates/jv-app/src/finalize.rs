@@ -29,6 +29,9 @@ pub struct ShiftOffer {
     pub free: Option<u64>,
     /// `Some`: resumption (with the last journaled step).
     pub resume: Option<Option<Step>>,
+    /// Resuming, the interrupted step's journal copy is gone: Continue redoes it from the file
+    /// as it is (that range may be damaged) — the dialog says so.
+    pub journal_lost: bool,
     /// How many spans require it (for a new offer).
     pub spans: usize,
 }
@@ -49,13 +52,23 @@ impl ShiftOffer {
             est,
             free,
             resume: None,
+            journal_lost: false,
             spans,
         }
     }
 
     pub fn resuming(path: PathBuf, r: Resume) -> Self {
+        let lost = r.journal_lost(&path);
+        let last = if lost {
+            // Only reachable through the dialog that explains it: the step is redone from the
+            // file (no slot), the shift completes.
+            r.last.map(|s| Step { slot: None, ..s })
+        } else {
+            r.last
+        };
         let mut o = Self::new(path, r.sidecar, r.plan, r.add, 0);
-        o.resume = Some(r.last);
+        o.resume = Some(last);
+        o.journal_lost = lost;
         o
     }
 
@@ -135,7 +148,26 @@ pub fn show_offer(ctx: &egui::Context, o: &ShiftOffer) -> OfferChoice {
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
             let warn = ui.visuals().warn_fg_color;
-            if resume {
+            if o.journal_lost {
+                let (t0, t1) = o
+                    .resume
+                    .flatten()
+                    .map_or((0, 0), |s| (s.t0, s.t1));
+                ui.colored_label(
+                    ui.visuals().error_fg_color,
+                    format!(
+                        "The tail shift of {} was interrupted earlier, and its journal ({}) has \
+                         been deleted since. The original bytes of the interrupted step cannot be \
+                         restored: Continue completes the shift and redoes that step from the file \
+                         as it is now, so bytes {}–{} may be damaged; the rest of the file comes out \
+                         intact. If you have a backup of the file, restoring it is the safer choice.",
+                        o.path.display(),
+                        shift::journal_path(&o.path).display(),
+                        crate::util::group(t0),
+                        crate::util::group(t1)
+                    ),
+                );
+            } else if resume {
                 ui.label(format!(
                     "The tail shift of {} was interrupted earlier (power loss, exit or error). The \
                      file's contents are now INCONSISTENT: it cannot be opened until the operation \
@@ -266,7 +298,12 @@ pub fn show_offer(ctx: &egui::Context, o: &ShiftOffer) -> OfferChoice {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if resume {
-                    if ui.button(RichText::new("Continue").strong()).clicked() {
+                    let label = if o.journal_lost {
+                        "Continue without the journal"
+                    } else {
+                        "Continue"
+                    };
+                    if ui.button(RichText::new(label).strong()).clicked() {
                         choice = OfferChoice::Start;
                     }
                     if ui

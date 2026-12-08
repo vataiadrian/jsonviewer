@@ -49,13 +49,16 @@ fn strings_and_escapes() {
         bs(r#""éA/~n~t~"~~""#)
     );
     assert_eq!(roundtrip(&bs(r#""~ud83d~ude00""#)), "\"\u{1F600}\"");
-    assert_eq!(roundtrip(&bs(r#""~ud800x""#)), "\"\u{FFFD}x\"");
-    assert_eq!(roundtrip(&bs(r#""~udc00""#)), "\"\u{FFFD}\"");
+    // Lone surrogates survive (WTF-8 inside, escaped on the way out).
+    assert_eq!(roundtrip(&bs(r#""~ud800x""#)), bs(r#""~ud800x""#));
+    assert_eq!(roundtrip(&bs(r#""~udc00""#)), bs(r#""~udc00""#));
     assert_eq!(
         roundtrip(&bs(r#""~ud800~u0041""#)),
-        "\"\u{FFFD}A\"",
+        bs(r#""~ud800A""#),
         "a high surrogate followed by a non-surrogate escape"
     );
+    assert_eq!(roundtrip(&bs(r#""~udbff~ud800""#)), bs(r#""~udbff~ud800""#));
+    assert_eq!(roundtrip("[-0, -0.0, 0]"), "[-0,-0.0,0]");
     assert_eq!(roundtrip("\"a\u{7f}b\""), bs(r#""a~u007fb""#));
     assert_eq!(roundtrip(&bs(r#""~u0001""#)), bs(r#""~u0001""#));
 }
@@ -310,6 +313,14 @@ fn syntax_errors_point_at_the_problem() {
     assert!(e.starts_with("expected"), "{e}");
     let e = Program::compile("foo(1)").err().unwrap();
     assert!(e.contains("undefined filter `foo/1` at byte 0"), "{e}");
+    // QA: a name used three times was reported three times.
+    let e = Program::compile("foo | foo | foo | bar").err().unwrap();
+    assert_eq!(e.lines().count(), 2, "{e}");
+    assert!(
+        e.contains("`foo/0` at byte 0, near `foo` (and 2 more uses)"),
+        "{e}"
+    );
+    assert!(e.contains("`bar/0` at byte 18"), "{e}");
 }
 
 #[test]

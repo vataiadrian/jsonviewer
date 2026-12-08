@@ -327,6 +327,14 @@ pub struct Resume {
     pub sidecar: PathBuf,
 }
 
+impl Resume {
+    /// The interrupted step needs its journal copy, and the journal is gone (deleted by hand):
+    /// resuming can only redo that step from the file as it is now.
+    pub fn journal_lost(&self, base: &Path) -> bool {
+        self.last.is_some_and(|s| s.slot.is_some()) && !journal_path(base).is_file()
+    }
+}
+
 /// Whether the file has an interrupted tail shift.
 pub fn pending(base: &Path) -> Option<Resume> {
     let quick = File::open(base).and_then(|f| Fingerprint::quick(&f)).ok()?;
@@ -383,6 +391,21 @@ pub fn run(
 ) -> io::Result<()> {
     let f = open_exclusive(base)?;
     let loaded = sidecar::read(side)?.ok_or_else(|| io::Error::other("the sidecar is missing"))?;
+    // The journal ring is created on demand: a missing one must not turn into an empty one the
+    // interrupted step would be "restored" from (a short read on every attempt).
+    if let Some(Some(s)) = resume
+        && s.slot.is_some()
+        && !journal_path(base).is_file()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "the tail-shift journal ({}) is missing — the interrupted step cannot be restored \
+                 from it",
+                journal_path(base).display()
+            ),
+        ));
+    }
     let mut w = SidecarWriter::resume(side, loaded.valid_end, add.len() as u64)?;
     let ring = Ring::open(&journal_path(base), plan.chunk)?;
     let t = plan.table();

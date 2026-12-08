@@ -6,7 +6,7 @@ use super::pieces::{Buf, Piece};
 use super::view::EditedSource;
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -143,21 +143,18 @@ impl Read for PieceReader {
     }
 }
 
-/// Materialize: `reader` → `out.tmp` → fsync → atomic replace of `out`. `progress(written)`.
-/// The `.tmp` is deleted on cancel / error; `out` is replaced only after full success.
+/// Materialize: `reader` → a new scratch file beside `out` → fsync → atomic replace of `out`. `progress(written)`.
+/// The scratch file is deleted on cancel / error; `out` is replaced only after full success.
 pub fn export(
     mut reader: impl Read,
     out: &Path,
     cancel: &AtomicBool,
     mut progress: impl FnMut(u64),
 ) -> io::Result<u64> {
-    let mut tmp: PathBuf = out.as_os_str().to_owned().into();
-    tmp.set_extension(match out.extension() {
-        Some(e) => format!("{}.tmp", e.to_string_lossy()),
-        None => "tmp".into(),
-    });
+    // A fresh scratch file: an existing `out.tmp` may be the very file being read.
+    let (tmp, file) = super::target::create_scratch(out)?;
     let res = (|| {
-        let mut f = io::BufWriter::with_capacity(4 << 20, File::create(&tmp)?);
+        let mut f = io::BufWriter::with_capacity(4 << 20, file);
         let mut buf = vec![0u8; 4 << 20];
         let mut done = 0u64;
         loop {

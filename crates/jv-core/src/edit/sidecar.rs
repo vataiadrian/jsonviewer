@@ -24,7 +24,7 @@ pub const MAGIC: [u8; 8] = *b"JVEDIT\0\x1A";
 /// batches stays readable by older builds; both versions are read.
 pub const VERSION: u16 = 3;
 const VERSION_PLAIN: u16 = 2;
-const SLOT: usize = 4096;
+pub(crate) const SLOT: usize = 4096;
 const RECORDS_AT: u64 = 2 * SLOT as u64;
 pub const SAMPLES: usize = 64;
 const SAMPLE_LEN: usize = 4096;
@@ -56,7 +56,7 @@ pub struct Fingerprint {
 }
 
 #[cfg(windows)]
-fn file_id(f: &File) -> (u64, [u8; 16]) {
+pub(crate) fn file_id(f: &File) -> (u64, [u8; 16]) {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
@@ -84,7 +84,7 @@ fn file_id(f: &File) -> (u64, [u8; 16]) {
 }
 
 #[cfg(unix)]
-fn file_id(f: &File) -> (u64, [u8; 16]) {
+pub(crate) fn file_id(f: &File) -> (u64, [u8; 16]) {
     use std::os::unix::fs::MetadataExt;
     match f.metadata() {
         Ok(m) => {
@@ -97,7 +97,7 @@ fn file_id(f: &File) -> (u64, [u8; 16]) {
 }
 
 #[cfg(not(any(windows, unix)))]
-fn file_id(_: &File) -> (u64, [u8; 16]) {
+pub(crate) fn file_id(_: &File) -> (u64, [u8; 16]) {
     (0, [0; 16])
 }
 
@@ -166,10 +166,57 @@ pub struct Header {
     pub flags: u16,
     pub format: Format,
     pub base: Fingerprint,
+    /// CRC32 of the whole base file when the sidecar was created ([`content_crc`]); `None` for
+    /// files above [`CONTENT_HASH_MAX`] and for older sidecars. Lets a file whose mtime alone
+    /// changed (touch, a backup tool, a failed write attempt) keep its pending modifications.
+    pub content: Option<u32>,
+    /// Number of records the journal held when this header was written; `None` in older
+    /// sidecars. Kept current by [`SidecarWriter`] after every logged record, so a journal cut
+    /// exactly at a record boundary (an interrupted copy) shows as incomplete instead of as a
+    /// shorter, valid history. Whatever a caller sets here is replaced on write.
+    pub records: Option<u64>,
+}
+
+/// Files up to this size get a whole-content CRC in the header (read once, at the first edit).
+pub const CONTENT_HASH_MAX: u64 = 512 << 20;
+
+/// CRC32 of the whole file, if it is at most [`CONTENT_HASH_MAX`] bytes.
+pub fn content_crc(f: &File) -> Option<u32> {
+    let len = f.metadata().ok()?.len();
+    if len > CONTENT_HASH_MAX {
+        return None;
+    }
+    let mut h = crc32fast::Hasher::new();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut off = 0u64;
+    while off < len {
+        let n = read_at(f, &mut buf, off).ok()?;
+        if n == 0 {
+            return None;
+        }
+        h.update(buf.get(..n)?);
+        off += n as u64;
+    }
+    Some(h.finalize())
+}
+
+/// Whether a sidecar written against `header` still applies to the base file `f` (whose
+/// fingerprint is `fp`). The fingerprint must match; if only the mtime differs, the whole content
+/// must still have the recorded CRC.
+pub fn base_matches(header: &Header, f: &File, fp: &Fingerprint) -> bool {
+    if header.base == *fp {
+        return true;
+    }
+    let b = &header.base;
+    let only_mtime = b.len == fp.len
+        && b.volume == fp.volume
+        && b.file_id == fp.file_id
+        && b.samples == fp.samples;
+    only_mtime && header.content.is_some() && content_crc(f) == header.content
 }
 
 impl Header {
-    fn encode(&self, version: u16) -> Vec<u8> {
+    pub(crate) fn encode(&self, version: u16) -> Vec<u8> {
         let mut b = vec![0u8; SLOT];
         let mut w = W(Vec::with_capacity(SLOT));
         w.0.extend_from_slice(&MAGIC);
@@ -185,6 +232,11 @@ impl Header {
             w.u32(self.base.samples.get(i).copied().unwrap_or(0));
         }
         w.u8(u8::from(self.format == Format::Ndjson));
+        // Optional since 0.2.1; older readers stop before it (the CRC covers the whole slot).
+        w.u8(u8::from(self.content.is_some()));
+        w.u32(self.content.unwrap_or(0));
+        w.u8(u8::from(self.records.is_some()));
+        w.u64(self.records.unwrap_or(0));
         let n = w.0.len().min(SLOT - 4);
         if let (Some(dst), Some(src)) = (b.get_mut(..n), w.0.get(..n)) {
             dst.copy_from_slice(src);
@@ -224,11 +276,21 @@ impl Header {
         } else {
             Format::Json
         };
+        let content = match (r.u8(), r.u32()) {
+            (Some(1), Some(c)) => Some(c),
+            _ => None,
+        };
+        let records = match (r.u8(), r.u64()) {
+            (Some(1), Some(n)) => Some(n),
+            _ => None,
+        };
         Some((
             Self {
                 seq,
                 flags,
                 format,
+                content,
+                records,
                 base: Fingerprint {
                     len,
                     mtime_ns,
@@ -738,6 +800,8 @@ pub struct Loaded {
     pub valid_end: u64,
     /// The tail was corrupt or truncated (power loss / crash during a write).
     pub torn: bool,
+    /// Records the header counts but the file no longer has (cut at a record boundary).
+    pub missing: u64,
 }
 
 /// Read a sidecar; `Ok(None)` if there is no valid header.
@@ -751,7 +815,9 @@ pub fn read(path: &Path) -> io::Result<Option<Loaded>> {
     let mut records = Vec::new();
     let mut ends = Vec::new();
     let mut i = RECORDS_AT as usize;
-    let mut torn = false;
+    // Shorter than the two header slots (an interrupted copy): whatever records it had are gone —
+    // damaged, not "nothing to replay".
+    let mut torn = data.len() < RECORDS_AT as usize;
     while i < data.len() {
         let rec = (|| {
             let len = u32::from_le_bytes(data.get(i..i + 4)?.try_into().ok()?);
@@ -782,6 +848,9 @@ pub fn read(path: &Path) -> io::Result<Option<Loaded>> {
             }
         }
     }
+    let missing = header
+        .records
+        .map_or(0, |n| n.saturating_sub(records.len() as u64));
     Ok(Some(Loaded {
         header,
         version,
@@ -789,7 +858,34 @@ pub fn read(path: &Path) -> io::Result<Option<Loaded>> {
         ends,
         valid_end: i.min(data.len()).max(RECORDS_AT as usize) as u64,
         torn,
+        missing,
     }))
+}
+
+/// Whether the journal ever held a modification (a transaction or a remaining snapshot). One
+/// with only add-buffer bytes, or nothing at all, is not "everything undone": it lost its
+/// records.
+pub fn has_history(records: &[Record]) -> bool {
+    records
+        .iter()
+        .any(|r| matches!(r, Record::Txn(_) | Record::Snapshot(_)))
+}
+
+/// Number of whole records in `file` between the header slots and `end`.
+fn count_records(file: &mut File, end: u64) -> io::Result<u64> {
+    let (mut at, mut n) = (RECORDS_AT, 0u64);
+    let mut len = [0u8; 4];
+    while at + 9 <= end {
+        file.seek(SeekFrom::Start(at))?;
+        file.read_exact(&mut len)?;
+        let next = at + 9 + u64::from(u32::from_le_bytes(len));
+        if next > end {
+            break;
+        }
+        at = next;
+        n += 1;
+    }
+    Ok(n)
 }
 
 /// Apply the records to a fresh `EditMap`. Stops at the first record that does not fit and
@@ -856,20 +952,39 @@ pub struct SidecarWriter {
     add_logged: u64,
     /// Version in the header (`VERSION_PLAIN` until the first batch).
     version: u16,
+    /// The current header and its slot (0 or 1).
+    header: Option<(Header, usize)>,
+    /// Records in the journal (goes into the header after each logged record).
+    count: u64,
 }
 
 impl SidecarWriter {
     /// New sidecar (overwrites the old one): header A + empty B slot, flush.
     pub fn create(path: &Path, header: &Header) -> io::Result<Self> {
+        Self::create_with(path, header, false)
+    }
+
+    /// New sidecar where none exists (`AlreadyExists` otherwise).
+    pub fn create_new(path: &Path, header: &Header) -> io::Result<Self> {
+        Self::create_with(path, header, true)
+    }
+
+    fn create_with(path: &Path, header: &Header, new: bool) -> io::Result<Self> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(path)?;
+        let mut o = OpenOptions::new();
+        o.read(true).write(true);
+        if new {
+            o.create_new(true);
+        } else {
+            o.create(true).truncate(true);
+        }
+        let mut file = o.open(path)?;
+        let header = Header {
+            records: Some(0),
+            ..header.clone()
+        };
         file.write_all(&header.encode(VERSION_PLAIN))?;
         file.write_all(&[0u8; SLOT])?;
         file.sync_all()?;
@@ -879,21 +994,56 @@ impl SidecarWriter {
             path: path.to_path_buf(),
             add_logged: 0,
             version: VERSION_PLAIN,
+            header: Some((header, 0)),
+            count: 0,
         })
     }
 
     /// Continue an existing sidecar after the last intact record (the corrupt tail is cut off).
     pub fn resume(path: &Path, valid_end: u64, add_logged: u64) -> io::Result<Self> {
         let mut file = OpenOptions::new().read(true).write(true).open(path)?;
-        let version = Self::header_of(&mut file)?.map_or(VERSION_PLAIN, |h| h.1);
+        let current = Self::header_of(&mut file)?;
+        let version = current.as_ref().map_or(VERSION_PLAIN, |h| h.1);
         file.set_len(valid_end)?;
+        let count = count_records(&mut file, valid_end)?;
         file.seek(SeekFrom::Start(valid_end))?;
-        Ok(Self {
+        let mut w = Self {
             file,
             path: path.to_path_buf(),
             add_logged,
             version,
-        })
+            header: current.map(|(h, _, slot)| (h, slot)),
+            count,
+        };
+        // A cut tail (or an older sidecar without a count): the header states what is left.
+        if w.header
+            .as_ref()
+            .is_some_and(|(h, _)| h.records != Some(count))
+        {
+            w.mark()?;
+            w.file.sync_data()?;
+        }
+        Ok(w)
+    }
+
+    /// Writes the record count into the header (the other slot, so the previous header stays
+    /// intact until this one is complete). Not flushed: it travels with the record it counts.
+    fn mark(&mut self) -> io::Result<()> {
+        let Some((h, slot)) = &self.header else {
+            return Ok(());
+        };
+        let next = Header {
+            seq: h.seq + 1,
+            records: Some(self.count),
+            ..h.clone()
+        };
+        let other = 1 - *slot;
+        let end = self.file.stream_position()?;
+        self.file.seek(SeekFrom::Start((other * SLOT) as u64))?;
+        self.file.write_all(&next.encode(self.version))?;
+        self.file.seek(SeekFrom::Start(end))?;
+        self.header = Some((next, other));
+        Ok(())
     }
 
     /// The valid header of the file and its version (the position is left at the slots' end).
@@ -929,7 +1079,9 @@ impl SidecarWriter {
     }
 
     fn put(&mut self, kind: u8, payload: &[u8]) -> io::Result<()> {
-        self.file.write_all(&encode_record(kind, payload))
+        self.file.write_all(&encode_record(kind, payload))?;
+        self.count += 1;
+        Ok(())
     }
 
     /// The not-yet-journaled part of the add buffer (in records of at most 32 MiB) + the
@@ -952,19 +1104,22 @@ impl SidecarWriter {
         let mut w = W(Vec::new());
         if t.is_batch() {
             w.batch(t);
-            self.put(K_BATCH, &w.0)
+            self.put(K_BATCH, &w.0)?;
         } else {
             w.txn(t);
-            self.put(K_TXN, &w.0)
+            self.put(K_TXN, &w.0)?;
         }
+        self.mark()
     }
 
     pub fn log_undo(&mut self, seq: u64) -> io::Result<()> {
-        self.put(K_UNDO, &seq.to_le_bytes())
+        self.put(K_UNDO, &seq.to_le_bytes())?;
+        self.mark()
     }
 
     pub fn log_redo(&mut self, seq: u64) -> io::Result<()> {
-        self.put(K_REDO, &seq.to_le_bytes())
+        self.put(K_REDO, &seq.to_le_bytes())?;
+        self.mark()
     }
 
     /// In-place write intent + flush. Returns the record's START (truncate here on abort).
@@ -973,6 +1128,7 @@ impl SidecarWriter {
         let mut w = W(Vec::new());
         w.intent(i);
         self.put(K_INTENT, &w.0)?;
+        self.mark()?;
         self.file.sync_data()?;
         Ok(at)
     }
@@ -982,6 +1138,7 @@ impl SidecarWriter {
         let mut w = W(Vec::new());
         w.shift(s);
         self.put(K_SHIFT, &w.0)?;
+        self.mark()?;
         self.file.sync_data()
     }
 
@@ -990,19 +1147,23 @@ impl SidecarWriter {
         let mut w = W(Vec::new());
         w.step(s);
         self.put(K_STEP, &w.0)?;
+        self.mark()?;
         self.file.sync_data()
     }
 
     /// Commit point of the reflink swap + flush (E3): from here on `.jvnew` is the document.
     pub fn log_replace(&mut self, new_len: u64) -> io::Result<()> {
         self.put(K_REPLACE, &new_len.to_le_bytes())?;
+        self.mark()?;
         self.file.sync_data()
     }
 
     /// Truncate the journal (removes a withdrawn intent).
     pub fn truncate_to(&mut self, end: u64) -> io::Result<()> {
         self.file.set_len(end)?;
+        self.count = count_records(&mut self.file, end)?;
         self.file.seek(SeekFrom::Start(end))?;
+        self.mark()?;
         self.file.sync_data()
     }
 
@@ -1010,15 +1171,26 @@ impl SidecarWriter {
     pub fn update_header(&mut self, header: &Header) -> io::Result<()> {
         let end = self.file.stream_position()?;
         // The slot NOT holding the current header (`create` writes slot A whatever the seq).
-        let slot = match Self::header_of(&mut self.file)? {
-            Some((_, _, 0)) => 1,
+        let current = match &self.header {
+            Some((h, slot)) => Some((h.seq, *slot)),
+            None => Self::header_of(&mut self.file)?.map(|(h, _, slot)| (h.seq, slot)),
+        };
+        let slot = match current {
+            Some((_, 0)) => 1,
             Some(_) => 0,
-            None => header.seq % 2,
-        } * SLOT as u64;
-        self.file.seek(SeekFrom::Start(slot))?;
+            None => (header.seq % 2) as usize,
+        };
+        // The count marks advance the sequence too: the caller's copy may be behind.
+        let header = Header {
+            seq: header.seq.max(current.map_or(0, |c| c.0 + 1)),
+            records: Some(self.count),
+            ..header.clone()
+        };
+        self.file.seek(SeekFrom::Start((slot * SLOT) as u64))?;
         self.file.write_all(&header.encode(self.version))?;
         self.file.sync_data()?;
         self.file.seek(SeekFrom::Start(end))?;
+        self.header = Some((header, slot));
         Ok(())
     }
 
@@ -1041,6 +1213,7 @@ impl SidecarWriter {
         let mut s = W(Vec::new());
         s.snapshot(snap);
         w.put(K_SNAPSHOT, &s.0)?;
+        w.mark()?;
         w.file.sync_all()?;
         let end = w.file.stream_position()?;
         drop(w);
@@ -1082,23 +1255,81 @@ pub fn beside(base: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// Fallback location if the file's directory is not writable.
-pub fn fallback(fp: &Fingerprint) -> Option<PathBuf> {
+/// jsonviewer's per-user state directory (`%LOCALAPPDATA%\jsonviewer`, XDG state on Unix).
+fn state_dir() -> Option<PathBuf> {
     let root = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("XDG_STATE_HOME").map(PathBuf::from))
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
-    let id: String = fp
-        .file_id
+    Some(root.join("jsonviewer"))
+}
+
+/// The base file's identity as a file name stem (volume + file id).
+fn id_name(fp: &Fingerprint) -> String {
+    fp.file_id
         .iter()
         .chain(fp.volume.to_le_bytes().iter())
         .map(|b| format!("{b:02x}"))
-        .collect();
+        .collect()
+}
+
+/// Fallback location if the file's directory is not writable.
+pub fn fallback(fp: &Fingerprint) -> Option<PathBuf> {
     Some(
-        root.join("jsonviewer")
+        state_dir()?
             .join("sidecar")
-            .join(format!("{id}.jvedit")),
+            .join(format!("{}.jvedit", id_name(fp))),
     )
+}
+
+/// Another jsonviewer window (or process) edits the same file.
+#[derive(Debug)]
+pub struct SessionBusy;
+
+impl std::fmt::Display for SessionBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the file is being edited in another jsonviewer window")
+    }
+}
+
+/// The editing session of one base file: one writer of its sidecar at a time, across windows
+/// and processes. An advisory lock on a file in the state directory, keyed by the base file's
+/// identity (so every spelling of its path, UNC included, meets the same lock); the operating
+/// system releases it when the process ends. The lock file itself is never deleted (deleting
+/// it would let two holders lock two different files).
+#[derive(Debug)]
+pub struct SessionLock {
+    _file: Option<File>,
+}
+
+impl SessionLock {
+    /// Takes the session of the file `fp` describes. Without a usable state directory or file
+    /// identity the session is not locked (editing still works, as before the lock existed).
+    pub fn acquire(fp: &Fingerprint) -> Result<Self, SessionBusy> {
+        if fp.file_id == [0; 16] && fp.volume == 0 {
+            return Ok(Self { _file: None });
+        }
+        let Some(dir) = state_dir().map(|d| d.join("locks")) else {
+            return Ok(Self { _file: None });
+        };
+        let path = dir.join(format!("{}.lock", id_name(fp)));
+        let file = std::fs::create_dir_all(&dir).and_then(|()| {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+        });
+        let Ok(file) = file else {
+            return Ok(Self { _file: None });
+        };
+        match file.try_lock() {
+            Ok(()) => Ok(Self { _file: Some(file) }),
+            Err(std::fs::TryLockError::WouldBlock) => Err(SessionBusy),
+            Err(std::fs::TryLockError::Error(_)) => Ok(Self { _file: None }),
+        }
+    }
 }
 
 /// Find the existing sidecar (next to the file first).
@@ -1111,12 +1342,14 @@ pub fn find(base: &Path, fp: &Fingerprint) -> Option<PathBuf> {
 }
 
 /// New sidecar: next to the file, or at the fallback location if the directory is not
-/// writable.
+/// writable. Never replaces an existing sidecar (`AlreadyExists`): one that appeared since the
+/// file was opened holds another session's modifications.
 pub fn create_for(base: &Path, header: &Header) -> io::Result<SidecarWriter> {
-    match SidecarWriter::create(&beside(base), header) {
+    match SidecarWriter::create_new(&beside(base), header) {
         Ok(w) => Ok(w),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
         Err(e) => match fallback(&header.base) {
-            Some(p) => SidecarWriter::create(&p, header),
+            Some(p) => SidecarWriter::create_new(&p, header),
             None => Err(e),
         },
     }

@@ -283,6 +283,8 @@ fn run_case(bytes: &[u8], format: Format, mode: Mode, ops: &[(usize, usize, usiz
         flags: 0,
         format,
         base: Fingerprint::of(&std::fs::File::open(&c.path).unwrap()).unwrap(),
+        content: None,
+        records: None,
     };
     let side = tmp("doc.jvedit", b"");
     let mut log = SidecarWriter::create(&side, &header).unwrap();
@@ -323,6 +325,76 @@ fn run_case(bytes: &[u8], format: Format, mode: Mode, ops: &[(usize, usize, usiz
     let _ = std::fs::remove_file(&side);
     let _ = std::fs::remove_file(&c.path);
     let _ = std::fs::remove_file(&fresh.path);
+}
+
+/// QA round 4: a journal cut exactly at a record boundary used to read as a shorter, valid
+/// history. The record count in the header exposes the cut; without it (older sidecars) a
+/// journal with no transaction left still never passes for "everything undone".
+#[test]
+fn a_cut_at_a_record_boundary_is_detected() {
+    let bytes = br#"[1, 2, 3, 4]"#;
+    let mut c = open(bytes, Format::Json, Mode::Pread);
+    let header = Header {
+        seq: 1,
+        flags: 0,
+        format: Format::Json,
+        base: Fingerprint::of(&std::fs::File::open(&c.path).unwrap()).unwrap(),
+        content: None,
+        records: None,
+    };
+    let side = tmp("cut.jvedit", b"");
+    let mut log = SidecarWriter::create(&side, &header).unwrap();
+    for (i, v) in ["70", "71", "72"].iter().enumerate() {
+        c.apply(&Op::Replace {
+            path: vec![0, i as _],
+            value: (*v).into(),
+        })
+        .unwrap();
+        let t = c.src.map.applied().last().unwrap().clone();
+        log.log_txn(&c.src.map.add, &t).unwrap();
+    }
+    let seq = c.src.map.applied().last().unwrap().seq;
+    c.src.undo().unwrap();
+    log.log_undo(seq).unwrap();
+    drop(log);
+    let full = std::fs::read(&side).unwrap();
+    let all = sidecar::read(&side).unwrap().unwrap();
+    let n = all.records.len() as u64;
+    assert_eq!(
+        (all.header.records, all.missing, all.torn),
+        (Some(n), 0, false)
+    );
+    assert!(sidecar::has_history(&all.records));
+    // Every record boundary short of the end: the header knows records are gone.
+    for (k, &end) in all.ends.iter().enumerate().take(all.ends.len() - 1) {
+        std::fs::write(&side, &full[..end as usize]).unwrap();
+        let l = sidecar::read(&side).unwrap().unwrap();
+        assert!(!l.torn);
+        assert_eq!(l.missing, n - (k as u64 + 1), "cut after record {k}");
+    }
+    // The same cuts in a sidecar whose header has no count (an older build): the first record
+    // is an Add — no transaction, so it is not mistaken for an undone history.
+    let mut old = full.clone();
+    let legacy = Header {
+        seq: all.header.seq + 1,
+        records: None,
+        ..all.header.clone()
+    };
+    old[..sidecar::SLOT].copy_from_slice(&legacy.encode(all.version));
+    let first = all.ends[0] as usize;
+    std::fs::write(&side, &old[..first]).unwrap();
+    let l = sidecar::read(&side).unwrap().unwrap();
+    assert_eq!((l.header.records, l.missing), (None, 0));
+    assert!(matches!(l.records[..], [sidecar::Record::Add { .. }]));
+    assert!(!sidecar::has_history(&l.records));
+    // Resuming a counted journal keeps the count exact (here: after dropping the undo).
+    std::fs::write(&side, &full).unwrap();
+    let end = all.ends[all.ends.len() - 2];
+    drop(SidecarWriter::resume(&side, end, c.src.map.add.len() as u64).unwrap());
+    let l = sidecar::read(&side).unwrap().unwrap();
+    assert_eq!((l.header.records, l.missing), (Some(n - 1), 0));
+    let _ = std::fs::remove_file(&side);
+    let _ = std::fs::remove_file(&c.path);
 }
 
 fn ops() -> impl Strategy<Value = Vec<(usize, usize, usize)>> {
@@ -527,6 +599,8 @@ fn torn_sidecar_tail_is_cut_at_last_good_record() {
         flags: 0,
         format: Format::Json,
         base: Fingerprint::of(&std::fs::File::open(&c.path).unwrap()).unwrap(),
+        content: None,
+        records: None,
     };
     let side = tmp("t.jvedit", b"");
     let mut log = SidecarWriter::create(&side, &header).unwrap();
@@ -624,6 +698,8 @@ fn header_for(path: &std::path::Path, format: Format) -> Header {
         flags: 0,
         format,
         base: Fingerprint::of(&std::fs::File::open(path).unwrap()).unwrap(),
+        content: None,
+        records: None,
     }
 }
 
@@ -2007,11 +2083,17 @@ fn header_update_writes_the_other_slot() {
     log.log_txn(&c.src.map.add, &t).unwrap();
     drop(log);
     let raw = std::fs::read(&side).unwrap();
-    // Slot A: the original seq 1 header (version 2) is intact; slot B: seq 2, version 3.
-    assert_eq!(&raw[8..10], &2u16.to_le_bytes());
+    // Slot B: the version 3 header (seq 2), flushed before the batch record; slot A: the
+    // record count after it (seq 3, still version 3) — each write goes to the slot not holding
+    // the current header.
+    let seq = |at: usize| u64::from_le_bytes(raw[at + 16..at + 24].try_into().unwrap());
     assert_eq!(&raw[4096 + 8..4096 + 10], &3u16.to_le_bytes());
+    assert_eq!(seq(4096), 2);
+    assert_eq!(&raw[8..10], &3u16.to_le_bytes());
+    assert_eq!(seq(0), 3);
     let loaded = sidecar::read(&side).unwrap().unwrap();
-    assert_eq!((loaded.version, loaded.header.seq), (3, 2));
+    assert_eq!((loaded.version, loaded.header.seq), (3, 3));
+    assert_eq!(loaded.header.records, Some(loaded.records.len() as u64));
     let _ = std::fs::remove_file(&side);
     let _ = std::fs::remove_file(&c.path);
 }

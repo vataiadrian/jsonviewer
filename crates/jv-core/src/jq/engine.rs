@@ -97,14 +97,41 @@ fn load_error(code: &str, e: jaq_core::load::Error<&str>) -> Vec<String> {
     }
 }
 
-fn compile_error(code: &str, name: &str, u: &jaq_core::compile::Undefined) -> String {
+fn undefined(name: &str, u: &jaq_core::compile::Undefined) -> String {
     use jaq_core::compile::Undefined;
     let what = match u {
         Undefined::Filter(arity) => format!("filter `{name}/{arity}`"),
         Undefined::Var => format!("variable `{name}`"),
         other => format!("{} `{name}`", other.as_str()),
     };
-    format!("undefined {what} {}", at(code, name))
+    format!("undefined {what}")
+}
+
+/// One line per undefined name: its first use, and how many more there are (a name used three
+/// times is one mistake, not three).
+fn undefined_errors<'a>(
+    code: &str,
+    all: impl Iterator<Item = (&'a str, jaq_core::compile::Undefined)>,
+) -> String {
+    let mut seen: Vec<(String, &str, usize)> = Vec::new();
+    for (name, u) in all {
+        let what = undefined(name, &u);
+        match seen.iter_mut().find(|(w, ..)| *w == what) {
+            Some((.., more)) => *more += 1,
+            None => seen.push((what, name, 0)),
+        }
+    }
+    seen.into_iter()
+        .map(|(what, name, more)| match more {
+            0 => format!("{what} {}", at(code, name)),
+            n => format!(
+                "{what} {} (and {n} more use{})",
+                at(code, name),
+                if n == 1 { "" } else { "s" }
+            ),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 impl<V: Value> Engine<V> {
@@ -137,13 +164,7 @@ impl<V: Value> Engine<V> {
         let filter = Compiler::default()
             .with_funs(funs)
             .compile(modules)
-            .map_err(|errs| {
-                errs.into_iter()
-                    .flat_map(|(_, v)| v)
-                    .map(|(name, u)| compile_error(code, name, &u))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            })?;
+            .map_err(|errs| undefined_errors(code, errs.into_iter().flat_map(|(_, v)| v)))?;
         Ok(Self { filter })
     }
 

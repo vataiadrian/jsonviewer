@@ -683,15 +683,8 @@ impl App {
             .save_dialog()
             .set_file_name(format!("{stem}.jq.{ext}"))
             .save_file()?;
-        let same = match (
-            std::fs::canonicalize(&target),
-            std::fs::canonicalize(&d.path),
-        ) {
-            (Ok(a), Ok(b)) => a == b,
-            _ => target == d.path,
-        };
-        if same {
-            self.flash("You cannot export onto the open file — choose another name");
+        if let Some(why) = jv_core::edit::target::export_refusal(&d.path, &target) {
+            self.flash(format!("Not exported: {why}"));
             return None;
         }
         Some(target)
@@ -783,6 +776,10 @@ impl App {
         let Some(target) = self.save_dialog().set_file_name("subtree.json").save_file() else {
             return;
         };
+        if let Some(why) = jv_core::edit::target::export_refusal(&d.path, &target) {
+            self.flash(format!("Not saved: {why}"));
+            return;
+        }
         // Written in chunks (even pread mode never loads several GB at once).
         let res = std::fs::File::create(&target).and_then(|f| {
             let mut w = std::io::BufWriter::new(f);
@@ -1141,17 +1138,14 @@ impl App {
         else {
             return;
         };
-        let same = match (
-            std::fs::canonicalize(&target),
-            std::fs::canonicalize(&d.path),
-        ) {
-            (Ok(a), Ok(b)) => a == b,
-            _ => target == d.path,
-        };
-        if same {
+        if jv_core::edit::target::same_file(&d.path, &target) {
             self.flash(
                 "You cannot export onto the original file — use \"Commit to .json\" to write it in place",
             );
+            return;
+        }
+        if let Some(why) = jv_core::edit::target::export_refusal(&d.path, &target) {
+            self.flash(format!("Not exported: {why}"));
             return;
         }
         let reader = match d.src.reader(&d.path) {
@@ -1256,10 +1250,16 @@ impl App {
                             c.reason
                         ),
                     );
-                    set_aside = ui
-                        .button("Set sidecar aside (.bak)")
-                        .on_hover_text("Renames it to .jvedit.bak; the file becomes editable afterwards")
-                        .clicked();
+                    // A live sidecar of another window is never set aside from here.
+                    if !c.busy {
+                        set_aside = ui
+                            .button("Set sidecar aside (.bak)")
+                            .on_hover_text(
+                                "Renames it to .jvedit.bak (numbered if one exists already); the \
+                                 file becomes editable afterwards",
+                            )
+                            .clicked();
+                    }
                     if ui
                         .button("Open without it")
                         .on_hover_text("The sidecar stays in place; no editing in this session")
