@@ -105,6 +105,25 @@ fn simple_document() {
     );
 }
 
+/// A node inside a one-line container (`{"e": "x"}`, `[1, 2, 3]`) is on the container's line,
+/// not on the lines after it.
+#[test]
+fn members_of_one_line_containers() {
+    let doc = br#"{"a": [1, 2, 3], "d": [{"e": "x"}, {"e": "y"}], "z": 0}"#;
+    let cfg = small_cfg(Format::Json, 16);
+    let skel = index_slice(doc, &cfg).unwrap();
+    let d = Doc::new(&doc[..], &skel, &cfg);
+    let short = Layout { inline: true };
+    // {, "a": [1, 2, 3], "d": [, {"e": "x"}, {"e": "y"}, ], "z": 0, }
+    assert_eq!(d.text_line_of(&[0, 0, 2], false, short), Some(1));
+    assert_eq!(d.text_line_of(&[0, 1, 0, 0], false, short), Some(3));
+    assert_eq!(d.text_line_of(&[0, 1, 1, 0], true, short), Some(4));
+    assert_eq!(d.text_line_of(&[0, 2], false, short), Some(6));
+    let full = Layout { inline: false };
+    assert_eq!(d.text_line_of(&[0, 0, 2], false, full), Some(4));
+    assert_eq!(d.text_line_of(&[0, 1, 1, 0], false, full), Some(11));
+}
+
 #[test]
 fn long_tokens_are_cut() {
     let s = "x".repeat(100);
