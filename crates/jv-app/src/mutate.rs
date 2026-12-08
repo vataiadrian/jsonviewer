@@ -154,6 +154,33 @@ pub fn job(
     }
 }
 
+/// The worker job of a transformed export of a mutation (ARCHITECTURE.md §16.10): the same
+/// records as [`job`], but the whole new document goes into the sink (the client writes it
+/// beside the chosen file and renames it). Element engine only: the general engine's result is
+/// one lazily patched document that only becomes edits.
+pub fn export_job(
+    base: &Path,
+    src: &EditedSource,
+    engine: &Engine,
+    target: &Target,
+    filter: &str,
+) -> Result<Job, String> {
+    let Engine::Element { keys, .. } = engine else {
+        return Err(format!(
+            "Transformed export… writes element-wise mutations ({}) or any filter on NDJSON; \
+             this one needs the general engine",
+            mutation::SHAPES
+        ));
+    };
+    let spec = edits::transform_spec(src, target, keys)?;
+    let mut job = job(base, src, engine, target, filter, Path::new(""), None);
+    job.sink = Some(Sink {
+        path: Default::default(), // the client writes beside the chosen file and renames
+        format: SinkFormat::Transformed(Box::new(spec)),
+    });
+    Ok(job)
+}
+
 /// The undo label of a mutation: `jq: ` and the filter on one line, shortened.
 pub fn label(filter: &str) -> String {
     let one: String = filter.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -380,10 +407,19 @@ pub enum Choice {
     None,
     Apply,
     Cancel,
+    /// Write the result to a new file instead ([`export_job`]).
+    Export,
 }
 
 /// The preview dialog: headline, save cost, warnings and the first edits (path, old → new).
-pub fn show(ctx: &egui::Context, p: &Preview, label: &str, timing: &str) -> Choice {
+/// `export`: whether a transformed export can write the result instead (else why not).
+pub fn show(
+    ctx: &egui::Context,
+    p: &Preview,
+    label: &str,
+    timing: &str,
+    export: Result<(), &str>,
+) -> Choice {
     let mut choice = Choice::None;
     egui::Window::new("Whole-file mutation")
         .collapsible(false)
@@ -432,6 +468,19 @@ pub fn show(ctx: &egui::Context, p: &Preview, label: &str, timing: &str) -> Choi
                 }
                 if ui.button("Cancel").on_hover_text("Esc").clicked() {
                     choice = Choice::Cancel;
+                }
+                let resp = ui
+                    .add_enabled(export.is_ok(), egui::Button::new("Transformed export…"))
+                    .on_hover_text(
+                        "Leave this document as it is and write the changed document to a new \
+                         file (the filter runs again)",
+                    );
+                let resp = match export {
+                    Err(e) => resp.on_disabled_hover_text(e),
+                    Ok(()) => resp,
+                };
+                if resp.clicked() {
+                    choice = Choice::Export;
                 }
             });
         });

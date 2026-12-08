@@ -7,8 +7,8 @@
 //! edits `[u8 kind]…` (paths `[u32 len][u64…]`, texts `[u64 len][bytes]`), all little-endian.
 
 use super::elementwise::Edit;
-use super::layout::HEAD;
-use super::proto::EditsSpec;
+use super::layout::{HEAD, Layout};
+use super::proto::{EditsSpec, MAX_SPLICE, TransformSpec};
 use crate::bytes::ByteSource;
 use crate::config::{Format, IndexConfig};
 use crate::edit::EditedSource;
@@ -313,6 +313,69 @@ pub fn document_target(src: &EditedSource) -> Target {
         start: 0,
         end: src.len(),
     }
+}
+
+/// The sink of a transformed export of a mutation over `target` (ARCHITECTURE.md §16.10):
+/// NDJSON lines with the document's line breaks; JSON: the document before and after the
+/// array (at most [`MAX_SPLICE`] together) around its elements in the array's layout.
+pub fn transform_spec(
+    src: &EditedSource,
+    target: &Target,
+    keys: &[String],
+) -> Result<TransformSpec, String> {
+    let edits = spec(src, target, keys);
+    Ok(if target.path.is_empty() {
+        // NDJSON: every record a line, with the document's line breaks.
+        let crlf = memchr::memchr(b'\n', &edits.doc_head)
+            .is_some_and(|i| i > 0 && edits.doc_head.get(i - 1) == Some(&b'\r'));
+        TransformSpec {
+            edits,
+            term: if crlf {
+                b"\r\n".to_vec()
+            } else {
+                b"\n".to_vec()
+            },
+            ..Default::default()
+        }
+    } else {
+        let around = target.start + (src.len() - target.end);
+        if around > MAX_SPLICE as u64 {
+            return Err(format!(
+                "the document has {} MiB besides the array — Transformed export… copies at most \
+                 {} MiB",
+                around.div_ceil(1 << 20),
+                MAX_SPLICE >> 20
+            ));
+        }
+        // `[` ends the head, `]` starts the tail.
+        let head = src.read_range(0, target.start + 1).into_owned();
+        let tail = src.read_range(target.end - 1, src.len()).into_owned();
+        let l = Layout::of_range(src, target.start, target.end);
+        let (lead, close) = match &l.unit {
+            Some(unit) => {
+                let mut indent = l.base.clone();
+                indent.extend_from_slice(unit);
+                // The elements' own indentation, when they have one deeper than the base.
+                if edits.prefix.len() > l.base.len() {
+                    indent = edits.prefix.clone();
+                }
+                let mut lead = l.newline();
+                lead.truncate(lead.len() - l.base.len());
+                lead.extend_from_slice(&indent);
+                (lead, l.newline())
+            }
+            None => (Vec::new(), Vec::new()),
+        };
+        TransformSpec {
+            edits,
+            head,
+            lead,
+            sep: b",".to_vec(),
+            term: Vec::new(),
+            close,
+            tail,
+        }
+    })
 }
 
 /// Finds the array at the object keys `keys` (JSON), or the root of an NDJSON document.

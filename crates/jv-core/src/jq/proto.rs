@@ -2,7 +2,8 @@
 //! `len` = 1 + payload length, at most [`MAX_FRAME`].
 //!
 //! Parent → worker: `Job`, then the snapshot in [`CHUNK`]-sized `Pieces` / `Add` frames (an add
-//! buffer can be far larger than a frame: drafts go up to 16 MiB), then `End`. After that stdin
+//! buffer can be far larger than a frame: drafts go up to 16 MiB), the head and tail of a
+//! transformed export ([`TransformSpec`]) in `Head` / `Tail` frames, then `End`. After that stdin
 //! stays open; EOF means the parent is gone and the worker exits.
 //!
 //! Worker → parent: `Compiled` or `CompileError`, `Progress` (every 100 ms), `Output`,
@@ -14,7 +15,7 @@ use crate::edit::{Buf, Piece};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 /// Upper bound of one frame (kind byte + payload).
 pub const MAX_FRAME: usize = 1 << 20;
 /// Snapshot chunk size (pieces or add-buffer bytes per frame).
@@ -24,6 +25,8 @@ const K_JOB: u8 = 1;
 const K_PIECES: u8 = 2;
 const K_ADD: u8 = 3;
 const K_END: u8 = 4;
+const K_HEAD: u8 = 5;
+const K_TAIL: u8 = 6;
 const K_COMPILED: u8 = 10;
 const K_COMPILE_ERROR: u8 = 11;
 const K_PROGRESS: u8 = 12;
@@ -75,7 +78,29 @@ pub enum SinkFormat {
     /// ([`super::edits`] format). The first failing record, or more than
     /// [`crate::edit::ops::MAX_BATCH`] edits, fails the run.
     Edits(EditsSpec),
+    /// A transformed export of an element-wise mutation (ARCHITECTURE.md §16.10): the whole
+    /// document with every record replaced by its results, written in full instead of as
+    /// edits. No limit on edits; the first failing record fails the run.
+    Transformed(Box<TransformSpec>),
 }
+
+/// The bytes around the records of a transformed export: `head`, then per record `lead` +
+/// text + `term` (`sep` between two records), then `close` if any record was written, then
+/// `tail`. JSON: `head` ends with the array's `[`, `tail` starts with its `]`; NDJSON: every
+/// record is a line (`term` is the line break).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TransformSpec {
+    pub edits: EditsSpec,
+    pub head: Vec<u8>,
+    pub lead: Vec<u8>,
+    pub sep: Vec<u8>,
+    pub term: Vec<u8>,
+    pub close: Vec<u8>,
+    pub tail: Vec<u8>,
+}
+
+/// Bytes of a transformed export's head and tail together.
+pub const MAX_SPLICE: usize = 64 << 20;
 
 /// How the records of a mutation are run and laid out ([`super::elementwise::Shape`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -211,6 +236,14 @@ impl Enc {
         self.0.extend_from_slice(v);
         self
     }
+    fn edits_spec(&mut self, x: &EditsSpec) -> &mut Self {
+        self.u32(x.keys.len() as u32);
+        for k in &x.keys {
+            self.bytes(k.as_bytes());
+        }
+        self.bytes(&x.prefix).bytes(&x.doc_head)
+    }
+
     fn layout(&mut self, l: &Layout) -> &mut Self {
         match &l.unit {
             Some(u) => self.u8(1).bytes(u),
@@ -255,6 +288,21 @@ impl<'a> Dec<'a> {
     fn string(&mut self) -> io::Result<String> {
         String::from_utf8(self.bytes()?.to_vec()).map_err(|_| bad("utf-8"))
     }
+    fn edits_spec(&mut self) -> io::Result<EditsSpec> {
+        let n = self.u32()?;
+        if n > 4096 {
+            return Err(bad("keys"));
+        }
+        let keys = (0..n)
+            .map(|_| self.string())
+            .collect::<io::Result<Vec<_>>>()?;
+        Ok(EditsSpec {
+            keys,
+            prefix: self.bytes()?.to_vec(),
+            doc_head: self.bytes()?.to_vec(),
+        })
+    }
+
     fn layout(&mut self) -> io::Result<Layout> {
         let unit = match self.u8()? {
             0 => None,
@@ -359,12 +407,19 @@ pub fn write_job(w: &mut impl Write, job: &Job) -> io::Result<()> {
                 SinkFormat::Lines => e.u8(0),
                 SinkFormat::Array(l) => e.u8(1).layout(l),
                 SinkFormat::Value(l) => e.u8(2).layout(l),
-                SinkFormat::Edits(x) => {
-                    e.u8(3).u32(x.keys.len() as u32);
-                    for k in &x.keys {
-                        e.bytes(k.as_bytes());
+                SinkFormat::Edits(x) => e.u8(3).edits_spec(x),
+                SinkFormat::Transformed(t) => {
+                    if t.head.len() + t.tail.len() > MAX_SPLICE {
+                        return Err(bad("transformed export: head and tail too large"));
                     }
-                    e.bytes(&x.prefix).bytes(&x.doc_head)
+                    e.u8(4)
+                        .edits_spec(&t.edits)
+                        .bytes(&t.lead)
+                        .bytes(&t.sep)
+                        .bytes(&t.term)
+                        .bytes(&t.close)
+                        .u64(t.head.len() as u64)
+                        .u64(t.tail.len() as u64)
                 }
             };
         }
@@ -393,6 +448,18 @@ pub fn write_job(w: &mut impl Write, job: &Job) -> io::Result<()> {
     }
     for chunk in job.add.chunks(CHUNK) {
         frame(w, K_ADD, chunk)?;
+    }
+    if let Some(Sink {
+        format: SinkFormat::Transformed(t),
+        ..
+    }) = &job.sink
+    {
+        for chunk in t.head.chunks(CHUNK) {
+            frame(w, K_HEAD, chunk)?;
+        }
+        for chunk in t.tail.chunks(CHUNK) {
+            frame(w, K_TAIL, chunk)?;
+        }
     }
     frame(w, K_END, &[])?;
     w.flush()
@@ -433,6 +500,8 @@ pub fn read_job(r: &mut impl Read) -> io::Result<Job> {
         2 => Some(Literal::Int(d.u64()? as i64)),
         _ => return Err(bad("prefilter")),
     };
+    // Announced head and tail lengths of a transformed export.
+    let mut splice = (0usize, 0usize);
     let sink = match d.u8()? {
         0 => None,
         _ => {
@@ -441,17 +510,28 @@ pub fn read_job(r: &mut impl Read) -> io::Result<Job> {
                 0 => SinkFormat::Lines,
                 1 => SinkFormat::Array(d.layout()?),
                 2 => SinkFormat::Value(d.layout()?),
-                3 => {
-                    let n = d.u32()?;
-                    if n > 4096 {
-                        return Err(bad("keys"));
+                3 => SinkFormat::Edits(d.edits_spec()?),
+                4 => {
+                    let edits = d.edits_spec()?;
+                    let lead = d.bytes()?.to_vec();
+                    let sep = d.bytes()?.to_vec();
+                    let term = d.bytes()?.to_vec();
+                    let close = d.bytes()?.to_vec();
+                    let head = usize::try_from(d.u64()?).map_err(|_| bad("head length"))?;
+                    let tail = usize::try_from(d.u64()?).map_err(|_| bad("tail length"))?;
+                    if head.saturating_add(tail) > MAX_SPLICE {
+                        return Err(bad("transformed export: head and tail too large"));
                     }
-                    let keys = (0..n).map(|_| d.string()).collect::<io::Result<Vec<_>>>()?;
-                    SinkFormat::Edits(EditsSpec {
-                        keys,
-                        prefix: d.bytes()?.to_vec(),
-                        doc_head: d.bytes()?.to_vec(),
-                    })
+                    splice = (head, tail);
+                    SinkFormat::Transformed(Box::new(TransformSpec {
+                        edits,
+                        head: Vec::new(),
+                        lead,
+                        sep,
+                        term,
+                        close,
+                        tail: Vec::new(),
+                    }))
                 }
                 _ => return Err(bad("sink format")),
             };
@@ -467,6 +547,7 @@ pub fn read_job(r: &mut impl Read) -> io::Result<Job> {
     // Never trust a count for an allocation: grow as data arrives.
     let mut pieces = Vec::with_capacity(n_pieces.min(1 << 16));
     let mut add = Vec::with_capacity(n_add.min(CHUNK));
+    let (mut head, mut tail) = (Vec::new(), Vec::new());
     loop {
         let (kind, payload) = read_frame(r)?.ok_or_else(|| bad("snapshot cut short"))?;
         match kind {
@@ -486,15 +567,30 @@ pub fn read_job(r: &mut impl Read) -> io::Result<Job> {
                 }
             }
             K_ADD => add.extend_from_slice(&payload),
+            K_HEAD => head.extend_from_slice(&payload),
+            K_TAIL => tail.extend_from_slice(&payload),
             K_END => break,
             _ => return Err(bad("unexpected frame in the snapshot")),
         }
-        if pieces.len() > n_pieces || add.len() > n_add {
+        if pieces.len() > n_pieces
+            || add.len() > n_add
+            || head.len() > splice.0
+            || tail.len() > splice.1
+        {
             return Err(bad("snapshot larger than announced"));
         }
     }
-    if pieces.len() != n_pieces || add.len() != n_add {
+    if pieces.len() != n_pieces || add.len() != n_add || (head.len(), tail.len()) != splice {
         return Err(bad("snapshot incomplete"));
+    }
+    let mut sink = sink;
+    if let Some(Sink {
+        format: SinkFormat::Transformed(t),
+        ..
+    }) = &mut sink
+    {
+        t.head = head;
+        t.tail = tail;
     }
     let add_ok = pieces.iter().filter(|p| p.buf == Buf::Add).all(|p| {
         p.start

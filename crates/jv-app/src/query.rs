@@ -310,6 +310,10 @@ pub struct QueryUi {
     pub planning: Option<Planning>,
     /// A mutation waiting for approval in its preview.
     pub mutation: Option<ReadyMutation>,
+    /// The preview asked for a transformed export instead (the app asks where and starts it).
+    pub export_requested: bool,
+    /// The mutation run is on the general engine: its preview offers no transformed export.
+    general: bool,
     /// Pretty text of the selected output: (index, text, cut).
     detail: Option<(usize, String, bool)>,
 }
@@ -324,6 +328,9 @@ pub struct PanelAction {
     pub replace: bool,
     /// Run on the whole file and change it with the result.
     pub mutate: bool,
+    /// Run on the whole file as a mutation and write the result to a new file (the app asks
+    /// where).
+    pub mutate_export: bool,
     pub jump: Option<u64>,
     pub close: bool,
 }
@@ -454,6 +461,8 @@ impl QueryUi {
         self.mutation_done = None;
         self.planning = None;
         self.mutation = None;
+        self.export_requested = false;
+        self.general = false;
         self.outputs.clear();
         self.total = 0;
         self.progress = Progress::default();
@@ -532,12 +541,87 @@ impl QueryUi {
                 self.started = Some(Instant::now());
                 self.target = Some(shown);
                 self.engine = Some(engine.describe(d.skel.format));
+                self.general = engine == Engine::General;
                 self.mutating = Some(Mutating {
                     target,
                     file,
                     _index: index,
                     label: mutate::label(&filter),
                 });
+            }
+            Err(e) => self.message = Some(format!("Cannot start the jq worker: {e}")),
+        }
+    }
+
+    /// Why a transformed export of `self.text` should not start (checked before the file dialog):
+    /// the filter needs the general engine, or it is already applied to the document — the
+    /// export runs on the pending modifications, so it would run a second time.
+    pub fn mutation_export_blocker(&self, d: &OpenDoc) -> Option<String> {
+        let label = mutate::label(&self.text);
+        if d.src.map.applied().iter().any(|t| t.label == label) {
+            return Some(
+                "this filter is already applied to the document (uncommitted modifications) — a \
+                 transformed export would run it a second time. Use Export… to write the document \
+                 as it is, or undo the mutation first"
+                    .into(),
+            );
+        }
+        match mutate::choose(&d.src, &d.skel, &d.cfg, &self.text) {
+            Err(e) => Some(e),
+            Ok((Engine::Element { .. }, _)) => None,
+            Ok(_) => Some(format!(
+                "Transformed export… writes element-wise mutations ({}) or any filter on NDJSON; \
+                 this one needs the general engine",
+                mutation::SHAPES
+            )),
+        }
+    }
+
+    /// Starts `self.text` on the whole file as a mutation whose result goes into the new file
+    /// `path` instead of the document (ARCHITECTURE.md §16.10): no edit limit, nothing to
+    /// undo. Element-wise mutations and NDJSON only.
+    pub fn start_mutation_export(
+        &mut self,
+        d: &OpenDoc,
+        path: PathBuf,
+        notify: impl Fn() + Send + Sync + 'static,
+    ) {
+        self.clear_run();
+        let filter = self.text.clone();
+        let job = mutate::choose(&d.src, &d.skel, &d.cfg, &filter).and_then(|(engine, target)| {
+            let job = mutate::export_job(&d.path, &d.src, &engine, &target, &filter)?;
+            Ok((engine, target, job))
+        });
+        let (engine, target, job) = match job {
+            Ok(x) => x,
+            Err(e) => {
+                self.message = Some(format!("Not written: {e}"));
+                return;
+            }
+        };
+        if let Some(p) = &job.prefilter {
+            self.used_prefilter = Some((literal_text(p), true));
+        }
+        let shown = Target {
+            label: "the whole file".into(),
+            path: target.path.clone(),
+            offset: target.start,
+            size: target.end - target.start,
+            mode: job.mode,
+        };
+        let caps = Caps {
+            outputs: MAX_OUTPUTS,
+            text_bytes: TEXT_CAP,
+        };
+        let spawned = std::env::current_exe()
+            .and_then(|exe| client::spawn(&exe, job, caps, Some(path.clone()), notify));
+        match spawned {
+            Ok(h) => {
+                self.handle = Some(h);
+                self.started = Some(Instant::now());
+                self.target = Some(shown);
+                self.engine = Some(engine.describe(d.skel.format));
+                self.export = Some(path);
             }
             Err(e) => self.message = Some(format!("Cannot start the jq worker: {e}")),
         }
@@ -912,8 +996,13 @@ impl QueryUi {
         }
     }
 
-    /// [`Self::status`] of a whole-file mutation: engine, progress, prefilter, worker RSS.
+    /// [`Self::status`] of a whole-file mutation (or its transformed export): engine,
+    /// progress, prefilter, worker RSS.
     fn mutation_status(&self, engine: &str) -> (String, bool) {
+        let (what, not) = match &self.export {
+            Some(_) => ("Transformed export", "Not written"),
+            None => ("Whole-file mutation", "Not changed"),
+        };
         let snap = self.snapshot_time.map_or(String::new(), |t| {
             format!(" · index snapshot {} ms", t.as_millis())
         });
@@ -923,7 +1012,7 @@ impl QueryUi {
             let mibs = self.progress.bytes as f64 / el.as_secs_f64().max(1e-3) / (1 << 20) as f64;
             return (
                 format!(
-                    "Whole-file mutation ({engine}) running… {:.1} s · {} read ({mibs:.0} MiB/s){counts} · worker {}{snap}",
+                    "{what} ({engine}) running… {:.1} s · {} read ({mibs:.0} MiB/s){counts} · worker {}{snap}",
                     el.as_secs_f64(),
                     human_bytes(self.progress.bytes),
                     human_bytes(self.progress.rss)
@@ -945,6 +1034,17 @@ impl QueryUi {
             .map_or(String::new(), |d| format!(" in {:.1} s", d.as_secs_f64()));
         match &self.outcome {
             None => (String::new(), false),
+            Some(Outcome::Done { .. }) if self.export.is_some() => (
+                format!(
+                    "Transformed export done{took} ({engine}){counts} · {} changed · worker peak {} · written to {}",
+                    count(self.progress.outputs, "record"),
+                    human_bytes(self.peak_rss),
+                    self.export
+                        .as_deref()
+                        .map_or_else(String::new, |p| p.display().to_string())
+                ),
+                false,
+            ),
             Some(Outcome::Done { .. }) => (
                 format!(
                     "Mutation run done{took} ({engine}){counts} · worker peak {}{snap}",
@@ -953,23 +1053,30 @@ impl QueryUi {
                 false,
             ),
             Some(Outcome::Cancelled) => (
-                format!("Cancelled{took} — nothing was changed{counts}"),
+                format!(
+                    "Cancelled{took} — nothing was {}{counts}",
+                    if self.export.is_some() {
+                        "written"
+                    } else {
+                        "changed"
+                    }
+                ),
                 false,
             ),
             Some(Outcome::CompileError(e)) => (format!("Compile error: {e}"), true),
-            Some(Outcome::Error(e)) => (format!("Not changed: {e}"), true),
+            Some(Outcome::Error(e)) => (format!("{not}: {e}"), true),
             Some(Outcome::StackOverflow) => (
-                "Not changed: the filter recursed too deep (stack overflow)".into(),
+                format!("{not}: the filter recursed too deep (stack overflow)"),
                 true,
             ),
             Some(Outcome::MemoryLimit(m)) => (
                 format!(
-                    "Not changed: the filter needed more than {} — the worker was stopped",
+                    "{not}: the filter needed more than {} — the worker was stopped",
                     human_bytes(*m)
                 ),
                 true,
             ),
-            Some(Outcome::Crashed(s)) => (format!("Not changed: the jq worker failed: {s}"), true),
+            Some(Outcome::Crashed(s)) => (format!("{not}: the jq worker failed: {s}"), true),
         }
     }
 
@@ -1011,7 +1118,15 @@ impl QueryUi {
     /// The mutation preview; `Some` when it is approved (the app commits it).
     pub fn show_mutation(&mut self, ctx: &egui::Context) -> Option<ReadyMutation> {
         let m = self.mutation.as_ref()?;
-        match mutate::show(ctx, &m.plan.preview, &m.label, &m.timing) {
+        let export = if self.general {
+            Err(
+                "Transformed export… writes element-wise mutations and NDJSON; this filter runs \
+                 on the general engine",
+            )
+        } else {
+            Ok(())
+        };
+        match mutate::show(ctx, &m.plan.preview, &m.label, &m.timing, export) {
             mutate::Choice::None => None,
             mutate::Choice::Cancel => {
                 self.mutation = None;
@@ -1019,6 +1134,11 @@ impl QueryUi {
                 None
             }
             mutate::Choice::Apply => self.mutation.take(),
+            mutate::Choice::Export => {
+                self.mutation = None;
+                self.export_requested = true;
+                None
+            }
         }
     }
 
@@ -1063,13 +1183,15 @@ impl QueryUi {
     }
 
     /// `can_replace`: whether the document may be edited now (else why not); `can_mutate`:
-    /// whether the whole file may be changed now.
+    /// whether the whole file may be changed now; `can_mutate_export`: whether a mutation's
+    /// result may be written to a new file now.
     pub fn panel(
         &mut self,
         ui: &mut egui::Ui,
         target: &Result<Target, String>,
         can_replace: Result<(), &str>,
         can_mutate: Result<(), &str>,
+        can_mutate_export: Result<(), &str>,
     ) -> PanelAction {
         let mut act = PanelAction::default();
         ui.horizontal(|ui| {
@@ -1218,6 +1340,30 @@ impl QueryUi {
                 };
                 if resp.clicked() {
                     act.mutate = true;
+                }
+                let blocker = match &can_mutate_export {
+                    Err(e) => Some((*e).to_owned()),
+                    Ok(()) if self.text.trim().is_empty() => Some("Enter a filter".to_owned()),
+                    Ok(()) => None,
+                };
+                let resp = ui
+                    .add_enabled(
+                        blocker.is_none(),
+                        egui::Button::new("Transformed export (whole file)…"),
+                    )
+                    .on_hover_text(
+                        "Run the filter as a whole-file mutation, but write the changed document \
+                         to a new file instead of editing this one: no 10,000-edit limit, \
+                         records the filter leaves alone are copied byte for byte. Element-wise \
+                         shapes (.users[] |= f, del(.users[] | select(…)), …) and any filter on \
+                         NDJSON.",
+                    );
+                let resp = match &blocker {
+                    Some(b) => resp.on_disabled_hover_text(b.as_str()),
+                    None => resp,
+                };
+                if resp.clicked() {
+                    act.mutate_export = true;
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1588,6 +1734,41 @@ mod tests {
         );
         std::fs::remove_file(&f).unwrap();
         assert!(read_replacement(&f, false).is_err());
+    }
+
+    /// QA 8: after Apply, a transformed export with the same filter ran on the pending result and
+    /// applied it twice. It is refused before the file dialog, as is a general-engine filter.
+    #[test]
+    fn transformed_export_refuses_an_applied_filter_and_the_general_engine() {
+        use jv_core::edit::ops::Op;
+        let mut d = open("txtwice.json", r#"{"items":[{"price":1},{"price":2}]}"#);
+        let q = QueryUi {
+            text: ".items[].price |= . * 2".into(),
+            ..QueryUi::default()
+        };
+        assert_eq!(q.mutation_export_blocker(&d), None);
+        let general = QueryUi {
+            text: "sort_by(.x)".into(),
+            ..QueryUi::default()
+        };
+        assert!(
+            general
+                .mutation_export_blocker(&d)
+                .is_some_and(|e| e.contains("general engine"))
+        );
+        d.commit_batch(
+            &[Op::Replace {
+                path: vec![0, 0, 0, 0],
+                value: "2".into(),
+            }],
+            &mutate::label(&q.text),
+        )
+        .unwrap();
+        assert!(
+            q.mutation_export_blocker(&d)
+                .is_some_and(|e| e.contains("already applied"))
+        );
+        drop(d);
     }
 }
 
