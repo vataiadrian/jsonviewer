@@ -19,6 +19,7 @@ mod measure;
 mod mutate;
 mod query;
 mod restore;
+mod textview;
 mod tree;
 mod util;
 mod watch;

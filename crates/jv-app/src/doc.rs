@@ -75,6 +75,8 @@ pub struct OpenDoc {
     pub(crate) restore: Option<Restore>,
     /// Editing session (sidecar journal + the lock on the base file), see `editing.rs`.
     pub(crate) edit: crate::editing::EditState,
+    /// Text view state (position, folds, cursor).
+    pub text: crate::textview::TextState,
 }
 
 /// On open, wait at most this long for the first index delta.
@@ -131,6 +133,7 @@ impl OpenDoc {
             stamp,
             restore: None,
             edit: crate::editing::EditState::default(),
+            text: crate::textview::TextState::default(),
         };
         doc.edit.recovered = recovered;
         doc.edit.read_only = crate::editing::read_only(path);

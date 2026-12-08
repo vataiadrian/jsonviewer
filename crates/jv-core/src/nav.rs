@@ -293,7 +293,21 @@ impl<'a, S: ByteSource + ?Sized> Doc<'a, S> {
 
     /// At most `count` children from ordinal `from`.
     pub fn children(&self, node: NodeRef, from: u64, count: usize) -> Vec<ChildInfo> {
+        self.children_with(node, from, count, |_, _, _, info| info)
+    }
+
+    /// [`Self::children`], mapping each child together with the window and tape it was parsed
+    /// from (`f(bytes, tape, node index, info)`), so a caller can read the child's subtree
+    /// without parsing it again.
+    pub(crate) fn children_with<T>(
+        &self,
+        node: NodeRef,
+        from: u64,
+        count: usize,
+        mut f: impl FnMut(Bytes<'_>, &Tape, usize, ChildInfo) -> T,
+    ) -> Vec<T> {
         let mut out = Vec::with_capacity(count.min(1024));
+        let mut last: Option<(u64, u64)> = None;
         match node {
             NodeRef::Small(s) => {
                 let (w, tape) = self.small_tape(s);
@@ -304,7 +318,7 @@ impl<'a, S: ByteSource + ?Sized> Doc<'a, S> {
                     .take(count)
                 {
                     if let Some(info) = self.info(w.bytes(), &tape, i, ord as u64) {
-                        out.push(info);
+                        out.push(f(w.bytes(), &tape, i, info));
                     }
                 }
             }
@@ -348,7 +362,8 @@ impl<'a, S: ByteSource + ?Sized> Doc<'a, S> {
                             && out.len() < count
                             && let Some(info) = self.info(w.bytes(), &tape, i, ord)
                         {
-                            out.push(info);
+                            last = Some((info.start, info.ordinal));
+                            out.push(f(w.bytes(), &tape, i, info));
                         }
                         ord += 1;
                     }
@@ -370,9 +385,9 @@ impl<'a, S: ByteSource + ?Sized> Doc<'a, S> {
                         },
                     }
                 }
-                if let Some(last) = out.last() {
+                if let Some((start, ordinal)) = last {
                     let mut cur = self.cursor.lock().unwrap_or_else(|e| e.into_inner());
-                    let entry = (idx, last.start, last.ordinal);
+                    let entry = (idx, start, ordinal);
                     match cur.iter_mut().find(|c| c.0 == idx) {
                         Some(c) => *c = entry,
                         None => {
@@ -542,5 +557,6 @@ impl<'a, S: ByteSource + ?Sized> Doc<'a, S> {
         s
     }
 }
+pub mod lines;
 #[cfg(test)]
 mod tests;

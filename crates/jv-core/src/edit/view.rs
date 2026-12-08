@@ -9,7 +9,7 @@ use super::patch::ContainerId;
 use super::pieces::{Anchor, Buf};
 use crate::bytes::{ByteSource, Bytes, Win};
 use crate::config::Format;
-use crate::index::{BigContainer, Checkpoint, ContainerKind, OPEN_END, Skeleton};
+use crate::index::{BigContainer, Checkpoint, ContainerKind, OPEN_END, PrettyLines, Skeleton};
 use crate::source::{Mode, Source};
 use crate::window::{BigInfo, BigLookup};
 use std::borrow::Cow;
@@ -112,6 +112,15 @@ impl<'a> IndexView<'a> {
     fn skel_live(m: &EditMap, o: u64) -> Option<u64> {
         let p = m.patch.skel_fwd(o)?;
         m.pieces.logical(Anchor::Orig(p))
+    }
+
+    /// The indexer's record of a big container, with its pretty line counts (text view). `None`
+    /// for an edited document: the counts do not follow edits yet.
+    pub fn indexed(&self, idx: u32) -> Option<&'a BigContainer> {
+        if self.map.is_some() {
+            return None;
+        }
+        self.skel.container(idx)
     }
 
     pub fn container(&self, idx: u32) -> Option<CView> {
@@ -344,6 +353,7 @@ impl IndexView<'_> {
                 depth: 0,
                 truncated,
                 checkpoints: self.logical_checkpoints(m, code, &c),
+                pretty: PrettyLines::default(),
             };
             if code == 0 {
                 root = Some(bc);

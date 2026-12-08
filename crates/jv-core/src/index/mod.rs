@@ -8,8 +8,8 @@ mod skeleton;
 pub use builder::{Builder, LineCounts};
 pub use parallel::{Stage2Chunk, local_stage2};
 pub use skeleton::{
-    BigContainer, Checkpoint, ContainerKind, ContainerUpdate, LineMark, OPEN_END, Skeleton,
-    SkeletonDelta,
+    BigContainer, Checkpoint, ContainerKind, ContainerUpdate, INLINE_MAX_SPAN, LineCkpt, LineMark,
+    OPEN_END, PrettyLines, Skeleton, SkeletonDelta,
 };
 
 use crate::config::{Format, IndexConfig};
@@ -456,5 +456,7 @@ pub fn spawn_index_file(
     Ok(IndexHandle { events: rx, cancel })
 }
 
+#[cfg(test)]
+mod pretty_tests;
 #[cfg(test)]
 pub(crate) mod tests;

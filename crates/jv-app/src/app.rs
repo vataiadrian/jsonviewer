@@ -40,6 +40,8 @@ struct ExportJob {
 const PREAD_DEFAULT: bool = cfg!(unix);
 /// The Unix key is new, so an older stored `false` (from when mmap was the default everywhere)
 /// doesn't keep the risky mode.
+const TEXT_VIEW_KEY: &str = "text_view";
+const INLINE_KEY: &str = "text_inline";
 const PREAD_KEY: &str = if cfg!(unix) { "pread_unix" } else { "pread" };
 
 const MMAP_HELP: &str = if cfg!(unix) {
@@ -206,6 +208,14 @@ pub struct App {
     pub error: Option<String>,
     pub status: Option<(String, Instant)>,
     pub dark: bool,
+    /// The window title last sent (see `sync_title`).
+    title: String,
+    /// The text view was drawn last: the tree follows its cursor when shown again.
+    was_text: bool,
+    /// Text view instead of the tree (Ctrl+2 / Ctrl+1; persisted, text by default).
+    pub text_view: bool,
+    /// Text view: short leaf containers on one line (persisted, on by default).
+    pub inline: bool,
     /// User setting: pread mode instead of mmap (persisted; default per platform, see
     /// [`PREAD_DEFAULT`]). `--no-mmap` / `--mmap` override it for one run.
     pub prefer_pread: bool,
@@ -268,6 +278,16 @@ impl App {
             error: None,
             status: None,
             dark,
+            title: String::new(),
+            was_text: false,
+            text_view: cc
+                .storage
+                .and_then(|s| eframe::get_value::<bool>(s, TEXT_VIEW_KEY))
+                .unwrap_or(true),
+            inline: cc
+                .storage
+                .and_then(|s| eframe::get_value::<bool>(s, INLINE_KEY))
+                .unwrap_or(true),
             prefer_pread: cc
                 .storage
                 .and_then(|s| eframe::get_value::<bool>(s, PREAD_KEY))
@@ -815,8 +835,42 @@ impl App {
                     ));
                 }
                 TreeAction::CollapseSubtree(p) => d.collapse(&p),
+                TreeAction::CopyText => {
+                    let layout = jv_core::nav::lines::Layout {
+                        inline: self.inline,
+                    };
+                    if let Some((t, cut)) = d.text_selection(layout) {
+                        let n = t.len() as u64;
+                        ctx.copy_text(t);
+                        self.flash(if cut {
+                            format!("Copied the first {} of the selection", human_bytes(n))
+                        } else {
+                            format!("Copied to clipboard ({})", human_bytes(n))
+                        });
+                    }
+                }
+                TreeAction::Reload => {
+                    self.reload();
+                    return;
+                }
+                TreeAction::OpenIn(dir) => {
+                    if let Some(p) = Self::open_dialog().set_directory(dir).pick_file() {
+                        self.open(p);
+                    }
+                    return;
+                }
             }
         }
+    }
+
+    /// The Open dialog, with the JSON file types first.
+    fn open_dialog() -> rfd::FileDialog {
+        rfd::FileDialog::new()
+            .add_filter(
+                "JSON / NDJSON",
+                &["json", "jsonl", "ndjson", "ldjson", "txt", "log"],
+            )
+            .add_filter("All files", &["*"])
     }
 
     /// Subtree above 64 MiB: save to a file instead of the clipboard.
@@ -999,6 +1053,15 @@ impl App {
                     )
                 };
                 self.flash(format!("{head}{tail}"));
+                // The text view's line counts come from the index, which the save does not
+                // update: read the saved file again (the selection is kept).
+                if pending == 0
+                    && self.text_view
+                    && self.doc.as_ref().is_some_and(|d| !d.src.map.is_identity())
+                {
+                    self.reload();
+                    self.flash(format!("{head}{tail}"));
+                }
                 true
             }
             Err(e) => {
@@ -1590,13 +1653,7 @@ impl App {
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             if ui.button("Open…").clicked()
-                && let Some(p) = rfd::FileDialog::new()
-                    .add_filter(
-                        "JSON / NDJSON",
-                        &["json", "jsonl", "ndjson", "ldjson", "txt", "log"],
-                    )
-                    .add_filter("All files", &["*"])
-                    .pick_file()
+                && let Some(p) = Self::open_dialog().pick_file()
             {
                 self.open(p);
             }
@@ -1614,6 +1671,32 @@ impl App {
             ui.separator();
             let has_doc = self.doc.is_some();
             if ui
+                .selectable_label(!self.text_view, "Tree")
+                .on_hover_text("Ctrl+1 — expandable tree")
+                .clicked()
+            {
+                self.text_view = false;
+            }
+            if ui
+                .selectable_label(self.text_view, "Text")
+                .on_hover_text(
+                    "Ctrl+2 — the document as text, like in an editor: fold with the arrows in the margin or Ctrl+Shift+[ / ], go to line with Ctrl+G, select with the mouse or Shift+arrows, copy with Ctrl+C",
+                )
+                .clicked()
+            {
+                self.text_view = true;
+            }
+            if self.text_view {
+                ui.checkbox(&mut self.inline, "Short arrays on one line")
+                    .on_hover_text(
+                        "Arrays and objects of a few plain values (up to 120 bytes) on one line, e.g. [x, y, z]. Off: every value on its own line, like a formatter would print it.",
+                    );
+            }
+            ui.separator();
+            // Tree-only buttons: the text view folds from its gutter (and keeps the toolbar
+            // narrow enough for a half-screen window).
+            if !self.text_view
+                && ui
                 .add_enabled(has_doc, egui::Button::new("Expand"))
                 .on_hover_text(
                     "Under the selection (or the root), max 10,000 containers / 5 levels",
@@ -1625,7 +1708,8 @@ impl App {
                 let n = d.expand_all(&p, 10_000, 5);
                 self.flash(format!("{} expanded", count(n as u64, "container")));
             }
-            if ui
+            if !self.text_view
+                && ui
                 .add_enabled(has_doc, egui::Button::new("Collapse"))
                 .on_hover_text("Collapse all")
                 .clicked()
@@ -1691,6 +1775,10 @@ impl App {
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // A narrow window drops these settings rather than drawing them over the buttons.
+                if ui.available_width() < 100.0 {
+                    return;
+                }
                 let label = if self.dark {
                     "Light theme"
                 } else {
@@ -1703,6 +1791,9 @@ impl App {
                     } else {
                         ThemePreference::Light
                     });
+                }
+                if ui.available_width() < 80.0 {
+                    return;
                 }
                 // pread mode (no mmap) — takes effect from the next open.
                 let resp = ui
@@ -1740,16 +1831,18 @@ impl App {
                 ScopeUi::Values => "text in a value…",
                 ScopeUi::Pair => "key (exact)",
             };
+            // The fields give way in a narrow window so Find / Previous / Next / Close still fit.
+            let room = (ui.available_width() - 330.0).clamp(120.0, 320.0);
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut self.search.text)
-                    .desired_width(if pair { 160.0 } else { 320.0 })
+                    .desired_width(if pair { room / 2.0 } else { room })
                     .hint_text(hint),
             );
             let value_resp = pair.then(|| {
                 ui.label("=");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.search.value_text)
-                        .desired_width(160.0)
+                        .desired_width(room / 2.0)
                         .hint_text("value contains…"),
                 )
                 .on_hover_text("Empty: any value")
@@ -1881,14 +1974,43 @@ impl App {
         }
     }
 
+    /// Window title: the open file, with `●` while it has uncommitted modifications (like an
+    /// editor tab).
+    fn sync_title(&mut self, ctx: &egui::Context) {
+        let title = self.doc.as_ref().map_or_else(
+            || "jsonviewer".to_owned(),
+            |d| {
+                let name = d.path.file_name().map_or_else(
+                    || d.path.display().to_string(),
+                    |n| n.to_string_lossy().into_owned(),
+                );
+                let dot = if d.src.map.pending() > 0 { "● " } else { "" };
+                format!("{dot}{name} — jsonviewer")
+            },
+        );
+        if self.title != title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
+    }
+
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         let mem = self.sample_memory(false);
         let peak = self.peak_ws;
         let mut jump_error: Option<u64> = None;
+        // Room kept on the right for the RAM / UI labels (and the text view's position).
+        let text_status =
+            self.text_view && self.doc.as_ref().is_some_and(|d| d.text.status.is_some());
+        let reserve = if text_status { 800.0 } else { 560.0 };
         ui.horizontal(|ui| {
             if let Some(d) = &self.doc {
                 let name = d.path.file_name().map_or_else(|| d.path.display().to_string(), |n| n.to_string_lossy().into_owned());
                 ui.label(RichText::new(name).strong());
+                let pending = d.src.map.pending();
+                if pending > 0 {
+                    ui.label(RichText::new("●").strong())
+                        .on_hover_text(format!("{} not saved yet", count(pending as u64, "modification")));
+                }
                 ui.label(human_bytes(d.src.len()));
                 ui.label(match d.skel.format {
                     jv_core::Format::Json => "JSON",
@@ -1926,7 +2048,7 @@ impl App {
                     // visible during
                     // reindexing too.
                     if let Some(m) = &flash {
-                        let max = (ui.available_width() - 560.0).max(120.0);
+                        let max = (ui.available_width() - reserve).max(120.0);
                         ui.add_sized(
                             [max, ui.spacing().interact_size.y],
                             egui::Label::new(RichText::new(m).italics()).truncate(),
@@ -1937,16 +2059,21 @@ impl App {
                     // Fresh feedback (e.g. "Saved in place …") replaces the
                     // static metrics;
                     // room is left for the RAM / UI labels on the right.
-                    let max = (ui.available_width() - 560.0).max(120.0);
+                    let max = (ui.available_width() - reserve).max(120.0);
                     ui.add_sized(
                         [max, ui.spacing().interact_size.y],
                         egui::Label::new(RichText::new(m).italics()).truncate(),
                     )
                     .on_hover_text(m);
-                } else if let Some(t) = d.indexed_after {
+                } else if let Some(t) = d.indexed_after
+                    && ui.available_width() > reserve
+                {
                     ui.label(format!("index done: {:.2} s", t.as_secs_f64()));
                 }
-                if flash.is_none() && let Some(t) = d.first_rows_after {
+                if flash.is_none()
+                    && ui.available_width() > reserve
+                    && let Some(t) = d.first_rows_after
+                {
                     ui.label(format!("first rows: {} ms", t.as_millis()));
                 }
                 if let Some(e) = &d.index_error {
@@ -1969,6 +2096,23 @@ impl App {
                 ui.label("Drop a JSON / NDJSON file here, or press the Open… button.");
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if self.text_view
+                    && let Some(d) = &self.doc
+                    && let Some(pos) = &d.text.status
+                {
+                    // Like an editor's status bar: position, indentation, encoding, line ends.
+                    if let Some(eol) = d.text.eol {
+                        ui.label(eol).on_hover_text("Line ends in the file (the text view and copying use LF)");
+                    }
+                    ui.label("UTF-8");
+                    ui.label("Spaces: 2").on_hover_text("Indentation of the text view");
+                    ui.label(RichText::new(pos).strong());
+                    ui.separator();
+                }
+                // Narrow window: the diagnostics give way to the file's own information.
+                if ui.available_width() < 520.0 {
+                    return;
+                }
                 if let Some((ws, private)) = mem {
                     ui.label(format!("RAM: {} (peak {}) · private {}", human_bytes(ws), human_bytes(peak), human_bytes(private)))
                         .on_hover_text("Working set / RSS: also includes the currently touched pages of the mmapped file (shared, the OS can reclaim them at any time). Private: the process's own allocations.");
@@ -2000,6 +2144,7 @@ impl eframe::App for App {
         if self.first_frame_after.is_none() {
             self.first_frame_after = Some(self.t0.elapsed());
         }
+        self.sync_title(&ctx);
         // Drag & drop
         let dropped: Option<PathBuf> =
             ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()));
@@ -2010,11 +2155,17 @@ impl eframe::App for App {
             self.search.open = true;
             self.search.focus = true;
         }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Num1)) {
+            self.text_view = false;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Num2)) {
+            self.text_view = true;
+        }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::J)) && self.doc.is_some() {
             self.toggle_query();
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::O))
-            && let Some(p) = rfd::FileDialog::new().pick_file()
+            && let Some(p) = Self::open_dialog().pick_file()
         {
             self.open(p);
         }
@@ -2183,7 +2334,22 @@ impl eframe::App for App {
                             self.error = Some(e.to_string());
                         }
                     }
-                    Some(d) => actions = d.show_tree(ui, &pal, keyboard, editing),
+                    Some(d) if self.text_view => {
+                        self.was_text = true;
+                        let layout = jv_core::nav::lines::Layout { inline: self.inline };
+                        actions = d.show_text(ui, &pal, keyboard, layout);
+                    }
+                    Some(d) => {
+                        // Back from the text view: the tree opens at the text cursor's node.
+                        if std::mem::take(&mut self.was_text)
+                            && let Some(p) = d.view.selected.clone()
+                            && let Some(row) = d.reveal_path(&p)
+                        {
+                            d.view.top_row = row.saturating_sub(d.view.visible_rows / 2);
+                            d.view.frac = 0.0;
+                        }
+                        actions = d.show_tree(ui, &pal, keyboard, editing);
+                    }
                     None => {
                         ui.centered_and_justified(|ui| {
                             ui.label(
@@ -2216,6 +2382,8 @@ impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, "dark", &self.dark);
         eframe::set_value(storage, PREAD_KEY, &self.prefer_pread);
+        eframe::set_value(storage, TEXT_VIEW_KEY, &self.text_view);
+        eframe::set_value(storage, INLINE_KEY, &self.inline);
     }
 
     /// The window clear color follows the theme (fixed dark by default).

@@ -555,6 +555,10 @@ fn snapshot_round_trip_and_damage() {
     want.line_table.clear();
     want.errors.clear();
     want.error_count = 0;
+    // Pretty line counts are for the text view; the jq worker does not get them.
+    for c in &mut want.containers {
+        c.pretty = crate::index::PrettyLines::default();
+    }
     assert_eq!(s.skel.containers, want.containers);
     assert_eq!(s.cfg.big_threshold, 64);
     assert!(

@@ -2,8 +2,8 @@
 //! (typically 6–10× fewer items), and also records grammar errors with recovery.
 
 use super::skeleton::{
-    BigContainer, Checkpoint, ContainerKind, ContainerUpdate, LineMark, OPEN_END, Skeleton,
-    SkeletonDelta,
+    BigContainer, Checkpoint, ContainerKind, ContainerUpdate, INLINE_MAX_SPAN, LineCkpt, LineMark,
+    OPEN_END, PrettyLines, Skeleton, SkeletonDelta,
 };
 use crate::config::{Format, IndexConfig};
 use crate::error::{ErrorKind, ParseError};
@@ -29,8 +29,14 @@ pub(super) struct Frame {
     pub(super) first_child: Option<u64>,
     pub(super) last_ckpt: u64,
     /// Checkpoints before promotion (ordinal > 0). Only allocates for containers with span > C.
-    pub(super) ckpts: Vec<Checkpoint>,
+    /// With their pretty line counts (one vector: a frame is pushed per container).
+    pub(super) ckpts: Vec<(Checkpoint, LineCkpt)>,
     pub(super) skel: Option<u32>,
+    /// Pretty lines of the children beyond one per child (added when a non-empty container child
+    /// closes), and the lines the one-line layout saves among them. Kept off the per-value path:
+    /// the children's lines are `child_count + extra`.
+    pub(super) extra: u64,
+    pub(super) saved: u64,
 }
 
 impl Frame {
@@ -49,6 +55,8 @@ impl Frame {
             last_ckpt: 0,
             ckpts: Vec::new(),
             skel: None,
+            extra: 0,
+            saved: 0,
         }
     }
 }
@@ -91,6 +99,19 @@ impl LineCounts {
     }
 }
 
+/// Pretty lines of a closing container and the lines its subtree saves in the one-line layout
+/// (see [`PrettyLines`]). A truncated container keeps a (synthetic) closing line and is never
+/// shown on one line.
+pub(super) fn pretty_of(f: &Frame, end: u64, truncated: bool) -> (u64, u64) {
+    if f.child_count == 0 {
+        return (1, f.saved);
+    }
+    let lines = f.child_count + f.extra + 2;
+    // Leaf: every child is one line (`extra == 0`), so none was shown on one line either.
+    let inline = !truncated && f.extra == 0 && end.saturating_sub(f.start) <= INLINE_MAX_SPAN;
+    (lines, if inline { f.saved + lines - 1 } else { f.saved })
+}
+
 pub struct Builder {
     big_threshold: u64,
     checkpoint_gap: u64,
@@ -127,6 +148,7 @@ impl Builder {
             depth: 0,
             truncated: false,
             checkpoints: Vec::new(),
+            pretty: PrettyLines::default(),
         });
         let mut root = Frame::new(0, ContainerKind::Root);
         root.skel = Some(0);
@@ -185,14 +207,8 @@ impl Builder {
         self.promote(pos);
         match tok_kind(b) {
             Tok::Newline => self.newline(pos, string_reset),
-            Tok::ObjOpen => {
-                self.value_start(pos);
-                self.stack.push(Frame::new(pos, ContainerKind::Object));
-            }
-            Tok::ArrOpen => {
-                self.value_start(pos);
-                self.stack.push(Frame::new(pos, ContainerKind::Array));
-            }
+            Tok::ObjOpen => self.open(pos, ContainerKind::Object),
+            Tok::ArrOpen => self.open(pos, ContainerKind::Array),
             Tok::ObjClose => self.close(pos, ContainerKind::Object),
             Tok::ArrClose => self.close(pos, ContainerKind::Array),
             Tok::Comma => self.comma(pos),
@@ -218,6 +234,11 @@ impl Builder {
             }
             Tok::Scalar => self.value_start(pos),
         }
+    }
+
+    fn open(&mut self, pos: u64, kind: ContainerKind) {
+        self.value_start(pos);
+        self.stack.push(Frame::new(pos, kind));
     }
 
     pub(super) fn is_ndjson(&self) -> bool {
@@ -260,13 +281,18 @@ impl Builder {
                 break;
             };
             let mut checkpoints = Vec::with_capacity(f.ckpts.len() + 1);
+            let mut marks = Vec::with_capacity(f.ckpts.len() + 1);
             if let Some(first) = f.first_child {
                 checkpoints.push(Checkpoint {
                     offset: first,
                     ordinal: 0,
                 });
+                marks.push(LineCkpt::default());
             }
-            checkpoints.append(&mut f.ckpts);
+            for (ck, m) in f.ckpts.drain(..) {
+                checkpoints.push(ck);
+                marks.push(m);
+            }
             f.skel = Some(idx);
             self.skel.containers.push(BigContainer {
                 start: f.start,
@@ -277,6 +303,11 @@ impl Builder {
                 depth,
                 truncated: false,
                 checkpoints,
+                pretty: PrettyLines {
+                    lines: 0,
+                    saved: 0,
+                    marks,
+                },
             });
             self.promoted += 1;
         }
@@ -289,6 +320,10 @@ impl Builder {
         };
         let ordinal = f.child_count;
         f.child_count += 1;
+        let mark = LineCkpt {
+            lines_before: ordinal + f.extra,
+            saved_before: f.saved,
+        };
         let ckpt = if ordinal == 0 {
             f.first_child = Some(pos);
             f.last_ckpt = pos;
@@ -311,12 +346,13 @@ impl Builder {
                     c.child_count = f.child_count;
                     if let Some(ck) = ckpt {
                         c.checkpoints.push(ck);
+                        c.pretty.marks.push(mark);
                     }
                 }
             }
             None => {
                 if let Some(ck) = ckpt.filter(|c| c.ordinal > 0) {
-                    f.ckpts.push(ck);
+                    f.ckpts.push((ck, mark));
                 }
             }
         }
@@ -355,11 +391,18 @@ impl Builder {
         }
         let Some(f) = self.stack.pop() else { return };
         self.promoted = self.promoted.min(self.stack.len());
+        let (lines, saved) = pretty_of(&f, end, truncated);
+        if let Some(p) = self.stack.last_mut() {
+            p.extra += lines - 1;
+            p.saved += saved;
+        }
         if let Some(idx) = f.skel {
             if let Some(c) = self.skel.containers.get_mut(idx as usize) {
                 c.end = end;
                 c.child_count = f.child_count;
                 c.truncated = truncated;
+                c.pretty.lines = lines;
+                c.pretty.saved = saved;
             }
             self.dirty.push(idx);
         }
@@ -452,10 +495,13 @@ impl Builder {
             }
         }
         if let Some(root) = self.stack.first() {
-            let count = root.child_count;
+            let (count, lines, saved) =
+                (root.child_count, root.child_count + root.extra, root.saved);
             if let Some(c) = self.skel.containers.first_mut() {
                 c.end = len;
                 c.child_count = count;
+                c.pretty.lines = lines;
+                c.pretty.saved = saved;
             }
         }
         self.dirty.push(0);
@@ -494,6 +540,9 @@ impl Builder {
                 end: c.end,
                 truncated: c.truncated,
                 new_checkpoints: c.checkpoints.get(*seen..).unwrap_or(&[]).to_vec(),
+                lines: c.pretty.lines,
+                saved: c.pretty.saved,
+                new_marks: c.pretty.marks.get(*seen..).unwrap_or(&[]).to_vec(),
             });
             *seen = c.checkpoints.len();
         }
