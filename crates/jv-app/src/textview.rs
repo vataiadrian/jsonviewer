@@ -1205,15 +1205,23 @@ mod tests {
 
         fn row_text(&mut self, i: usize) -> String {
             let st = &mut self.doc.text;
-            let doc = Doc::with_index(&self.doc.src, self.doc.src.index(&self.doc.skel), &self.doc.cfg);
-            let key = (self.doc.version, self.doc.skel.indexed_until ^ u64::from(self.doc.skel.complete));
+            let doc = Doc::with_index(
+                &self.doc.src,
+                self.doc.src.index(&self.doc.skel),
+                &self.doc.cfg,
+            );
+            let key = (
+                self.doc.version,
+                self.doc.skel.indexed_until ^ u64::from(self.doc.skel.complete),
+            );
             let top = st.top;
             let v = st.lines(&doc, key, top, i + 1, self.l);
             v[i].text.text()
         }
     }
 
-    const SAMPLE: &str = r#"{"a": 1, "list": [{"x": 1, "y": [1, 2]}, {"x": 2, "y": [3, 4]}], "z": "end"}"#;
+    const SAMPLE: &str =
+        r#"{"a": 1, "list": [{"x": 1, "y": [1, 2]}, {"x": 2, "y": [3, 4]}], "z": "end"}"#;
 
     #[test]
     fn click_folds_and_drag_selects() {
@@ -1243,8 +1251,11 @@ mod tests {
         let l = h.l;
         let (text, cut) = h.doc.text_selection(l).unwrap();
         assert!(!cut);
-        assert_eq!(text, "\"a\": 1,
-  \"list\"");
+        assert_eq!(
+            text,
+            "\"a\": 1,
+  \"list\""
+        );
 
         // Ctrl+C asks the app to copy the selection.
         h.frame(vec![Event::Key {
@@ -1270,6 +1281,36 @@ mod tests {
         h.frame(vec![]);
         assert_eq!(h.doc.text.cursor.line, 10);
         assert_eq!(h.doc.view.selected.as_deref(), Some(&[0, 1, 1][..]));
+    }
+
+    fn key(key: Key, modifiers: Modifiers) -> Event {
+        Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn go_to_line_and_fold_keys() {
+        let mut h = Harness::new(SAMPLE, "goto.json");
+        h.frame(vec![key(Key::G, Modifiers::COMMAND)]);
+        h.frame(vec![]);
+        h.frame(vec![Event::Text("9".into())]);
+        h.frame(vec![key(Key::Enter, Modifiers::NONE)]);
+        h.frame(vec![]);
+        assert!(h.doc.text.goto.is_none());
+        assert_eq!(h.doc.text.cursor.line, 8);
+        assert_eq!(h.doc.view.selected.as_deref(), Some(&[0, 1, 1, 0][..]));
+        // Ctrl+Shift+[ folds the container around the cursor's line, ] unfolds it.
+        let fold = Modifiers::COMMAND | Modifiers::SHIFT;
+        h.frame(vec![key(Key::OpenBracket, fold)]);
+        assert_eq!(h.doc.text.cursor.line, 7);
+        assert_eq!(h.row_text(7 - h.doc.text.top as usize), "    { … }");
+        h.frame(vec![key(Key::CloseBracket, fold)]);
+        assert_eq!(h.row_text(8 - h.doc.text.top as usize), "      \"x\": 2,");
     }
 
     #[test]
