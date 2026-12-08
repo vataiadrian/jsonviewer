@@ -32,12 +32,11 @@ pub(super) struct Frame {
     /// With their pretty line counts (one vector: a frame is pushed per container).
     pub(super) ckpts: Vec<(Checkpoint, LineCkpt)>,
     pub(super) skel: Option<u32>,
-    /// Pretty lines of the children so far (each counted as 1 when it starts, a container child
-    /// adds the rest when it closes) and the lines the one-line layout saves among them.
-    pub(super) lines: u64,
+    /// Pretty lines of the children beyond one per child (added when a non-empty container child
+    /// closes), and the lines the one-line layout saves among them. Kept off the per-value path:
+    /// the children's lines are `child_count + extra`.
+    pub(super) extra: u64,
     pub(super) saved: u64,
-    /// A child container was opened: this container is not a leaf, never shown on one line.
-    pub(super) has_container_child: bool,
 }
 
 impl Frame {
@@ -56,9 +55,8 @@ impl Frame {
             last_ckpt: 0,
             ckpts: Vec::new(),
             skel: None,
-            lines: 0,
+            extra: 0,
             saved: 0,
-            has_container_child: false,
         }
     }
 }
@@ -108,9 +106,9 @@ pub(super) fn pretty_of(f: &Frame, end: u64, truncated: bool) -> (u64, u64) {
     if f.child_count == 0 {
         return (1, f.saved);
     }
-    let lines = f.lines + 2;
-    let inline =
-        !truncated && !f.has_container_child && end.saturating_sub(f.start) <= INLINE_MAX_SPAN;
+    let lines = f.child_count + f.extra + 2;
+    // Leaf: every child is one line (`extra == 0`), so none was shown on one line either.
+    let inline = !truncated && f.extra == 0 && end.saturating_sub(f.start) <= INLINE_MAX_SPAN;
     (lines, if inline { f.saved + lines - 1 } else { f.saved })
 }
 
@@ -240,9 +238,6 @@ impl Builder {
 
     fn open(&mut self, pos: u64, kind: ContainerKind) {
         self.value_start(pos);
-        if let Some(f) = self.stack.last_mut() {
-            f.has_container_child = true;
-        }
         self.stack.push(Frame::new(pos, kind));
     }
 
@@ -326,10 +321,9 @@ impl Builder {
         let ordinal = f.child_count;
         f.child_count += 1;
         let mark = LineCkpt {
-            lines_before: f.lines,
+            lines_before: ordinal + f.extra,
             saved_before: f.saved,
         };
-        f.lines += 1;
         let ckpt = if ordinal == 0 {
             f.first_child = Some(pos);
             f.last_ckpt = pos;
@@ -399,7 +393,7 @@ impl Builder {
         self.promoted = self.promoted.min(self.stack.len());
         let (lines, saved) = pretty_of(&f, end, truncated);
         if let Some(p) = self.stack.last_mut() {
-            p.lines += lines - 1;
+            p.extra += lines - 1;
             p.saved += saved;
         }
         if let Some(idx) = f.skel {
@@ -501,7 +495,8 @@ impl Builder {
             }
         }
         if let Some(root) = self.stack.first() {
-            let (count, lines, saved) = (root.child_count, root.lines, root.saved);
+            let (count, lines, saved) =
+                (root.child_count, root.child_count + root.extra, root.saved);
             if let Some(c) = self.skel.containers.first_mut() {
                 c.end = len;
                 c.child_count = count;

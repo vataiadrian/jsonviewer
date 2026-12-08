@@ -133,7 +133,7 @@ fn open_kind(kind: Tok) -> ContainerKind {
 fn close_segment(b: &Builder, o: &Open, last_tok: u32, tail: bool) -> Segment {
     let (extra_lines, extra_saved) = match (tail, b.stack.first()) {
         (false, Some(root)) => (
-            u32::try_from(root.lines - o.root_lines).unwrap_or(NONE),
+            u32::try_from(root.extra - o.root_lines).unwrap_or(NONE),
             u32::try_from(root.saved - o.root_saved).unwrap_or(NONE),
         ),
         _ => (0, 0),
@@ -180,7 +180,7 @@ pub fn local_stage2(bytes: &[u8], base: u64, toks: &ChunkTokens, cfg: &IndexConf
                     errors: b.skel.errors.len(),
                     error_count: b.skel.error_count,
                     last_str_tok: NONE,
-                    root_lines: b.stack.first().map_or(0, |f| f.lines),
+                    root_lines: b.stack.first().map_or(0, |f| f.extra),
                     root_saved: b.stack.first().map_or(0, |f| f.saved),
                 });
                 // The effect on the outer frame (value_start) is applied by the stitcher.
@@ -310,8 +310,7 @@ impl Builder {
         //    state/error).
         self.value_start(open_pos);
         if let Some(top) = self.stack.last_mut() {
-            top.has_container_child = true;
-            top.lines += u64::from(seg.extra_lines);
+            top.extra += u64::from(seg.extra_lines);
             top.saved += u64::from(seg.extra_saved);
         }
         // 3) Splice in the segment's containers: shift index, parent and depth.

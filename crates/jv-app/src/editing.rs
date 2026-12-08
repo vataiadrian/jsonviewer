@@ -1070,7 +1070,10 @@ mod tests {
     #[test]
     fn reopen_with_sidecar_indexes_the_whole_file() {
         for mode in [Mode::Mmap, Mode::Pread] {
-            for value in ["\"s\"", "\"a string value much longer than the replaced object\""] {
+            for value in [
+                "\"s\"",
+                "\"a string value much longer than the replaced object\"",
+            ] {
                 let p = dir().join(format!("reopen-len-{mode:?}-{}.json", value.len()));
                 let original = "{
   \"a\": {

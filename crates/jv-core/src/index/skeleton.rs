@@ -31,7 +31,8 @@ pub struct LineMark {
 }
 
 /// Largest raw span (bytes, brackets included) of a leaf container that the text view may show
-/// on one line (`[1.5, 2.0, 3.25]`). A leaf container has no container children. The rule is
+/// on one line (`[1.5, 2.0, 3.25]`). A leaf container has only one-line children (scalars and
+/// empty containers). The rule is
 /// structural, so the indexer and the window parser agree on it; changing it needs a reindex.
 pub const INLINE_MAX_SPAN: u64 = 120;
 

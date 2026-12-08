@@ -118,7 +118,7 @@ fn lines_of(n: &ONode) -> (u64, u64) {
         lines += l;
         saved += s;
     }
-    let leaf = n.children.iter().all(|c| !c.container);
+    let leaf = n.children.iter().all(|c| c.children.is_empty());
     if leaf && n.end - n.start <= INLINE_MAX_SPAN {
         saved += lines - 1;
     }
