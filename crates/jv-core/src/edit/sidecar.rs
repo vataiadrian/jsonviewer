@@ -209,12 +209,14 @@ pub fn base_matches(header: &Header, f: &File, fp: &Fingerprint) -> bool {
     if header.base == *fp {
         return true;
     }
+    only_mtime_differs(header, fp) && header.content.is_some() && content_crc(f) == header.content
+}
+
+/// Whether the base file `fp` differs from the one `header` was written against in its mtime
+/// only: same size, volume, file id and content samples.
+pub fn only_mtime_differs(header: &Header, fp: &Fingerprint) -> bool {
     let b = &header.base;
-    let only_mtime = b.len == fp.len
-        && b.volume == fp.volume
-        && b.file_id == fp.file_id
-        && b.samples == fp.samples;
-    only_mtime && header.content.is_some() && content_crc(f) == header.content
+    b.len == fp.len && b.volume == fp.volume && b.file_id == fp.file_id && b.samples == fp.samples
 }
 
 impl Header {
