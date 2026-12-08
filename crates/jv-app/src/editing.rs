@@ -797,6 +797,8 @@ impl OpenDoc {
         }
         self.edit.conflict = None;
         self.src.map.reset();
+        // The file as it is now, not as it was at open: it may have changed again since.
+        self.edit.base = None;
         self.edit.trust_date = true;
         self.load_sidecar();
         self.edit.trust_date = false;
@@ -2322,6 +2324,21 @@ mod e2_tests {
         assert!(d.edit.conflict.as_ref().is_some_and(|c| c.unverified));
         assert_eq!(d.src.map.pending(), 0);
         assert!(export_cli(&p, std::ffi::OsStr::new("-")).is_err());
+        // Changed again (another size) between the conflict and "Load anyway": refused, and the
+        // sidecar is not re-anchored to the stale fingerprint.
+        let original = std::fs::read(&p).unwrap();
+        let mut grown = original.clone();
+        grown.push(b' ');
+        std::fs::write(&p, &grown).unwrap();
+        assert!(d.load_trusting_date().is_err());
+        assert_eq!(d.src.map.pending(), 0);
+        drop(d);
+        std::fs::write(&p, &original).unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+        f.set_modified(later + Duration::from_secs(30)).unwrap();
+        drop(f);
+        let mut d = open(&p, Mode::Pread);
+        assert!(d.edit.conflict.as_ref().is_some_and(|c| c.unverified));
         d.load_trusting_date().unwrap();
         drop(d);
         let d = open(&p, Mode::Pread);
