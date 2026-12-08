@@ -25,6 +25,8 @@ pub const MAGIC: [u8; 8] = *b"JVEDIT\0\x1A";
 pub const VERSION: u16 = 3;
 const VERSION_PLAIN: u16 = 2;
 pub(crate) const SLOT: usize = 4096;
+/// Bytes a sidecar needs before even one header slot can be read: a shorter one was cut short.
+pub const HEADER_LEN: u64 = SLOT as u64;
 const RECORDS_AT: u64 = 2 * SLOT as u64;
 pub const SAMPLES: usize = 64;
 const SAMPLE_LEN: usize = 4096;
