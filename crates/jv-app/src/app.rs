@@ -1819,113 +1819,123 @@ impl App {
         let mut nav: Option<bool> = None;
         let mut close = false;
         ui.horizontal(|ui| {
-            ui.label("Search:");
-            for (scope, label, tip) in ScopeUi::ALL {
-                ui.selectable_value(&mut self.search.scope, scope, label)
-                    .on_hover_text(tip);
-            }
-            let pair = self.search.scope == ScopeUi::Pair;
-            let hint = match self.search.scope {
-                ScopeUi::All => "key or value…",
-                ScopeUi::Keys => "text in a key…",
-                ScopeUi::Values => "text in a value…",
-                ScopeUi::Pair => "key (exact)",
-            };
-            // The fields give way in a narrow window so Find / Previous / Next / Close still fit.
-            let room = (ui.available_width() - 330.0).clamp(120.0, 320.0);
-            let resp = ui.add(
-                egui::TextEdit::singleline(&mut self.search.text)
-                    .desired_width(if pair { room / 2.0 } else { room })
-                    .hint_text(hint),
-            );
-            let value_resp = pair.then(|| {
-                ui.label("=");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.search.value_text)
-                        .desired_width(room / 2.0)
-                        .hint_text("value contains…"),
-                )
-                .on_hover_text("Empty: any value")
-            });
-            if self.search.focus {
-                resp.request_focus();
-                self.search.focus = false;
-            }
-            let fields = [Some(&resp), value_resp.as_ref()];
-            self.search.has_focus = fields.iter().flatten().any(|r| r.has_focus());
-            let entered = fields.iter().flatten().any(|r| r.lost_focus())
-                && ui.input(|i| i.key_pressed(Key::Enter));
-            if entered {
-                let same = self.search.query.as_ref() == Some(&self.search.query());
-                if same && !self.search.hits.is_empty() {
-                    nav = Some(!ui.input(|i| i.modifiers.shift));
-                } else {
-                    start = true;
-                }
-                // Keep typing where Enter was pressed.
-                match &value_resp {
-                    Some(v) if v.lost_focus() => v.request_focus(),
-                    _ => self.search.focus = true,
-                }
-            }
-            ui.toggle_value(&mut self.search.case_insensitive, "Aa")
-                .on_hover_text("ASCII case-insensitive");
-            if ui.button("Find").clicked() {
-                start = true;
-            }
-            if ui
-                .add_enabled(
-                    !self.search.hits.is_empty(),
-                    egui::Button::new("< Previous"),
-                )
-                .clicked()
-            {
-                nav = Some(false);
-            }
-            if ui
-                .add_enabled(!self.search.hits.is_empty(), egui::Button::new("Next >"))
-                .clicked()
-            {
-                nav = Some(true);
-            }
-            let s = &self.search;
-            let info = if s.query.is_none() {
-                String::new()
-            } else {
-                let cur = s.current.map_or("–".into(), |c| group(c as u64 + 1));
-                let capped = if s.total > s.hits.len() as u64 {
-                    format!(" (first {} navigable)", group(s.hits.len() as u64))
-                } else {
-                    String::new()
-                };
-                let progress = match (&self.doc, s.done) {
-                    (Some(d), false) if !d.src.is_empty() => format!(
-                        " · searching… {:.0}%",
-                        s.scanned as f64 * 100.0 / d.src.len() as f64
-                    ),
-                    _ => s
-                        .elapsed
-                        .map_or(String::new(), |e| format!(" · {} ms", e.as_millis())),
-                };
-                format!("{cur} / {}{capped}{progress}", count(s.total, "hit"))
-            };
-            ui.label(info);
-            if let Some(m) = &self.search.message {
-                ui.colored_label(ui.visuals().warn_fg_color, m);
-            }
-            if self.search.stale {
-                ui.colored_label(
-                    ui.visuals().warn_fg_color,
-                    "Content changed (reload / edit) — previous hits are stale.",
-                );
-                if ui.button("Search again").clicked() {
-                    start = true;
-                }
-            }
+            // Close first (from the right), so the counter and the messages cut short instead
+            // of running under it in a narrow window.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Close").on_hover_text("Esc").clicked() {
                     close = true;
                 }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.label("Search:");
+                    for (scope, label, tip) in ScopeUi::ALL {
+                        ui.selectable_value(&mut self.search.scope, scope, label)
+                            .on_hover_text(tip);
+                    }
+                    let pair = self.search.scope == ScopeUi::Pair;
+                    let hint = match self.search.scope {
+                        ScopeUi::All => "key or value…",
+                        ScopeUi::Keys => "text in a key…",
+                        ScopeUi::Values => "text in a value…",
+                        ScopeUi::Pair => "key (exact)",
+                    };
+                    // The fields give way in a narrow window so Find / Previous / Next / Close still fit.
+                    let room = (ui.available_width() - 270.0).clamp(120.0, 320.0);
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.search.text)
+                            .desired_width(if pair { room / 2.0 } else { room })
+                            .hint_text(hint),
+                    );
+                    let value_resp = pair.then(|| {
+                        ui.label("=");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.search.value_text)
+                                .desired_width(room / 2.0)
+                                .hint_text("value contains…"),
+                        )
+                        .on_hover_text("Empty: any value")
+                    });
+                    if self.search.focus {
+                        resp.request_focus();
+                        self.search.focus = false;
+                    }
+                    let fields = [Some(&resp), value_resp.as_ref()];
+                    self.search.has_focus = fields.iter().flatten().any(|r| r.has_focus());
+                    let entered = fields.iter().flatten().any(|r| r.lost_focus())
+                        && ui.input(|i| i.key_pressed(Key::Enter));
+                    if entered {
+                        let same = self.search.query.as_ref() == Some(&self.search.query());
+                        if same && !self.search.hits.is_empty() {
+                            nav = Some(!ui.input(|i| i.modifiers.shift));
+                        } else {
+                            start = true;
+                        }
+                        // Keep typing where Enter was pressed.
+                        match &value_resp {
+                            Some(v) if v.lost_focus() => v.request_focus(),
+                            _ => self.search.focus = true,
+                        }
+                    }
+                    ui.toggle_value(&mut self.search.case_insensitive, "Aa")
+                        .on_hover_text("ASCII case-insensitive");
+                    if ui.button("Find").clicked() {
+                        start = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.search.hits.is_empty(),
+                            egui::Button::new("< Previous"),
+                        )
+                        .clicked()
+                    {
+                        nav = Some(false);
+                    }
+                    if ui
+                        .add_enabled(!self.search.hits.is_empty(), egui::Button::new("Next >"))
+                        .clicked()
+                    {
+                        nav = Some(true);
+                    }
+                    let s = &self.search;
+                    let info = if s.query.is_none() {
+                        String::new()
+                    } else {
+                        let cur = s.current.map_or("–".into(), |c| group(c as u64 + 1));
+                        let capped = if s.total > s.hits.len() as u64 {
+                            format!(" (first {} navigable)", group(s.hits.len() as u64))
+                        } else {
+                            String::new()
+                        };
+                        let progress = match (&self.doc, s.done) {
+                            (Some(d), false) if !d.src.is_empty() => format!(
+                                " · searching… {:.0}%",
+                                s.scanned as f64 * 100.0 / d.src.len() as f64
+                            ),
+                            _ => s
+                                .elapsed
+                                .map_or(String::new(), |e| format!(" · {} ms", e.as_millis())),
+                        };
+                        format!("{cur} / {}{capped}{progress}", count(s.total, "hit"))
+                    };
+                    let warn = ui.visuals().warn_fg_color;
+                    if self.search.stale && ui.button("Search again").clicked() {
+                        start = true;
+                    }
+                    ui.add(egui::Label::new(info).truncate());
+                    if let Some(m) = &self.search.message {
+                        ui.add(egui::Label::new(egui::RichText::new(m).color(warn)).truncate());
+                    }
+                    if self.search.stale {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(
+                                    "Content changed (reload / edit) — previous hits are stale.",
+                                )
+                                .color(warn),
+                            )
+                            .truncate(),
+                        );
+                    }
+                });
             });
         });
         // Hit context on its own line (so the hit is not cut off even in a narrow window).

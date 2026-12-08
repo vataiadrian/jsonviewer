@@ -11,13 +11,14 @@ use crate::tree::{Palette, TreeAction};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke,
     StrokeKind, Ui, Vec2,
-    text::{LayoutJob, TextFormat},
+    text::{CCursor, LayoutJob, TextFormat},
 };
 use jv_core::edit::EditedSource;
 use jv_core::nav::Doc;
 use jv_core::nav::lines::{Layout, Line, Part, Rendered, TOKEN_CAP, Tok};
 use jv_core::window::Kind;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 type D<'a> = Doc<'a, EditedSource>;
 
@@ -105,6 +106,148 @@ fn char_slice(s: &str, from: usize, to: usize) -> &str {
     let start = s.char_indices().nth(from).map_or(s.len(), |(i, _)| i);
     let end = s.char_indices().nth(to).map_or(s.len(), |(i, _)| i);
     s.get(start..end.max(start)).unwrap_or("")
+}
+
+/// UTF-16 code units in the first `col` characters of `s` (an editor's `Col`, like VS Code).
+fn utf16_col(s: &str, col: usize) -> usize {
+    s.chars().take(col).map(char::len_utf16).sum()
+}
+
+/// The character column at UTF-16 column `u` of `s` (inside a surrogate pair: after it).
+fn char_col(s: &str, u: usize) -> usize {
+    let mut acc = 0;
+    for (i, c) in s.chars().enumerate() {
+        if acc >= u {
+            return i;
+        }
+        acc += c.len_utf16();
+    }
+    chars(s)
+}
+
+/// The colored text of a line, indentation included (one galley character per column).
+fn line_job(v: &VisLine, font: &FontId, pal: &Palette, brackets: &[Color32; 3]) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    let fmt = |color| TextFormat {
+        font_id: font.clone(),
+        color,
+        ..Default::default()
+    };
+    job.append(&"  ".repeat(v.text.depth), 0.0, fmt(pal.text));
+    // Bracket pair colors by nesting level (like an editor): a closing line's bracket
+    // belongs to the level of its line.
+    let mut level = v.text.depth + usize::from(v.line.part == Part::Close);
+    for (t, s) in &v.text.spans {
+        if *t != Tok::Punct {
+            job.append(s, 0.0, fmt(color_of(*t, pal)));
+            continue;
+        }
+        let mut run = String::new();
+        for c in s.chars() {
+            let lv = match c {
+                '{' | '[' => {
+                    level += 1;
+                    Some(level - 1)
+                }
+                '}' | ']' => {
+                    level = level.saturating_sub(1);
+                    Some(level)
+                }
+                _ => None,
+            };
+            match lv {
+                Some(lv) => {
+                    if !run.is_empty() {
+                        job.append(&std::mem::take(&mut run), 0.0, fmt(pal.text));
+                    }
+                    let mut b = [0u8; 4];
+                    job.append(
+                        c.encode_utf8(&mut b),
+                        0.0,
+                        fmt(brackets.get(lv % 3).copied().unwrap_or(pal.text)),
+                    );
+                }
+                None => run.push(c),
+            }
+        }
+        if !run.is_empty() {
+            job.append(&run, 0.0, fmt(pal.text));
+        }
+    }
+    job
+}
+
+/// Laid-out visible lines: column ↔ x from the galley, so wide glyphs (emoji, CJK from a
+/// fallback font) do not shift the cursor and the selection off the text.
+struct Galleys {
+    rows: Vec<Arc<egui::Galley>>,
+    /// Width of a regular monospace cell (past the end of a line, or off screen).
+    cw: f32,
+}
+
+impl Galleys {
+    fn new(ui: &Ui, vis: &[VisLine], font: &FontId, pal: &Palette, cw: f32) -> Self {
+        let brackets = bracket_colors(ui.visuals().dark_mode);
+        let rows = vis
+            .iter()
+            .map(|v| ui.painter().layout_job(line_job(v, font, pal, &brackets)))
+            .collect();
+        Self { rows, cw }
+    }
+
+    /// x of column `col` on row `i` (relative to the start of the text).
+    fn x(&self, i: usize, col: usize) -> f32 {
+        let Some(g) = self.rows.get(i) else {
+            return col as f32 * self.cw;
+        };
+        let n = g.job.text.chars().count();
+        let end = g.pos_from_cursor(CCursor::new(n.min(col))).min.x;
+        end + col.saturating_sub(n) as f32 * self.cw
+    }
+
+    /// Column nearest to x on row `i`.
+    fn col(&self, i: usize, x: f32) -> usize {
+        match self.rows.get(i) {
+            Some(g) => g.cursor_from_pos(Vec2::new(x, g.size().y / 2.0)).index.0,
+            None => (x / self.cw).round().max(0.0) as usize,
+        }
+    }
+
+    fn widest(&self) -> f32 {
+        self.rows.iter().map(|g| g.size().x).fold(0.0, f32::max)
+    }
+}
+
+/// Bracket pair colors (VS Code's defaults).
+fn bracket_colors(dark: bool) -> [Color32; 3] {
+    if dark {
+        [
+            Color32::from_rgb(0xff, 0xd7, 0x00),
+            Color32::from_rgb(0xda, 0x70, 0xd6),
+            Color32::from_rgb(0x17, 0x9f, 0xff),
+        ]
+    } else {
+        [
+            Color32::from_rgb(0x04, 0x31, 0xfa),
+            Color32::from_rgb(0x31, 0x93, 0x31),
+            Color32::from_rgb(0x7b, 0x38, 0x14),
+        ]
+    }
+}
+
+/// `Go to line` input: `1234`, `1,234` or `1234:5` (line, optional UTF-16 column; 1-based).
+fn parse_goto(s: &str) -> Option<(u64, usize)> {
+    let (line, col) = match s.split_once(':') {
+        Some((l, c)) => (l, Some(c)),
+        None => (s, None),
+    };
+    let num = |t: &str| t.trim().replace([' ', '_', ','], "").parse::<u64>().ok();
+    let line = num(line)?;
+    let col = match col {
+        Some(c) => usize::try_from(num(c)?).ok()?,
+        None => 1,
+    };
+    Some((line, col))
 }
 
 fn closer(kind: Kind) -> &'static str {
@@ -688,13 +831,21 @@ impl Ctx<'_, '_> {
         }
     }
 
-    /// Status bar text of the text view: `Ln 16, Col 33` (and the selection's size).
-    fn status(&self) -> String {
+    /// Status bar text of the text view: `Ln 16, Col 33` (and the selection's size). Columns
+    /// and sizes count UTF-16 code units, like VS Code (an emoji is 2).
+    fn status(&self, vis: &[VisLine]) -> String {
         let c = self.st.cursor;
-        let mut s = format!("Ln {}, Col {}", self.st.full_of(c.line) + 1, c.col + 1);
+        let text = self
+            .st
+            .line_at(self.doc, vis, c.line, self.l)
+            .map(|x| x.1)
+            .unwrap_or_default();
+        let col = utf16_col(&text, c.col);
+        let mut s = format!("Ln {}, Col {}", self.st.full_of(c.line) + 1, col + 1);
         if let Some((a, b)) = self.st.selection() {
             if a.line == b.line {
-                s += &format!(" ({} selected)", b.col - a.col);
+                let n = utf16_col(&text, b.col) - utf16_col(&text, a.col);
+                s += &format!(" ({n} selected)");
             } else {
                 s += &format!(" ({} lines selected)", b.line - a.line + 1);
             }
@@ -713,13 +864,14 @@ impl Ctx<'_, '_> {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label("Go to line:");
+                        let total = crate::util::group(total);
                         let Some(s) = self.st.goto.as_mut() else {
                             return;
                         };
                         let r = ui.add(
                             egui::TextEdit::singleline(s)
                                 .desired_width(140.0)
-                                .hint_text(format!("1 – {total}")),
+                                .hint_text(format!("1 – {total}[:col]")),
                         );
                         if self.st.goto_focus {
                             r.request_focus();
@@ -734,22 +886,27 @@ impl Ctx<'_, '_> {
                     });
                 });
             });
-        if let Some(s) = go
-            && let Ok(n) = s.trim().replace([' ', '_', ','], "").parse::<u64>()
-        {
+        if let Some((n, col)) = go.as_deref().and_then(parse_goto) {
             let f = n.saturating_sub(1).min(total.saturating_sub(1));
             // A line inside a fold opens it.
             if let Some(line) = self.doc.text_lines(f, self.l).next() {
                 self.st.unfold_to(self.doc, self.key.0, &line.path, self.l);
             }
             let v = self.st.vis_of(f).min(self.total().saturating_sub(1));
-            self.st.move_to(TextPos { line: v, col: 0 }, false);
-            self.st.goal_col = None;
             self.st.top = v.saturating_sub(rows / 2);
             self.st.frac = 0.0;
             let vis = self
                 .st
                 .lines(self.doc, self.key, self.st.top, rows as usize, self.l);
+            // The column counts UTF-16 units, like the status bar.
+            let col = self
+                .st
+                .line_at(self.doc, &vis, v, self.l)
+                .map_or(0, |(_, t)| {
+                    char_col(&t, col.saturating_sub(1)).min(chars(&t))
+                });
+            self.st.move_to(TextPos { line: v, col }, false);
+            self.st.goal_col = None;
             self.sync_selection(&vis);
         }
         if close {
@@ -973,25 +1130,27 @@ fn show(
     let mut vis = cx
         .st
         .lines(cx.doc, cx.key, cx.st.top, full_rows as usize + 2, cx.l);
+    let mut gl = Galleys::new(ui, &vis, &font, pal, cw);
     // Horizontal: keep the cursor's column in view after a key, never past the longest line.
     if key_moved {
-        let x = cx.st.cursor.col as f32 * cw;
+        let i = usize::try_from(cx.st.cursor.line.saturating_sub(cx.st.top)).unwrap_or(usize::MAX);
+        let x = gl.x(i, cx.st.cursor.col);
         if x < cx.st.hscroll {
             cx.st.hscroll = (x - 4.0 * cw).max(0.0);
         } else if x > cx.st.hscroll + text_rect.width() - 2.0 * cw {
             cx.st.hscroll = x - text_rect.width() + 8.0 * cw;
         }
     }
-    let widest = vis.iter().map(|v| chars(&v.text.text())).max().unwrap_or(0) as f32 * cw;
+    let widest = gl.widest();
     let max_h = (widest + 2.0 * cw - text_rect.width()).max(0.0);
     if !key_moved {
         cx.st.hscroll = cx.st.hscroll.min(max_h);
     }
     let hscroll = cx.st.hscroll;
     let x0 = text_rect.left() - hscroll;
-    let pos_at = |p: Pos2, top: u64, frac: f32| -> TextPos {
+    let pos_at = |p: Pos2, top: u64, frac: f32, gl: &Galleys| -> TextPos {
         let i = ((p.y - text_rect.top() + frac) / ROW_H).floor().max(0.0) as u64;
-        let col = ((p.x - x0) / cw).round().max(0.0) as usize;
+        let col = gl.col(usize::try_from(i).unwrap_or(usize::MAX), p.x - x0);
         TextPos {
             line: (top + i).min(total.saturating_sub(1)),
             col,
@@ -1008,7 +1167,7 @@ fn show(
     if (resp.drag_started() || resp.clicked())
         && let Some(p) = press
     {
-        let tp = pos_at(p, cx.st.top, cx.st.frac);
+        let tp = pos_at(p, cx.st.top, cx.st.frac, &gl);
         let tp = TextPos {
             col: tp.col.min(cx.line_len(&vis, tp.line)),
             ..tp
@@ -1025,6 +1184,7 @@ fn show(
                 vis = cx
                     .st
                     .lines(cx.doc, cx.key, cx.st.top, full_rows as usize + 2, cx.l);
+                gl = Galleys::new(ui, &vis, &font, pal, cw);
             }
         } else {
             let extend = ui.input(|i| i.modifiers.shift);
@@ -1039,7 +1199,7 @@ fn show(
         && p.x >= text_rect.left()
     {
         // Double click: select the token under the pointer.
-        let tp = pos_at(p, cx.st.top, cx.st.frac);
+        let tp = pos_at(p, cx.st.top, cx.st.frac, &gl);
         if let Some(v) = vis.get(usize::try_from(tp.line - cx.st.top).unwrap_or(usize::MAX)) {
             let mut c = 2 * v.text.depth;
             for (_, s) in &v.text.spans {
@@ -1062,7 +1222,7 @@ fn show(
         && resp.dragged()
         && let Some(p) = resp.interact_pointer_pos()
     {
-        let tp = pos_at(p, cx.st.top, cx.st.frac);
+        let tp = pos_at(p, cx.st.top, cx.st.frac, &gl);
         let tp = TextPos {
             col: tp.col.min(cx.line_len(&vis, tp.line)),
             ..tp
@@ -1081,12 +1241,14 @@ fn show(
     if resp.drag_stopped() {
         cx.st.drag = false;
     }
+    // Auto-scroll may have moved the top line: draw what is there now.
+    vis = cx
+        .st
+        .lines(cx.doc, cx.key, cx.st.top, full_rows as usize + 2, cx.l);
     if moved {
-        vis = cx
-            .st
-            .lines(cx.doc, cx.key, cx.st.top, full_rows as usize + 2, cx.l);
         cx.sync_selection(&vis);
     }
+    let gl = Galleys::new(ui, &vis, &font, pal, cw);
 
     // Drawing.
     let painter = ui.painter_at(body);
@@ -1094,20 +1256,6 @@ fn show(
     let sel = cx.st.selection();
     let bracket = cx.matching_bracket(&vis);
     let dim_guide = pal.dim.gamma_multiply(0.35);
-    // Bracket pair colors (VS Code's defaults).
-    let brackets = if ui.visuals().dark_mode {
-        [
-            Color32::from_rgb(0xff, 0xd7, 0x00),
-            Color32::from_rgb(0xda, 0x70, 0xd6),
-            Color32::from_rgb(0x17, 0x9f, 0xff),
-        ]
-    } else {
-        [
-            Color32::from_rgb(0x04, 0x31, 0xfa),
-            Color32::from_rgb(0x31, 0x93, 0x31),
-            Color32::from_rgb(0x7b, 0x38, 0x14),
-        ]
-    };
     let text_painter = painter.with_clip_rect(text_rect);
     for (i, v) in vis.iter().enumerate() {
         let y = text_rect.top() + i as f32 * ROW_H - cx.st.frac;
@@ -1130,8 +1278,8 @@ fn show(
             let to = if vl == b.line { b.col } else { n + 1 };
             if to > from {
                 let r = Rect::from_min_max(
-                    Pos2::new(x0 + from as f32 * cw, y),
-                    Pos2::new(x0 + to as f32 * cw, y + ROW_H),
+                    Pos2::new(x0 + gl.x(i, from), y),
+                    Pos2::new(x0 + gl.x(i, to), y + ROW_H),
                 );
                 painter.rect_filled(r.intersect(text_rect), CornerRadius::ZERO, pal.selected);
             }
@@ -1174,10 +1322,8 @@ fn show(
                     })
                     .map(|(_, s)| chars(s))
                     .sum::<usize>();
-            let r = Rect::from_min_size(
-                Pos2::new(x0 + col as f32 * cw, y + 1.0),
-                Vec2::new(cw, ROW_H - 2.0),
-            );
+            let (a, b) = (gl.x(i, col), gl.x(i, col + 1));
+            let r = Rect::from_min_size(Pos2::new(x0 + a, y + 1.0), Vec2::new(b - a, ROW_H - 2.0));
             text_painter.rect_stroke(
                 r,
                 CornerRadius::same(2),
@@ -1185,61 +1331,16 @@ fn show(
                 StrokeKind::Inside,
             );
         }
-        let mut job = LayoutJob::default();
-        let fmt = |color| TextFormat {
-            font_id: font.clone(),
-            color,
-            ..Default::default()
+        let Some(galley) = gl.rows.get(i).cloned() else {
+            continue;
         };
-        job.append(&"  ".repeat(v.text.depth), 0.0, fmt(pal.text));
-        // Bracket pair colors by nesting level (like an editor): a closing line's bracket
-        // belongs to the level of its line.
-        let mut level = v.text.depth + usize::from(v.line.part == Part::Close);
-        for (t, s) in &v.text.spans {
-            if *t != Tok::Punct {
-                job.append(s, 0.0, fmt(color_of(*t, pal)));
-                continue;
-            }
-            let mut run = String::new();
-            for c in s.chars() {
-                let lv = match c {
-                    '{' | '[' => {
-                        level += 1;
-                        Some(level - 1)
-                    }
-                    '}' | ']' => {
-                        level = level.saturating_sub(1);
-                        Some(level)
-                    }
-                    _ => None,
-                };
-                match lv {
-                    Some(lv) => {
-                        if !run.is_empty() {
-                            job.append(&std::mem::take(&mut run), 0.0, fmt(pal.text));
-                        }
-                        let mut b = [0u8; 4];
-                        job.append(
-                            c.encode_utf8(&mut b),
-                            0.0,
-                            fmt(brackets.get(lv % 3).copied().unwrap_or(pal.text)),
-                        );
-                    }
-                    None => run.push(c),
-                }
-            }
-            if !run.is_empty() {
-                job.append(&run, 0.0, fmt(pal.text));
-            }
-        }
-        let galley = painter.layout_job(job);
         let gy = y + (ROW_H - galley.size().y) / 2.0;
         // Clip per row: stacked combining marks must not bleed into neighboring rows.
         painter
             .with_clip_rect(text_row.intersect(text_rect))
             .galley(Pos2::new(x0, gy), galley, pal.text);
         if vl == cur.line {
-            let x = x0 + cur.col as f32 * cw;
+            let x = x0 + gl.x(i, cur.col);
             text_painter.line_segment(
                 [Pos2::new(x, y + 2.0), Pos2::new(x, y + ROW_H - 2.0)],
                 Stroke::new(1.5, pal.text),
@@ -1262,7 +1363,7 @@ fn show(
     }
 
     cx.breadcrumb(ui, crumb_rect, pal, full_rows, &vis, &mut actions);
-    cx.st.status = Some(cx.status());
+    cx.st.status = Some(cx.status(&vis));
 
     resp.context_menu(|ui| {
         if cx.st.selection().is_some() && ui.button("Copy (Ctrl+C)").clicked() {
@@ -1656,6 +1757,100 @@ mod tests {
         let st = &h.doc.text;
         assert_eq!(st.cursor.line, 252);
         assert!(st.top > 200 && st.top <= 252, "top {}", st.top);
+    }
+
+    /// Glyphs from a fallback font (emoji, CJK) can be wider than a monospace cell: the cursor,
+    /// the selection and clicks follow the glyphs, and `Col` counts UTF-16 units like VS Code.
+    #[test]
+    fn wide_glyphs_and_utf16_columns() {
+        // `e` takes two UTF-16 units; `w` is a bundled icon, made three cells wide here like a
+        // system emoji font draws an emoji.
+        let (e, w) = ("\u{1F600}", egui::special_emojis::GITHUB);
+        let mut h = Harness::new(
+            &format!("{{\"e\": \"{e}{w}{w}x\", \"n\": 1}}"),
+            "glyphs.json",
+        );
+        let mut defs = egui::FontDefinitions::default();
+        if let Some(fd) = defs.font_data.get_mut("egui-icons") {
+            Arc::make_mut(fd).tweak.scale = 3.0;
+        }
+        h.ctx.set_fonts(defs);
+        h.l = Layout { inline: false }; // one line per member
+        h.frame(vec![]);
+        h.frame(vec![]);
+        let row = h.row_text(1);
+        assert_eq!(row, format!("  \"e\": \"{e}{w}{w}x\","));
+        let (x_col, end) = (11, chars(&row));
+        let font = FontId::monospace(FONT);
+        let cw = h.ctx.fonts_mut(|f| f.glyph_width(&font, 'x'));
+        let pal = crate::tree::palette(true);
+        let vis = h.doc.text.cache.as_ref().unwrap().1.clone();
+        // Column <-> x round trip on the row, and past the end of the line.
+        let ctx = h.ctx.clone();
+        let mut xs = Vec::new();
+        let _ = ctx.run_ui(RawInput::default(), |ui| {
+            let g = Galleys::new(ui, &vis, &font, &pal, cw);
+            assert!(
+                g.x(1, x_col) > (x_col + 2) as f32 * cw,
+                "the icons are wider than a cell"
+            );
+            for c in 0..=end + 2 {
+                assert_eq!(g.col(1, g.x(1, c)), c.min(end), "col {c}");
+            }
+            xs.push(g.x(1, x_col));
+        });
+        h.frame(vec![]); // the view's widgets again, for the pointer to hit
+        // A click on the `x` after the wide glyphs puts the cursor before it.
+        let r = h.doc.text.text_rect.unwrap();
+        let p = Pos2::new(r.left() + xs[0] + 1.0, r.top() + 1.5 * ROW_H);
+        h.click(p);
+        assert_eq!(
+            h.doc.text.cursor,
+            TextPos {
+                line: 1,
+                col: x_col
+            }
+        );
+        assert_eq!(h.doc.text.status.as_deref(), Some("Ln 2, Col 13"));
+        h.frame(vec![key(Key::End, Modifiers::NONE)]);
+        h.frame(vec![]);
+        assert_eq!(h.doc.text.status.as_deref(), Some("Ln 2, Col 16"));
+        // Selected from the indentation to the end of the line.
+        h.doc.text.anchor = Some(TextPos { line: 1, col: 2 });
+        h.frame(vec![]);
+        assert_eq!(
+            h.doc.text.status.as_deref(),
+            Some("Ln 2, Col 16 (13 selected)")
+        );
+        // Ctrl+G with a UTF-16 column lands on the same character.
+        h.frame(vec![key(Key::G, Modifiers::COMMAND)]);
+        h.frame(vec![]);
+        h.frame(vec![Event::Text("2:13".into())]);
+        h.frame(vec![key(Key::Enter, Modifiers::NONE)]);
+        h.frame(vec![]);
+        assert_eq!(
+            h.doc.text.cursor,
+            TextPos {
+                line: 1,
+                col: x_col
+            }
+        );
+        assert_eq!(h.doc.text.status.as_deref(), Some("Ln 2, Col 13"));
+    }
+
+    #[test]
+    fn utf16_columns_and_goto_input() {
+        let s = "a\u{1F600}b";
+        assert_eq!(utf16_col(s, 0), 0);
+        assert_eq!(utf16_col(s, 2), 3);
+        assert_eq!(utf16_col(s, 9), 4);
+        assert_eq!(char_col(s, 3), 2);
+        assert_eq!(char_col(s, 2), 2); // inside the pair: after it
+        assert_eq!(char_col(s, 99), 3);
+        assert_eq!(parse_goto("1,234"), Some((1234, 1)));
+        assert_eq!(parse_goto(" 12 : 5 "), Some((12, 5)));
+        assert_eq!(parse_goto("12:"), None);
+        assert_eq!(parse_goto("x"), None);
     }
 
     #[test]
