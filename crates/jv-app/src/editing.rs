@@ -303,7 +303,10 @@ impl OpenDoc {
                 self.src.map.reset();
                 self.edit.conflict = Some(SidecarConflict {
                     path,
-                    reason: if torn {
+                    reason: if loaded.short {
+                        "the sidecar is incomplete — it ends inside its header area (it was most \
+                         likely cut short); none of its modifications could be restored"
+                    } else if torn {
                         "the sidecar is damaged — none of its modifications could be restored"
                     } else {
                         "the sidecar holds no modifications at all — it may have been cut short"
@@ -847,6 +850,15 @@ fn back_up(path: &Path) -> Result<PathBuf, String> {
 fn incomplete(l: &sidecar::Loaded) -> String {
     let tail = "(it may have been cut short); applying the rest would silently drop the later \
                 modifications";
+    if l.short {
+        // Ends inside the second header slot: no record survived. The count comes from the
+        // first slot, written before the last records: a lower bound only.
+        return format!(
+            "the sidecar is incomplete — it ends inside its header area (it was most likely cut \
+             short); at least {} of its records are missing, none of its modifications can be read",
+            l.missing
+        );
+    }
     if l.torn {
         // The count comes from the newest header still intact — after a cut into the header
         // area that is the older slot, written before the last records: a lower bound only.
@@ -867,9 +879,11 @@ fn incomplete(l: &sidecar::Loaded) -> String {
 fn no_header(path: &Path) -> String {
     match std::fs::metadata(path).map(|m| m.len()) {
         Ok(len) if len < sidecar::HEADER_LEN => format!(
-            "the sidecar is incomplete — only {len} bytes of its {}-byte header are left (it was \
+            "the sidecar is incomplete — only {len} {} of its {}-byte header {} left (it was \
              most likely cut short); none of its modifications can be read",
-            sidecar::HEADER_LEN
+            if len == 1 { "byte" } else { "bytes" },
+            sidecar::HEADER_LEN,
+            if len == 1 { "is" } else { "are" },
         ),
         _ => "the sidecar header is corrupt or in an unknown format".into(),
     }
@@ -923,7 +937,7 @@ pub fn export_cli(file: &std::path::Path, out: &std::ffi::OsStr) -> Result<u64, 
     if let Some(path) = sidecar::find(file, &fp) {
         let l = sidecar::read(&path)
             .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("{} — {}", path.display(), no_header(&path)))?;
+            .ok_or_else(|| format!("{}: {}", path.display(), no_header(&path)))?;
         let same = File::open(file)
             .map(|f| sidecar::base_matches(&l.header, &f, &fp))
             .unwrap_or(false);
@@ -934,7 +948,7 @@ pub fn export_cli(file: &std::path::Path, out: &std::ffi::OsStr) -> Result<u64, 
             ));
         }
         if l.missing > 0 {
-            return Err(format!("{} — {}", path.display(), incomplete(&l)));
+            return Err(format!("{}: {}", path.display(), incomplete(&l)));
         }
         if let (_, Some(e)) = sidecar::replay(&mut src.map, &l.records) {
             return Err(format!("the sidecar cannot be replayed: {e}"));
@@ -945,7 +959,9 @@ pub fn export_cli(file: &std::path::Path, out: &std::ffi::OsStr) -> Result<u64, 
             return Err(format!(
                 "the sidecar ({}) is {} — none of its modifications can be read",
                 path.display(),
-                if l.torn {
+                if l.short {
+                    "incomplete (it ends inside its header area; it was most likely cut short)"
+                } else if l.torn {
                     "damaged"
                 } else {
                     "without a single modification (it may have been cut short)"
@@ -2163,9 +2179,25 @@ mod e2_tests {
                 "{len}: {}",
                 c.reason
             );
+            if len < 8192 {
+                // Ends inside the second header slot: cut short, not damaged.
+                assert!(
+                    c.reason.contains("incomplete")
+                        && c.reason.contains("cut short")
+                        && !c.reason.contains("damaged"),
+                    "{len}: {}",
+                    c.reason
+                );
+            }
             drop(d);
             assert_eq!(std::fs::read(&side).unwrap().len(), len, "kept untouched");
-            assert!(export_cli(&p, std::ffi::OsStr::new("-")).is_err());
+            let e = export_cli(&p, std::ffi::OsStr::new("-")).unwrap_err();
+            if len < 8192 {
+                assert!(
+                    e.contains("incomplete") && e.contains("cut short") && !e.contains("damaged"),
+                    "{len}: {e}"
+                );
+            }
         }
         let _ = std::fs::remove_file(&side);
         let _ = std::fs::remove_file(&p);
@@ -2179,7 +2211,7 @@ mod e2_tests {
         let (p, side) = pending_edit("shorthdr.json");
         let _ = std::fs::remove_file(bak_of(&side));
         let bytes = std::fs::read(&side).unwrap();
-        for len in [0, 100, sidecar::HEADER_LEN as usize - 1] {
+        for len in [0, 1, 100, sidecar::HEADER_LEN as usize - 1] {
             std::fs::write(&side, &bytes[..len]).unwrap();
             let d = open(&p, Mode::Pread);
             let c = d.edit.conflict.clone().expect("conflict");
@@ -2193,6 +2225,16 @@ mod e2_tests {
             assert!(!bak_of(&side).exists(), "{len}: no .bak");
             let e = export_cli(&p, std::ffi::OsStr::new("-")).unwrap_err();
             assert!(e.contains("cut short"), "{len}: {e}");
+            assert_eq!(e.matches('—').count(), 1, "{len}: one dash only: {e}");
+            if len == 1 {
+                assert!(c.reason.contains("only 1 byte of") && c.reason.contains("is left"));
+            } else {
+                assert!(
+                    c.reason.contains(&format!("only {len} bytes of")),
+                    "{}",
+                    c.reason
+                );
+            }
         }
         let mut bad = bytes.clone();
         bad[0] ^= 0xFF;
