@@ -1831,16 +1831,18 @@ impl App {
                 ScopeUi::Values => "text in a value…",
                 ScopeUi::Pair => "key (exact)",
             };
+            // The fields give way in a narrow window so Find / Previous / Next / Close still fit.
+            let room = (ui.available_width() - 330.0).clamp(120.0, 320.0);
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut self.search.text)
-                    .desired_width(if pair { 160.0 } else { 320.0 })
+                    .desired_width(if pair { room / 2.0 } else { room })
                     .hint_text(hint),
             );
             let value_resp = pair.then(|| {
                 ui.label("=");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.search.value_text)
-                        .desired_width(160.0)
+                        .desired_width(room / 2.0)
                         .hint_text("value contains…"),
                 )
                 .on_hover_text("Empty: any value")

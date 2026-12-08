@@ -875,7 +875,8 @@ fn show(
         full_rect.max,
     );
     let total = cx.total();
-    let digits = total.to_string().len().max(3) as f32;
+    // The gutter shows the fully expanded document's line numbers, folds or not.
+    let digits = cx.doc.text_line_estimate(cx.l).to_string().len().max(3) as f32;
     let gutter_w = digits * cw + GUTTER_PAD + FOLD_W;
     let text_rect = Rect::from_min_max(
         Pos2::new(body.min.x + gutter_w, body.min.y),
@@ -961,6 +962,9 @@ fn show(
         moved = cx.keys(ui, &vis, full_rows, &mut actions);
     }
     let key_moved = moved;
+    // Folds opened above (a jump or a search hit into a folded block) make the document longer.
+    let total = cx.total();
+    let max_top = total.saturating_sub(full_rows);
     if cx.st.top > max_top {
         cx.st.top = max_top;
         cx.st.frac = 0.0;
@@ -1633,6 +1637,25 @@ mod tests {
         h.frame(vec![]);
         assert_eq!(h.doc.text.cursor.line, 6);
         assert_eq!(h.doc.view.selected.as_deref(), Some(&[0, 1, 1, 1][..]));
+    }
+
+    #[test]
+    fn hit_in_a_fold_scrolls_into_view() {
+        let items: Vec<String> = (0..300).map(|i| format!("{{\"n\": {i}}}")).collect();
+        let mut h = Harness::new(&format!("{{\"list\": [{}]}}", items.join(", ")), "hit.json");
+        h.frame(vec![key(Key::ArrowDown, Modifiers::NONE)]);
+        h.frame(vec![key(
+            Key::OpenBracket,
+            Modifiers::COMMAND | Modifiers::SHIFT,
+        )]);
+        assert_eq!(h.row_text(1), "  \"list\": [ … ]");
+        // A search hit deep inside the folded list: opened, and the view scrolls to it.
+        h.doc.view.selected = Some(vec![0, 0, 250]);
+        h.frame(vec![]);
+        h.frame(vec![]);
+        let st = &h.doc.text;
+        assert_eq!(st.cursor.line, 252);
+        assert!(st.top > 200 && st.top <= 252, "top {}", st.top);
     }
 
     #[test]
