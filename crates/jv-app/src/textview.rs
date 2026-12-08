@@ -74,6 +74,11 @@ pub struct TextState {
     layout: Option<Layout>,
     /// Where the text was drawn last frame (tests aim the pointer with it).
     text_rect: Option<Rect>,
+    /// Status bar text (`Ln …, Col …`), refreshed every frame the view is drawn.
+    pub status: Option<String>,
+    /// Line ends of the file (`LF` / `CRLF`, from its first line break; `None`: none seen).
+    pub eol: Option<&'static str>,
+    eol_checked: bool,
     /// Horizontal scroll in points (Shift+wheel, or following the cursor).
     hscroll: f32,
 }
@@ -332,6 +337,7 @@ struct Ctx<'a, 'b> {
     doc: &'a D<'b>,
     key: (u64, u64),
     l: Layout,
+    file: &'a std::path::Path,
 }
 
 impl Ctx<'_, '_> {
@@ -409,7 +415,7 @@ impl Ctx<'_, '_> {
         });
         let (copy, select_all, goto, fold, unfold) = ui.input_mut(|i| {
             (
-                i.consume_key(Modifiers::COMMAND, Key::C),
+                crate::tree::take_copy(i),
                 i.consume_key(Modifiers::COMMAND, Key::A),
                 i.consume_key(Modifiers::COMMAND, Key::G),
                 i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::OpenBracket),
@@ -508,73 +514,164 @@ impl Ctx<'_, '_> {
         true
     }
 
+    /// VS Code-like breadcrumb: the file's folders (a click opens the file dialog there), the
+    /// file, then the containers around the cursor (a click jumps to them).
     fn breadcrumb(
         &mut self,
         ui: &mut Ui,
         rect: Rect,
-        path: Option<&[u64]>,
         pal: &Palette,
         rows: u64,
+        vis: &[VisLine],
+        actions: &mut Vec<TreeAction>,
     ) {
+        enum Go {
+            Dir(std::path::PathBuf),
+            Node(Vec<u64>),
+        }
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, CornerRadius::ZERO, ui.visuals().faint_bg_color);
-        let Some(path) = path else { return };
-        // The containers around the top line: its ancestors.
-        let anc: Vec<u64> = path
-            .iter()
-            .copied()
-            .take(path.len().saturating_sub(1))
-            .collect();
-        let Some(infos) = self.doc.resolve(&anc) else {
-            return;
-        };
-        let font = FontId::monospace(12.0);
-        let mut items: Vec<(String, usize)> = vec![("$".to_owned(), 0)];
-        for (d, info) in infos.iter().enumerate() {
-            let label = match info.key {
-                Some(k) => {
-                    let w = jv_core::bytes::ByteSource::window(self.doc.src, k, 256);
-                    let (s, cut) = jv_core::text::decode_string(w.bytes(), k, 120);
-                    if cut { format!("{s}…") } else { s }
-                }
-                // The top-level value itself is `$`; NDJSON records are `#n`.
-                None if d == 0 && self.doc.ix.root_children() == 1 => continue,
-                None if d == 0 => format!("#{}", info.ordinal + 1),
-                None => format!("[{}]", info.ordinal),
+        // (icon, label, target)
+        let mut segs: Vec<(&str, String, Go)> = Vec::new();
+        let mut dir = std::path::PathBuf::new();
+        let parent = self.file.parent().map(std::path::Path::to_path_buf);
+        for c in parent.iter().flat_map(|p| p.components()) {
+            dir.push(c);
+            let label = match c {
+                std::path::Component::RootDir => continue,
+                c => c.as_os_str().to_string_lossy().into_owned(),
             };
-            items.push((label, d + 1));
+            segs.push(("", label, Go::Dir(dir.clone())));
+        }
+        let folders = segs.len();
+        let name = self
+            .file
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        segs.push(("{}", name, Go::Node(vec![0])));
+        // The cursor's node, and the containers around it.
+        if let Some((line, _)) = self.st.line_at(self.doc, vis, self.st.cursor.line, self.l) {
+            let own = matches!(line.info.kind, Kind::Object | Kind::Array);
+            let n = line.path.len() - usize::from(!own);
+            let path = line.path.get(..n).unwrap_or_default();
+            for (d, info) in self
+                .doc
+                .resolve(path)
+                .unwrap_or_default()
+                .iter()
+                .enumerate()
+            {
+                let label = match info.key {
+                    Some(k) => {
+                        let w = jv_core::bytes::ByteSource::window(self.doc.src, k, 256);
+                        let (s, cut) = jv_core::text::decode_string(w.bytes(), k, 120);
+                        if cut { format!("{s}…") } else { s }
+                    }
+                    // A single top-level value is the file itself; NDJSON records are `#n`.
+                    None if d == 0 && self.doc.ix.root_children() == 1 => continue,
+                    None if d == 0 => format!("#{}", info.ordinal + 1),
+                    None => info.ordinal.to_string(),
+                };
+                let icon = match info.kind {
+                    Kind::Object => "{}",
+                    Kind::Array => "[]",
+                    _ => "",
+                };
+                segs.push((
+                    icon,
+                    label,
+                    Go::Node(path.get(..=d).unwrap_or_default().to_vec()),
+                ));
+            }
+        }
+        let font = FontId::proportional(12.5);
+        let sep = painter.layout_no_wrap(" › ".into(), font.clone(), pal.dim);
+        let galleys: Vec<_> = segs
+            .iter()
+            .enumerate()
+            .map(|(i, (icon, label, _))| {
+                let color = if i < folders { pal.dim } else { pal.text };
+                let mut job = LayoutJob::default();
+                if !icon.is_empty() {
+                    job.append(
+                        icon,
+                        0.0,
+                        TextFormat::simple(FontId::monospace(11.0), pal.number),
+                    );
+                    job.append(" ", 0.0, TextFormat::simple(font.clone(), color));
+                }
+                job.append(label, 0.0, TextFormat::simple(font.clone(), color));
+                painter.layout_job(job)
+            })
+            .collect();
+        // Too long: drop folders from the left (shown as `…`).
+        let width = |from: usize| -> f32 {
+            galleys
+                .get(from..)
+                .unwrap_or_default()
+                .iter()
+                .map(|g| g.size().x + sep.size().x)
+                .sum()
+        };
+        let mut first = 0;
+        while first < folders && width(first) > rect.width() - 40.0 {
+            first += 1;
         }
         let mut x = rect.left() + 8.0;
-        let mut jump = None;
-        for (i, (label, depth)) in items.iter().enumerate() {
-            if i > 0 {
-                let g = painter.layout_no_wrap(" › ".into(), font.clone(), pal.dim);
-                let h = g.size().y;
-                let w = g.size().x;
-                painter.galley(Pos2::new(x, rect.center().y - h / 2.0), g, pal.dim);
-                x += w;
+        let y = rect.center().y;
+        if first > 0 {
+            let g = painter.layout_no_wrap("… › ".into(), font.clone(), pal.dim);
+            let w = g.size().x;
+            painter.galley(Pos2::new(x, y - g.size().y / 2.0), g, pal.dim);
+            x += w;
+        }
+        let mut go = None;
+        for (i, g) in galleys.into_iter().enumerate().skip(first) {
+            if i > first {
+                painter.galley(Pos2::new(x, y - sep.size().y / 2.0), sep.clone(), pal.dim);
+                x += sep.size().x;
             }
-            let g = painter.layout_no_wrap(label.clone(), font.clone(), pal.key);
             let r = Rect::from_min_size(
-                Pos2::new(x, rect.top()),
-                Vec2::new(g.size().x, rect.height()),
+                Pos2::new(x - 2.0, rect.top() + 2.0),
+                Vec2::new(g.size().x + 4.0, rect.height() - 4.0),
             );
             let resp = ui.interact(r, ui.scope_id().with(("jv-crumb", i)), Sense::click());
-            let color = if resp.hovered() { pal.text } else { pal.key };
-            let h = g.size().y;
-            painter.galley(Pos2::new(x, rect.center().y - h / 2.0), g, color);
-            if resp.clicked() {
-                jump = Some(anc.get(..*depth).map(<[u64]>::to_vec).unwrap_or_default());
+            if resp.hovered() {
+                painter.rect_filled(r, CornerRadius::same(3), pal.hover);
             }
-            x += r.width();
+            let w = g.size().x;
+            painter.galley(Pos2::new(x, y - g.size().y / 2.0), g, pal.text);
+            let resp = match segs.get(i).map(|s| &s.2) {
+                Some(Go::Dir(d)) => resp.on_hover_text(format!("Open a file from {}", d.display())),
+                _ => resp,
+            };
+            if resp.clicked() {
+                go = Some(i);
+            }
+            x += w;
             if x > rect.right() {
                 break;
             }
         }
-        if let Some(p) = jump {
-            let target = if p.is_empty() { vec![0] } else { p };
-            self.jump_to_path(&target, rows, false);
+        match go.map(|i| segs.swap_remove(i).2) {
+            Some(Go::Dir(d)) => actions.push(TreeAction::OpenIn(d)),
+            Some(Go::Node(p)) => self.jump_to_path(&p, rows, true),
+            None => {}
         }
+    }
+
+    /// Status bar text of the text view: `Ln 16, Col 33` (and the selection's size).
+    fn status(&self) -> String {
+        let c = self.st.cursor;
+        let mut s = format!("Ln {}, Col {}", self.st.full_of(c.line) + 1, c.col + 1);
+        if let Some((a, b)) = self.st.selection() {
+            if a.line == b.line {
+                s += &format!(" ({} selected)", b.col - a.col);
+            } else {
+                s += &format!(" ({} lines selected)", b.line - a.line + 1);
+            }
+        }
+        s
     }
 
     fn goto_box(&mut self, ui: &mut Ui, area: Rect, rows: u64) {
@@ -645,6 +742,19 @@ impl OpenDoc {
         l: Layout,
     ) -> Vec<TreeAction> {
         let indexing = self.indexing();
+        if !self.text.eol_checked {
+            self.text.eol_checked = true;
+            let w = jv_core::bytes::ByteSource::window(&self.src, 0, 1 << 16);
+            let b = w.bytes();
+            let b = b.range(..).unwrap_or_default();
+            self.text.eol = b.iter().position(|&c| c == b'\n').map(|i| {
+                if i > 0 && b.get(i - 1) == Some(&b'\r') {
+                    "CRLF"
+                } else {
+                    "LF"
+                }
+            });
+        }
         let key = (
             self.version,
             self.skel.indexed_until ^ u64::from(self.skel.complete),
@@ -656,6 +766,7 @@ impl OpenDoc {
             doc: &doc,
             key,
             l,
+            file: &self.path,
         };
         let actions = show(&mut cx, ui, pal, keyboard, indexing);
         if self.first_rows_after.is_none()
@@ -677,6 +788,7 @@ fn show(
     let mut actions = Vec::new();
     let full_rect = ui.available_rect_before_wrap();
     if !cx.doc.text_supported() {
+        cx.st.status = None;
         ui.painter().text(
             full_rect.center(),
             Align2::CENTER_CENTER,
@@ -910,6 +1022,20 @@ fn show(
     let sel = cx.st.selection();
     let bracket = cx.matching_bracket(&vis);
     let dim_guide = pal.dim.gamma_multiply(0.35);
+    // Bracket pair colors (VS Code's defaults).
+    let brackets = if ui.visuals().dark_mode {
+        [
+            Color32::from_rgb(0xff, 0xd7, 0x00),
+            Color32::from_rgb(0xda, 0x70, 0xd6),
+            Color32::from_rgb(0x17, 0x9f, 0xff),
+        ]
+    } else {
+        [
+            Color32::from_rgb(0x04, 0x31, 0xfa),
+            Color32::from_rgb(0x31, 0x93, 0x31),
+            Color32::from_rgb(0x7b, 0x38, 0x14),
+        ]
+    };
     let text_painter = painter.with_clip_rect(text_rect);
     for (i, v) in vis.iter().enumerate() {
         let y = text_rect.top() + i as f32 * ROW_H - cx.st.frac;
@@ -994,8 +1120,45 @@ fn show(
             ..Default::default()
         };
         job.append(&"  ".repeat(v.text.depth), 0.0, fmt(pal.text));
+        // Bracket pair colors by nesting level (like an editor): a closing line's bracket
+        // belongs to the level of its line.
+        let mut level = v.text.depth + usize::from(v.line.part == Part::Close);
         for (t, s) in &v.text.spans {
-            job.append(s, 0.0, fmt(color_of(*t, pal)));
+            if *t != Tok::Punct {
+                job.append(s, 0.0, fmt(color_of(*t, pal)));
+                continue;
+            }
+            let mut run = String::new();
+            for c in s.chars() {
+                let lv = match c {
+                    '{' | '[' => {
+                        level += 1;
+                        Some(level - 1)
+                    }
+                    '}' | ']' => {
+                        level = level.saturating_sub(1);
+                        Some(level)
+                    }
+                    _ => None,
+                };
+                match lv {
+                    Some(lv) => {
+                        if !run.is_empty() {
+                            job.append(&std::mem::take(&mut run), 0.0, fmt(pal.text));
+                        }
+                        let mut b = [0u8; 4];
+                        job.append(
+                            c.encode_utf8(&mut b),
+                            0.0,
+                            fmt(brackets.get(lv % 3).copied().unwrap_or(pal.text)),
+                        );
+                    }
+                    None => run.push(c),
+                }
+            }
+            if !run.is_empty() {
+                job.append(&run, 0.0, fmt(pal.text));
+            }
         }
         let galley = painter.layout_job(job);
         let gy = y + (ROW_H - galley.size().y) / 2.0;
@@ -1026,9 +1189,8 @@ fn show(
         );
     }
 
-    // Breadcrumb of the top line.
-    let crumb_path = vis.first().map(|v| v.line.path.clone());
-    cx.breadcrumb(ui, crumb_rect, crumb_path.as_deref(), pal, full_rows);
+    cx.breadcrumb(ui, crumb_rect, pal, full_rows, &vis, &mut actions);
+    cx.st.status = Some(cx.status());
 
     resp.context_menu(|ui| {
         if cx.st.selection().is_some() && ui.button("Copy (Ctrl+C)").clicked() {
@@ -1272,20 +1434,10 @@ mod tests {
         let l = h.l;
         let (text, cut) = h.doc.text_selection(l).unwrap();
         assert!(!cut);
-        assert_eq!(
-            text,
-            "\"a\": 1,
-  \"list\""
-        );
+        assert_eq!(text, "\"a\": 1,\n  \"list\"");
 
-        // Ctrl+C asks the app to copy the selection.
-        h.frame(vec![Event::Key {
-            key: Key::C,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: Modifiers::COMMAND,
-        }]);
+        // Ctrl+C (arrives as a Copy event, not as a key) asks the app to copy the selection.
+        h.frame(vec![Event::Copy]);
         assert!(h.actions.iter().any(|a| matches!(a, TreeAction::CopyText)));
     }
 

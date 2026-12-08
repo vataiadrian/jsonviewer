@@ -29,6 +29,14 @@ pub struct Palette {
     pub hover: Color32,
 }
 
+/// Ctrl+C (or Ctrl+Insert): the windowing layer turns these into [`egui::Event::Copy`] and
+/// never delivers the key itself, so a `consume_key(COMMAND, C)` alone misses them.
+pub(crate) fn take_copy(i: &mut egui::InputState) -> bool {
+    let n = i.events.len();
+    i.events.retain(|e| !matches!(e, egui::Event::Copy));
+    i.events.len() != n || i.consume_key(Modifiers::COMMAND, Key::C)
+}
+
 pub fn palette(dark: bool) -> Palette {
     if dark {
         Palette {
@@ -73,6 +81,8 @@ pub enum TreeAction {
     Delete(Vec<u64>),
     /// Text view: copy the selected text.
     CopyText,
+    /// Breadcrumb: open a file from this folder.
+    OpenIn(std::path::PathBuf),
 }
 
 const ROW_H: f32 = 20.0;
@@ -314,7 +324,7 @@ impl OpenDoc {
                 i.consume_key(Modifiers::NONE, Key::ArrowLeft),
                 i.consume_key(Modifiers::NONE, Key::Enter)
                     || i.consume_key(Modifiers::NONE, Key::Space),
-                i.consume_key(Modifiers::COMMAND, Key::C),
+                take_copy(i),
             )
         });
         let cur = sel_row.unwrap_or(self.view.top_row);

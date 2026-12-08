@@ -185,6 +185,8 @@ pub struct App {
     pub error: Option<String>,
     pub status: Option<(String, Instant)>,
     pub dark: bool,
+    /// The window title last sent (see `sync_title`).
+    title: String,
     /// Text view instead of the tree (Ctrl+2 / Ctrl+1; persisted, text by default).
     pub text_view: bool,
     /// Text view: short leaf containers on one line (persisted, on by default).
@@ -251,6 +253,7 @@ impl App {
             error: None,
             status: None,
             dark,
+            title: String::new(),
             text_view: cc
                 .storage
                 .and_then(|s| eframe::get_value::<bool>(s, TEXT_VIEW_KEY))
@@ -818,8 +821,24 @@ impl App {
                         });
                     }
                 }
+                TreeAction::OpenIn(dir) => {
+                    if let Some(p) = Self::open_dialog().set_directory(dir).pick_file() {
+                        self.open(p);
+                    }
+                    return;
+                }
             }
         }
+    }
+
+    /// The Open dialog, with the JSON file types first.
+    fn open_dialog() -> rfd::FileDialog {
+        rfd::FileDialog::new()
+            .add_filter(
+                "JSON / NDJSON",
+                &["json", "jsonl", "ndjson", "ldjson", "txt", "log"],
+            )
+            .add_filter("All files", &["*"])
     }
 
     /// Subtree above 64 MiB: save to a file instead of the clipboard.
@@ -1567,13 +1586,7 @@ impl App {
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             if ui.button("Open…").clicked()
-                && let Some(p) = rfd::FileDialog::new()
-                    .add_filter(
-                        "JSON / NDJSON",
-                        &["json", "jsonl", "ndjson", "ldjson", "txt", "log"],
-                    )
-                    .add_filter("All files", &["*"])
-                    .pick_file()
+                && let Some(p) = Self::open_dialog().pick_file()
             {
                 self.open(p);
             }
@@ -1881,14 +1894,43 @@ impl App {
         }
     }
 
+    /// Window title: the open file, with `●` while it has uncommitted modifications (like an
+    /// editor tab).
+    fn sync_title(&mut self, ctx: &egui::Context) {
+        let title = self.doc.as_ref().map_or_else(
+            || "jsonviewer".to_owned(),
+            |d| {
+                let name = d.path.file_name().map_or_else(
+                    || d.path.display().to_string(),
+                    |n| n.to_string_lossy().into_owned(),
+                );
+                let dot = if d.src.map.pending() > 0 { "● " } else { "" };
+                format!("{dot}{name} — jsonviewer")
+            },
+        );
+        if self.title != title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
+    }
+
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         let mem = self.sample_memory(false);
         let peak = self.peak_ws;
         let mut jump_error: Option<u64> = None;
+        // Room kept on the right for the RAM / UI labels (and the text view's position).
+        let text_status =
+            self.text_view && self.doc.as_ref().is_some_and(|d| d.text.status.is_some());
+        let reserve = if text_status { 800.0 } else { 560.0 };
         ui.horizontal(|ui| {
             if let Some(d) = &self.doc {
                 let name = d.path.file_name().map_or_else(|| d.path.display().to_string(), |n| n.to_string_lossy().into_owned());
                 ui.label(RichText::new(name).strong());
+                let pending = d.src.map.pending();
+                if pending > 0 {
+                    ui.label(RichText::new("●").strong())
+                        .on_hover_text(format!("{} not saved yet", count(pending as u64, "modification")));
+                }
                 ui.label(human_bytes(d.src.len()));
                 ui.label(match d.skel.format {
                     jv_core::Format::Json => "JSON",
@@ -1926,7 +1968,7 @@ impl App {
                     // visible during
                     // reindexing too.
                     if let Some(m) = &flash {
-                        let max = (ui.available_width() - 560.0).max(120.0);
+                        let max = (ui.available_width() - reserve).max(120.0);
                         ui.add_sized(
                             [max, ui.spacing().interact_size.y],
                             egui::Label::new(RichText::new(m).italics()).truncate(),
@@ -1937,7 +1979,7 @@ impl App {
                     // Fresh feedback (e.g. "Saved in place …") replaces the
                     // static metrics;
                     // room is left for the RAM / UI labels on the right.
-                    let max = (ui.available_width() - 560.0).max(120.0);
+                    let max = (ui.available_width() - reserve).max(120.0);
                     ui.add_sized(
                         [max, ui.spacing().interact_size.y],
                         egui::Label::new(RichText::new(m).italics()).truncate(),
@@ -1969,6 +2011,23 @@ impl App {
                 ui.label("Drop a JSON / NDJSON file here, or press the Open… button.");
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if self.text_view
+                    && let Some(d) = &self.doc
+                    && let Some(pos) = &d.text.status
+                {
+                    // Like an editor's status bar: position, indentation, encoding, line ends.
+                    if let Some(eol) = d.text.eol {
+                        ui.label(eol).on_hover_text("Line ends in the file (the text view and copying use LF)");
+                    }
+                    ui.label("UTF-8");
+                    ui.label("Spaces: 2").on_hover_text("Indentation of the text view");
+                    ui.label(RichText::new(pos).strong());
+                    ui.separator();
+                }
+                // Narrow window: the diagnostics give way to the file's own information.
+                if ui.available_width() < 520.0 {
+                    return;
+                }
                 if let Some((ws, private)) = mem {
                     ui.label(format!("RAM: {} (peak {}) · private {}", human_bytes(ws), human_bytes(peak), human_bytes(private)))
                         .on_hover_text("Working set / RSS: also includes the currently touched pages of the mmapped file (shared, the OS can reclaim them at any time). Private: the process's own allocations.");
@@ -2000,6 +2059,7 @@ impl eframe::App for App {
         if self.first_frame_after.is_none() {
             self.first_frame_after = Some(self.t0.elapsed());
         }
+        self.sync_title(&ctx);
         // Drag & drop
         let dropped: Option<PathBuf> =
             ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()));
@@ -2020,7 +2080,7 @@ impl eframe::App for App {
             self.toggle_query();
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::O))
-            && let Some(p) = rfd::FileDialog::new().pick_file()
+            && let Some(p) = Self::open_dialog().pick_file()
         {
             self.open(p);
         }
