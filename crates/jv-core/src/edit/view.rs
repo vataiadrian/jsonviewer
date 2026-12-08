@@ -9,7 +9,7 @@ use super::patch::ContainerId;
 use super::pieces::{Anchor, Buf};
 use crate::bytes::{ByteSource, Bytes, Win};
 use crate::config::Format;
-use crate::index::{BigContainer, Checkpoint, ContainerKind, OPEN_END, Skeleton};
+use crate::index::{BigContainer, Checkpoint, ContainerKind, OPEN_END, PrettyLines, Skeleton};
 use crate::source::{Mode, Source};
 use crate::window::{BigInfo, BigLookup};
 use std::borrow::Cow;
@@ -344,6 +344,7 @@ impl IndexView<'_> {
                 depth: 0,
                 truncated,
                 checkpoints: self.logical_checkpoints(m, code, &c),
+                pretty: PrettyLines::default(),
             };
             if code == 0 {
                 root = Some(bc);

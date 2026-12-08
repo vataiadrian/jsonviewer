@@ -30,6 +30,36 @@ pub struct LineMark {
     pub newlines_before: u64,
 }
 
+/// Largest raw span (bytes, brackets included) of a leaf container that the text view may show
+/// on one line (`[1.5, 2.0, 3.25]`). A leaf container has no container children. The rule is
+/// structural, so the indexer and the window parser agree on it; changing it needs a reindex.
+pub const INLINE_MAX_SPAN: u64 = 120;
+
+/// Pretty-printed line counts at a checkpoint, relative to the container's first child line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LineCkpt {
+    /// Lines of the children before the checkpoint's child, fully expanded, one element per line.
+    pub lines_before: u64,
+    /// Of those, lines saved when short leaf containers are shown on one line.
+    pub saved_before: u64,
+}
+
+/// Pretty-printed size of a big container for the text view (docs: notes/tv-00).
+///
+/// Fully expanded, one element per line: scalar / empty container = 1 line; a non-empty
+/// container = 1 + children + 1 (the virtual root: only its children). `saved` is the number
+/// of those lines that disappear when short leaf containers ([`INLINE_MAX_SPAN`]) are shown on
+/// one line, so both layouts are available without a reindex.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PrettyLines {
+    /// Total lines; 0 while the container is open (unknown).
+    pub lines: u64,
+    pub saved: u64,
+    /// One entry per `checkpoints` element, same order. Empty for containers not built by the
+    /// indexer (edit overlays): their counts are not known.
+    pub marks: Vec<LineCkpt>,
+}
+
 /// Big (span >= T) container. Stored in pre-order in the vector (sorted by start).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BigContainer {
@@ -45,6 +75,7 @@ pub struct BigContainer {
     pub truncated: bool,
     /// The first child is always a checkpoint; after that, every child >= C away.
     pub checkpoints: Vec<Checkpoint>,
+    pub pretty: PrettyLines,
 }
 
 impl BigContainer {
@@ -150,6 +181,9 @@ impl Skeleton {
                 c.end = u.end;
                 c.truncated = u.truncated;
                 c.checkpoints.extend(u.new_checkpoints);
+                c.pretty.lines = u.lines;
+                c.pretty.saved = u.saved;
+                c.pretty.marks.extend(u.new_marks);
             }
         }
         self.errors.extend(delta.new_errors);
@@ -179,4 +213,7 @@ pub struct ContainerUpdate {
     pub end: u64,
     pub truncated: bool,
     pub new_checkpoints: Vec<Checkpoint>,
+    pub lines: u64,
+    pub saved: u64,
+    pub new_marks: Vec<LineCkpt>,
 }

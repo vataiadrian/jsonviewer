@@ -5,11 +5,11 @@
 //! Layout (little-endian): magic, `u8` format, `u64` file length, `u8` complete, `u64` line
 //! stride, `u64` big threshold, `u64` checkpoint gap, `u64` containers; per container `u64`
 //! start, end, child count, `u32` parent, `u8` kind, `u32` depth, `u8` truncated, `u64`
-//! checkpoints and per checkpoint `u64` offset, ordinal.
+//! checkpoints and per checkpoint `u64` offset, ordinal. Pretty line counts are not sent.
 
 use crate::config::{Format, IndexConfig};
 use crate::edit::EditedSource;
-use crate::index::{BigContainer, Checkpoint, ContainerKind, OPEN_END, Skeleton};
+use crate::index::{BigContainer, Checkpoint, ContainerKind, OPEN_END, PrettyLines, Skeleton};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
@@ -166,6 +166,7 @@ pub fn decode(r: impl Read, len: u64) -> io::Result<Snapshot> {
             depth,
             truncated,
             checkpoints,
+            pretty: PrettyLines::default(),
         });
     }
     let mut extra = [0u8; 1];

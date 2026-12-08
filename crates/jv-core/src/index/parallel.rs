@@ -52,7 +52,7 @@ enum Item {
     RawFrom(u32),
 }
 
-/// Compact segment record (36 B): positions as token indices, ranges as `u32`.
+/// Compact segment record (44 B): positions as token indices, ranges as `u32`.
 /// A 1 MiB record-array chunk has ~5000 of them, so the size matters.
 #[derive(Clone, Copy, Debug)]
 struct Segment {
@@ -69,6 +69,12 @@ struct Segment {
     error_count: u32,
     /// Tail: frames left open at the chunk end (`Stage2Chunk::tail`) go onto the global stack.
     tail: bool,
+    /// Pretty lines the closed segment adds to the outer frame beyond the 1 its opening counts
+    /// (`lines - 1`), and the lines its subtree saves in the one-line layout. 0 for a tail:
+    /// its open frames carry their own counts onto the global stack.
+    /// `u32`: a segment lies within one chunk (≤ 256 MiB), and a line needs at least one byte.
+    extra_lines: u32,
+    extra_saved: u32,
 }
 
 /// Local Stage 2 result of one chunk.
@@ -111,6 +117,9 @@ struct Open {
     errors: usize,
     error_count: u64,
     last_str_tok: u32,
+    /// The local root frame's counts when the segment opened.
+    root_lines: u64,
+    root_saved: u64,
 }
 
 fn open_kind(kind: Tok) -> ContainerKind {
@@ -122,7 +131,16 @@ fn open_kind(kind: Tok) -> ContainerKind {
 }
 
 fn close_segment(b: &Builder, o: &Open, last_tok: u32, tail: bool) -> Segment {
+    let (extra_lines, extra_saved) = match (tail, b.stack.first()) {
+        (false, Some(root)) => (
+            u32::try_from(root.lines - o.root_lines).unwrap_or(NONE),
+            u32::try_from(root.saved - o.root_saved).unwrap_or(NONE),
+        ),
+        _ => (0, 0),
+    };
     Segment {
+        extra_lines,
+        extra_saved,
         open_tok: o.open_tok,
         last_tok,
         last_str_tok: o.last_str_tok,
@@ -162,6 +180,8 @@ pub fn local_stage2(bytes: &[u8], base: u64, toks: &ChunkTokens, cfg: &IndexConf
                     errors: b.skel.errors.len(),
                     error_count: b.skel.error_count,
                     last_str_tok: NONE,
+                    root_lines: b.stack.first().map_or(0, |f| f.lines),
+                    root_saved: b.stack.first().map_or(0, |f| f.saved),
                 });
                 // The effect on the outer frame (value_start) is applied by the stitcher.
                 b.promote(pos);
@@ -289,6 +309,11 @@ impl Builder {
         // 2) Effect of the opening token on the outer frame (child, checkpoint, grammar
         //    state/error).
         self.value_start(open_pos);
+        if let Some(top) = self.stack.last_mut() {
+            top.has_container_child = true;
+            top.lines += u64::from(seg.extra_lines);
+            top.saved += u64::from(seg.extra_saved);
+        }
         // 3) Splice in the segment's containers: shift index, parent and depth.
         let outer = self.stack.last().and_then(|f| f.skel).unwrap_or(NONE);
         let depth_base = u32c(self.stack.len()) - 1;
