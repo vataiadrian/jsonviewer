@@ -209,12 +209,14 @@ pub fn base_matches(header: &Header, f: &File, fp: &Fingerprint) -> bool {
     if header.base == *fp {
         return true;
     }
+    only_mtime_differs(header, fp) && header.content.is_some() && content_crc(f) == header.content
+}
+
+/// Whether the base file `fp` differs from the one `header` was written against in its mtime
+/// only: same size, volume, file id and content samples.
+pub fn only_mtime_differs(header: &Header, fp: &Fingerprint) -> bool {
     let b = &header.base;
-    let only_mtime = b.len == fp.len
-        && b.volume == fp.volume
-        && b.file_id == fp.file_id
-        && b.samples == fp.samples;
-    only_mtime && header.content.is_some() && content_crc(f) == header.content
+    b.len == fp.len && b.volume == fp.volume && b.file_id == fp.file_id && b.samples == fp.samples
 }
 
 impl Header {
@@ -804,6 +806,9 @@ pub struct Loaded {
     pub torn: bool,
     /// Records the header counts but the file no longer has (cut at a record boundary).
     pub missing: u64,
+    /// It ends inside the second header slot (an interrupted copy): it was cut short, not
+    /// corrupted in place. Implies `torn`.
+    pub short: bool,
 }
 
 /// Read a sidecar; `Ok(None)` if there is no valid header.
@@ -819,7 +824,8 @@ pub fn read(path: &Path) -> io::Result<Option<Loaded>> {
     let mut i = RECORDS_AT as usize;
     // Shorter than the two header slots (an interrupted copy): whatever records it had are gone —
     // damaged, not "nothing to replay".
-    let mut torn = data.len() < RECORDS_AT as usize;
+    let short = data.len() < RECORDS_AT as usize;
+    let mut torn = short;
     while i < data.len() {
         let rec = (|| {
             let len = u32::from_le_bytes(data.get(i..i + 4)?.try_into().ok()?);
@@ -861,6 +867,7 @@ pub fn read(path: &Path) -> io::Result<Option<Loaded>> {
         valid_end: i.min(data.len()).max(RECORDS_AT as usize) as u64,
         torn,
         missing,
+        short,
     }))
 }
 

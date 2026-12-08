@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 246cfc0fc52d032179cb1d4a0ea937a950ed0a9caf616d2fd3bece7b433c68d6 # shrinks to lit = "\n", key = "\"", how_v = [0], how_k = [0], noise = "\""
+cc 849055385502d853844692c713234c84a0827e1c7edc1a8ee80b40a1197a73d4 # shrinks to a key "z" shadowed by the trailing "z":[1,…]: jq does not match

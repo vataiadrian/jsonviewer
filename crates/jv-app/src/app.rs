@@ -157,17 +157,40 @@ pub enum NoticeKind {
     Unreadable,
 }
 
-/// Human-readable message for an open error (locked / half-written / vanished file).
-pub fn describe_open_error(e: &CoreError) -> String {
+/// Whether an open failed only because another process holds the file (sharing or lock
+/// violation on Windows). Such a lock is often momentary: a killed process's handles and byte
+/// range locks are released by the system some time after it has ended.
+pub fn is_locked_error(e: &CoreError) -> bool {
     #[cfg(windows)]
     const LOCKED: &[i32] = &[32, 33]; // ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
     #[cfg(not(windows))]
     const LOCKED: &[i32] = &[];
+    matches!(e, CoreError::Io(io) if io.raw_os_error().is_some_and(|c| LOCKED.contains(&c)))
+}
+
+/// How long an open waits for a momentary lock to go away before reporting it.
+const OPEN_LOCK_WAIT: Duration = Duration::from_millis(1500);
+
+/// Runs `open` again while it fails with [`is_locked_error`], for at most [`OPEN_LOCK_WAIT`].
+fn retry_while_locked<T>(mut open: impl FnMut() -> Result<T, CoreError>) -> Result<T, CoreError> {
+    let t = Instant::now();
+    loop {
+        match open() {
+            Err(e) if is_locked_error(&e) && t.elapsed() < OPEN_LOCK_WAIT => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            r => return r,
+        }
+    }
+}
+
+/// Human-readable message for an open error (locked / half-written / vanished file).
+pub fn describe_open_error(e: &CoreError) -> String {
     if let CoreError::Io(io) = e {
         if io.kind() == std::io::ErrorKind::NotFound {
             return "file not found (deleted or renamed?)".into();
         }
-        if io.raw_os_error().is_some_and(|c| LOCKED.contains(&c)) {
+        if is_locked_error(e) {
             return "the file is locked by another program (save in progress?)".into();
         }
         if io.kind() == std::io::ErrorKind::PermissionDenied {
@@ -358,7 +381,9 @@ impl App {
         let pread =
             self.session_pread || (!self.force_mmap && (self.force_pread || self.prefer_pread));
         let mode = if pread { Mode::Pread } else { Mode::Mmap };
-        match OpenDoc::open(&path, mode, Arc::new(move || ctx.request_repaint())) {
+        let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ctx.request_repaint());
+        // Reopening right after the previous instance was killed can still meet its handles.
+        match retry_while_locked(|| OpenDoc::open(&path, mode, Arc::clone(&notify))) {
             Ok(mut d) => {
                 if let Some(s) = snap {
                     d.set_restore(s);
@@ -887,7 +912,12 @@ impl App {
     // ---------------- Editing (E1) ----------------
 
     fn toggle_editing(&mut self) {
-        let Some(d) = &self.doc else { return };
+        let Some(d) = &mut self.doc else { return };
+        if !self.editing {
+            // The read-only attribute may have been cleared since the file was opened.
+            d.refresh_access();
+        }
+        let d = &*d;
         if !self.editing
             && let Some(why) = d.edit_blocker()
         {
@@ -1324,6 +1354,7 @@ impl App {
         let mut commit = false;
         let mut discard = false;
         let mut set_aside = false;
+        let mut load_anyway = false;
         let mut cancel_export = false;
         egui::Panel::top("edits").show(ui, |ui| {
             ui.add_space(2.0);
@@ -1337,6 +1368,17 @@ impl App {
                             c.reason
                         ),
                     );
+                    if c.unverified {
+                        load_anyway = ui
+                            .button("Load anyway")
+                            .on_hover_text(
+                                "Applies the modifications to the file as it is now. Choose this \
+                                 only if no other program has edited the .json since (a backup or \
+                                 sync tool that only touched its date is fine): edits applied to \
+                                 changed content would corrupt it at the commit",
+                            )
+                            .clicked();
+                    }
                     // A live sidecar of another window is never set aside from here.
                     if !c.busy {
                         set_aside = ui
@@ -1424,6 +1466,15 @@ impl App {
         }
         if discard {
             self.confirm_discard = true;
+        }
+        if load_anyway && let Some(d) = &mut self.doc {
+            match d.load_trusting_date() {
+                Ok(()) => {
+                    self.flash("Sidecar re-anchored to the file's new date");
+                    self.reload();
+                }
+                Err(e) => self.flash(format!("Cannot load the sidecar: {e}")),
+            }
         }
         if set_aside && let Some(d) = &mut self.doc {
             match d.discard_sidecar() {
@@ -2293,5 +2344,36 @@ impl eframe::App for App {
     /// The window clear color follows the theme (fixed dark by default).
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
         visuals.panel_fill.to_normalized_gamma_f32()
+    }
+}
+
+#[cfg(test)]
+mod open_retry_tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_momentary_lock_is_waited_out() {
+        let mut n = 0;
+        let r = retry_while_locked(|| {
+            n += 1;
+            if n < 3 {
+                Err(CoreError::Io(std::io::Error::from_raw_os_error(32)))
+            } else {
+                Ok(n)
+            }
+        });
+        assert_eq!(r.ok(), Some(3));
+    }
+
+    #[test]
+    fn other_errors_are_not_retried() {
+        let mut n = 0;
+        let r: Result<(), _> = retry_while_locked(|| {
+            n += 1;
+            Err(CoreError::Io(std::io::ErrorKind::NotFound.into()))
+        });
+        assert!(r.is_err());
+        assert_eq!(n, 1);
     }
 }

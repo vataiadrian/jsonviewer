@@ -56,6 +56,10 @@ pub struct SidecarConflict {
     pub reason: String,
     /// Another window edits the file: its sidecar is live, not to be set aside.
     pub busy: bool,
+    /// Only the base file's mtime differs (same size, identity and content samples), but its
+    /// whole content cannot be compared: the file is over [`sidecar::CONTENT_HASH_MAX`] or the
+    /// sidecar predates the content CRC. The user may load the modifications anyway.
+    pub unverified: bool,
 }
 
 #[derive(Default)]
@@ -77,6 +81,13 @@ pub struct EditState {
     header: Option<Header>,
     /// At open time an interrupted commit was rolled back (message).
     pub recovered: Option<String>,
+    /// The base file cannot be opened for writing (read-only attribute, no write permission,
+    /// read-only file system): editing is refused up front instead of at the commit. Checked at
+    /// open and again whenever editor mode is switched on.
+    pub read_only: bool,
+    /// The user chose to load a sidecar whose base file differs in its mtime only and cannot be
+    /// verified further ([`SidecarConflict::unverified`]). Consumed by the next load.
+    trust_date: bool,
 }
 
 /// Summary of an in-place commit (E2).
@@ -213,6 +224,7 @@ impl OpenDoc {
                     path,
                     reason: format!("{e} — close it there, then reopen the file here"),
                     busy: true,
+                    unverified: false,
                 });
                 return;
             }
@@ -225,6 +237,7 @@ impl OpenDoc {
                     reason: no_header(&path),
                     path,
                     busy: false,
+                    unverified: false,
                 });
                 return;
             }
@@ -233,6 +246,7 @@ impl OpenDoc {
                     path,
                     reason: format!("the sidecar cannot be read: {e}"),
                     busy: false,
+                    unverified: false,
                 });
                 return;
             }
@@ -242,13 +256,27 @@ impl OpenDoc {
         let same = File::open(&self.path)
             .map(|f| sidecar::base_matches(&loaded.header, &f, &fp))
             .unwrap_or(false);
-        if !same || loaded.header.format != self.cfg.format {
+        // Nothing but the date differs and the content cannot be compared as a whole (a large
+        // file, an older sidecar): the user decides.
+        let unverified = !same
+            && loaded.header.content.is_none()
+            && loaded.header.format == self.cfg.format
+            && sidecar::only_mtime_differs(&loaded.header, &fp);
+        let trusted = unverified && std::mem::take(&mut self.edit.trust_date);
+        if (!same && !trusted) || loaded.header.format != self.cfg.format {
             self.edit.conflict = Some(SidecarConflict {
                 path,
-                reason: "the .json has changed since the sidecar was created — the modifications \
-                         cannot be applied to it safely"
-                    .into(),
+                reason: if unverified {
+                    "only the .json's modification date has changed since the sidecar was \
+                     created (its size, identity and 64 content samples match), but its whole \
+                     content cannot be checked (a file over 512 MiB, or an older sidecar)"
+                } else {
+                    "the .json has changed since the sidecar was created — the modifications \
+                     cannot be applied to it safely"
+                }
+                .into(),
                 busy: false,
+                unverified,
             });
             return;
         }
@@ -259,6 +287,7 @@ impl OpenDoc {
                 path,
                 reason: incomplete(&loaded),
                 busy: false,
+                unverified: false,
             });
             return;
         }
@@ -274,13 +303,17 @@ impl OpenDoc {
                 self.src.map.reset();
                 self.edit.conflict = Some(SidecarConflict {
                     path,
-                    reason: if torn {
+                    reason: if loaded.short {
+                        "the sidecar is incomplete — it ends inside its header area (it was most \
+                         likely cut short); none of its modifications could be restored"
+                    } else if torn {
                         "the sidecar is damaged — none of its modifications could be restored"
                     } else {
                         "the sidecar holds no modifications at all — it may have been cut short"
                     }
                     .into(),
                     busy: false,
+                    unverified: false,
                 });
                 return;
             }
@@ -322,6 +355,7 @@ impl OpenDoc {
                             path,
                             reason: format!("the sidecar cannot be written: {e}"),
                             busy: false,
+                            unverified: false,
                         });
                         return;
                     }
@@ -335,6 +369,7 @@ impl OpenDoc {
                     path,
                     reason: format!("the sidecar cannot be written: {e}"),
                     busy: false,
+                    unverified: false,
                 });
                 return;
             }
@@ -747,7 +782,50 @@ impl OpenDoc {
         if self.content != jv_core::source::Content::Text {
             return Some("not a text file");
         }
+        if self.edit.read_only {
+            return Some(
+                "the file is read-only — clear its read-only attribute (or get write \
+                 permission), then turn editor mode on again",
+            );
+        }
         None
+    }
+
+    /// "Load anyway" on an [`SidecarConflict::unverified`] sidecar: replays it, re-anchoring its
+    /// header to the file as it is now. The caller reopens the file afterwards, which then loads
+    /// the sidecar like any other. Errors if the conflict is not (or no longer) of that kind.
+    pub fn load_trusting_date(&mut self) -> Result<(), String> {
+        if !self.edit.conflict.as_ref().is_some_and(|c| c.unverified) {
+            return Err("the sidecar is not one whose date alone has changed".into());
+        }
+        self.edit.conflict = None;
+        self.src.map.reset();
+        // The file as it is now, not as it was at open: it may have changed again since.
+        self.edit.base = None;
+        self.edit.trust_date = true;
+        self.load_sidecar();
+        self.edit.trust_date = false;
+        match &self.edit.conflict {
+            Some(c) => Err(c.reason.clone()),
+            None => Ok(()),
+        }
+    }
+
+    /// Checks again whether the base file is writable (see [`EditState::read_only`]).
+    pub fn refresh_access(&mut self) {
+        self.edit.read_only = read_only(&self.path);
+    }
+}
+
+/// Whether `path` cannot be opened for writing. Only a refusal counts: a file another program
+/// holds (sharing violation) is writable once it lets go, and the commit reports that itself.
+pub(crate) fn read_only(path: &Path) -> bool {
+    match std::fs::OpenOptions::new().write(true).open(path) {
+        Ok(_) => false,
+        Err(e) => matches!(
+            e.kind(),
+            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+        ),
     }
 }
 
@@ -772,6 +850,15 @@ fn back_up(path: &Path) -> Result<PathBuf, String> {
 fn incomplete(l: &sidecar::Loaded) -> String {
     let tail = "(it may have been cut short); applying the rest would silently drop the later \
                 modifications";
+    if l.short {
+        // Ends inside the second header slot: no record survived. The count comes from the
+        // first slot, written before the last records: a lower bound only.
+        return format!(
+            "the sidecar is incomplete — it ends inside its header area (it was most likely cut \
+             short); at least {} of its records are missing, none of its modifications can be read",
+            l.missing
+        );
+    }
     if l.torn {
         // The count comes from the newest header still intact — after a cut into the header
         // area that is the older slot, written before the last records: a lower bound only.
@@ -792,9 +879,11 @@ fn incomplete(l: &sidecar::Loaded) -> String {
 fn no_header(path: &Path) -> String {
     match std::fs::metadata(path).map(|m| m.len()) {
         Ok(len) if len < sidecar::HEADER_LEN => format!(
-            "the sidecar is incomplete — only {len} bytes of its {}-byte header are left (it was \
+            "the sidecar is incomplete — only {len} {} of its {}-byte header {} left (it was \
              most likely cut short); none of its modifications can be read",
-            sidecar::HEADER_LEN
+            if len == 1 { "byte" } else { "bytes" },
+            sidecar::HEADER_LEN,
+            if len == 1 { "is" } else { "are" },
         ),
         _ => "the sidecar header is corrupt or in an unknown format".into(),
     }
@@ -848,7 +937,7 @@ pub fn export_cli(file: &std::path::Path, out: &std::ffi::OsStr) -> Result<u64, 
     if let Some(path) = sidecar::find(file, &fp) {
         let l = sidecar::read(&path)
             .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("{} — {}", path.display(), no_header(&path)))?;
+            .ok_or_else(|| format!("{}: {}", path.display(), no_header(&path)))?;
         let same = File::open(file)
             .map(|f| sidecar::base_matches(&l.header, &f, &fp))
             .unwrap_or(false);
@@ -859,7 +948,7 @@ pub fn export_cli(file: &std::path::Path, out: &std::ffi::OsStr) -> Result<u64, 
             ));
         }
         if l.missing > 0 {
-            return Err(format!("{} — {}", path.display(), incomplete(&l)));
+            return Err(format!("{}: {}", path.display(), incomplete(&l)));
         }
         if let (_, Some(e)) = sidecar::replay(&mut src.map, &l.records) {
             return Err(format!("the sidecar cannot be replayed: {e}"));
@@ -870,7 +959,9 @@ pub fn export_cli(file: &std::path::Path, out: &std::ffi::OsStr) -> Result<u64, 
             return Err(format!(
                 "the sidecar ({}) is {} — none of its modifications can be read",
                 path.display(),
-                if l.torn {
+                if l.short {
+                    "incomplete (it ends inside its header area; it was most likely cut short)"
+                } else if l.torn {
                     "damaged"
                 } else {
                     "without a single modification (it may have been cut short)"
@@ -2088,9 +2179,25 @@ mod e2_tests {
                 "{len}: {}",
                 c.reason
             );
+            if len < 8192 {
+                // Ends inside the second header slot: cut short, not damaged.
+                assert!(
+                    c.reason.contains("incomplete")
+                        && c.reason.contains("cut short")
+                        && !c.reason.contains("damaged"),
+                    "{len}: {}",
+                    c.reason
+                );
+            }
             drop(d);
             assert_eq!(std::fs::read(&side).unwrap().len(), len, "kept untouched");
-            assert!(export_cli(&p, std::ffi::OsStr::new("-")).is_err());
+            let e = export_cli(&p, std::ffi::OsStr::new("-")).unwrap_err();
+            if len < 8192 {
+                assert!(
+                    e.contains("incomplete") && e.contains("cut short") && !e.contains("damaged"),
+                    "{len}: {e}"
+                );
+            }
         }
         let _ = std::fs::remove_file(&side);
         let _ = std::fs::remove_file(&p);
@@ -2104,7 +2211,7 @@ mod e2_tests {
         let (p, side) = pending_edit("shorthdr.json");
         let _ = std::fs::remove_file(bak_of(&side));
         let bytes = std::fs::read(&side).unwrap();
-        for len in [0, 100, sidecar::HEADER_LEN as usize - 1] {
+        for len in [0, 1, 100, sidecar::HEADER_LEN as usize - 1] {
             std::fs::write(&side, &bytes[..len]).unwrap();
             let d = open(&p, Mode::Pread);
             let c = d.edit.conflict.clone().expect("conflict");
@@ -2118,6 +2225,16 @@ mod e2_tests {
             assert!(!bak_of(&side).exists(), "{len}: no .bak");
             let e = export_cli(&p, std::ffi::OsStr::new("-")).unwrap_err();
             assert!(e.contains("cut short"), "{len}: {e}");
+            assert_eq!(e.matches('—').count(), 1, "{len}: one dash only: {e}");
+            if len == 1 {
+                assert!(c.reason.contains("only 1 byte of") && c.reason.contains("is left"));
+            } else {
+                assert!(
+                    c.reason.contains(&format!("only {len} bytes of")),
+                    "{}",
+                    c.reason
+                );
+            }
         }
         let mut bad = bytes.clone();
         bad[0] ^= 0xFF;
@@ -2221,6 +2338,101 @@ mod e2_tests {
         assert!(export_cli(&p, std::ffi::OsStr::new("-")).is_err());
         let _ = std::fs::remove_file(&side);
         let _ = std::fs::remove_file(&p);
+    }
+
+    /// New-user test, #2 for large files: a touched file whose content cannot be checked as a
+    /// whole (no content CRC in the header: over 512 MiB, or an older sidecar) is a conflict the
+    /// user may override with "Load anyway"; the header is then re-anchored.
+    #[test]
+    fn a_touched_file_without_a_content_crc_can_be_loaded_anyway() {
+        let (p, side) = pending_edit("touch-nocrc.json");
+        // Drop the content CRC, as a file over CONTENT_HASH_MAX would have it.
+        let d = open(&p, Mode::Pread);
+        let add = d.src.map.add.len() as u64;
+        drop(d);
+        let l = sidecar::read(&side).unwrap().unwrap();
+        let mut w =
+            SidecarWriter::resume(&side, sidecar::end_of(&l, l.records.len()), add).unwrap();
+        let mut h = l.header.clone();
+        h.seq += 1;
+        h.content = None;
+        w.update_header(&h).unwrap();
+        drop(w);
+        let later = std::time::SystemTime::now() + Duration::from_secs(3600);
+        let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+        f.set_modified(later).unwrap();
+        drop(f);
+        let mut d = open(&p, Mode::Pread);
+        assert!(d.edit.conflict.as_ref().is_some_and(|c| c.unverified));
+        assert_eq!(d.src.map.pending(), 0);
+        assert!(export_cli(&p, std::ffi::OsStr::new("-")).is_err());
+        // Changed again (another size) between the conflict and "Load anyway": refused, and the
+        // sidecar is not re-anchored to the stale fingerprint.
+        let original = std::fs::read(&p).unwrap();
+        let mut grown = original.clone();
+        grown.push(b' ');
+        std::fs::write(&p, &grown).unwrap();
+        assert!(d.load_trusting_date().is_err());
+        assert_eq!(d.src.map.pending(), 0);
+        drop(d);
+        std::fs::write(&p, &original).unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+        f.set_modified(later + Duration::from_secs(30)).unwrap();
+        drop(f);
+        let mut d = open(&p, Mode::Pread);
+        assert!(d.edit.conflict.as_ref().is_some_and(|c| c.unverified));
+        d.load_trusting_date().unwrap();
+        drop(d);
+        let d = open(&p, Mode::Pread);
+        assert!(d.edit.conflict.is_none());
+        assert_eq!(d.src.map.pending(), 1);
+        assert_eq!(text_at(&d, &[0, 0, 0]), "77");
+        drop(d);
+        // A really changed file (another size) is never offered "Load anyway".
+        let mut s = std::fs::read(&p).unwrap();
+        s.push(b' ');
+        std::fs::write(&p, &s).unwrap();
+        let mut d = open(&p, Mode::Pread);
+        assert!(d.edit.conflict.as_ref().is_some_and(|c| !c.unverified));
+        assert!(d.load_trusting_date().is_err());
+        assert_eq!(d.src.map.pending(), 0);
+        drop(d);
+        let _ = std::fs::remove_file(&side);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// New-user test, minor: a read-only file refuses editor mode up front instead of at the
+    /// commit; clearing the attribute makes it editable again.
+    #[test]
+    fn a_read_only_file_refuses_editing_up_front() {
+        let p = dir().join("readonly.json");
+        let _ = set_read_only(&p, false);
+        std::fs::write(&p, users(3)).unwrap();
+        let _ = std::fs::remove_file(sidecar::beside(&p));
+        set_read_only(&p, true).unwrap();
+        let mut d = open(&p, Mode::Pread);
+        let root_can_write = std::fs::OpenOptions::new().write(true).open(&p).is_ok();
+        if !root_can_write {
+            assert!(d.edit_blocker().is_some_and(|b| b.contains("read-only")));
+            assert!(d.commit_blocker().is_some_and(|b| b.contains("read-only")));
+        }
+        set_read_only(&p, false).unwrap();
+        d.refresh_access();
+        assert!(d.edit_blocker().is_none());
+        drop(d);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    fn set_read_only(p: &Path, on: bool) -> std::io::Result<()> {
+        let mut perm = std::fs::metadata(p)?.permissions();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            perm.set_mode(if on { 0o444 } else { 0o644 });
+        }
+        #[cfg(not(unix))]
+        perm.set_readonly(on);
+        std::fs::set_permissions(p, perm)
     }
 
     /// QA round 2, minor: a damaged tail is cut off on resume — the journal as it was is copied

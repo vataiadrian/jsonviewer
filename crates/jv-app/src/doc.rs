@@ -136,6 +136,7 @@ impl OpenDoc {
             text: crate::textview::TextState::default(),
         };
         doc.edit.recovered = recovered;
+        doc.edit.read_only = crate::editing::read_only(path);
         // Existing sidecar: replay it before indexing (it needs no finished index).
         doc.load_sidecar();
         if content == Content::Text {
