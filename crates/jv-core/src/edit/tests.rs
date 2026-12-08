@@ -156,6 +156,7 @@ impl Case {
             "flattened index, document: {}",
             String::from_utf8_lossy(&bytes)
         );
+        self.check_text(&bytes, &fresh);
         // locate: every value start points to the matching path.
         let flat_doc = fdoc;
         let fdoc = Doc::new(&bytes[..], &fresh, &self.cfg);
@@ -180,6 +181,80 @@ impl Case {
             assert_eq!(c, b, "flattened locate({off})");
         }
         got
+    }
+
+    /// The text view of the edited document (its line counts brought up to date) shows the
+    /// same lines as a fresh index of the materialized bytes, in both layouts, and seeking to a
+    /// line or a path agrees with the walk.
+    fn check_text(&self, bytes: &[u8], fresh: &crate::index::Skeleton) {
+        use crate::nav::lines::{Layout, Part, TOKEN_CAP, edited_index};
+        let Some(tix) = edited_index(&self.src, &self.skel, &self.cfg) else {
+            // Only an unedited document, or one with edits written in place, has none.
+            let m = &self.src.map;
+            assert!(
+                m.is_identity()
+                    || !m.patch.epochs.is_empty()
+                    || !m.patch.frozen.is_empty()
+                    || !m.patch.committed_deltas.is_empty()
+                    || !m.patch.committed_extras.is_empty()
+            );
+            return;
+        };
+        // Reusing the indexer's counts gives the same as counting everything again.
+        let again =
+            crate::nav::lines::edited_index_with(&self.src, &self.skel, &self.cfg, false).unwrap();
+        for (i, (a, b)) in tix.containers.iter().zip(&again.containers).enumerate() {
+            assert_eq!(
+                (a.pretty.lines, a.pretty.saved, &a.pretty.marks),
+                (b.pretty.lines, b.pretty.saved, &b.pretty.marks),
+                "container {i} at {} of: {}",
+                a.start,
+                String::from_utf8_lossy(bytes)
+            );
+        }
+        let want_doc = Doc::new(bytes, fresh, &self.cfg);
+        let doc = Doc::new(&self.src, &tix, &self.cfg);
+        for l in [Layout { inline: false }, Layout { inline: true }] {
+            let lines = |d: &dyn Fn(u64) -> Vec<(Vec<u64>, Part, String)>| d(0);
+            let want = lines(&|from| {
+                want_doc
+                    .text_lines(from, l)
+                    .map(|x| {
+                        (
+                            x.path.clone(),
+                            x.part,
+                            want_doc.render_line(&x, TOKEN_CAP).text(),
+                        )
+                    })
+                    .collect()
+            });
+            let walk = |from: u64| -> Vec<(Vec<u64>, Part, String)> {
+                doc.text_lines(from, l)
+                    .map(|x| {
+                        (
+                            x.path.clone(),
+                            x.part,
+                            doc.render_line(&x, TOKEN_CAP).text(),
+                        )
+                    })
+                    .collect()
+            };
+            let got = walk(0);
+            assert_eq!(
+                got.iter().map(|x| &x.2).collect::<Vec<_>>(),
+                want.iter().map(|x| &x.2).collect::<Vec<_>>(),
+                "text view ({l:?}) of: {}",
+                String::from_utf8_lossy(bytes)
+            );
+            assert_eq!(got, want, "paths ({l:?})");
+            assert_eq!(doc.text_line_count(l), Some(want.len() as u64), "{l:?}");
+            for (i, (path, part, _)) in want.iter().enumerate().step_by(3) {
+                let seek = doc.text_lines(i as u64, l).next().map(|x| x.path);
+                assert_eq!(seek.as_ref(), Some(path), "seek to line {i} ({l:?})");
+                let back = doc.text_line_of(path, *part == Part::Close, l);
+                assert_eq!(back, Some(i as u64), "line of {path:?} ({l:?})");
+            }
+        }
     }
 
     fn apply(&mut self, op: &Op) -> Result<ops::Outcome, String> {

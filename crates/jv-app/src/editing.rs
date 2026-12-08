@@ -429,6 +429,7 @@ impl OpenDoc {
     }
 
     fn apply_rows(&mut self, r: &RowSplice) {
+        self.text.apply_splice(r);
         if let Some(p) = &r.collapse {
             self.rows.collapse(p);
         }

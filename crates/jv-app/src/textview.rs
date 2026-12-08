@@ -13,7 +13,8 @@ use eframe::egui::{
     StrokeKind, Ui, Vec2,
     text::{CCursor, LayoutJob, TextFormat},
 };
-use jv_core::edit::EditedSource;
+use jv_core::edit::{EditedSource, IndexView};
+use jv_core::index::Skeleton;
 use jv_core::nav::Doc;
 use jv_core::nav::lines::{Layout, Line, Part, Rendered, TOKEN_CAP, Tok};
 use jv_core::window::Kind;
@@ -51,6 +52,21 @@ struct VisLine {
 /// Cache key: document version, index progress, folds, first line, layout.
 type CacheKey = (u64, u64, u64, u64, Layout);
 
+/// Edited-index key: document version, edit version, add-buffer length.
+type IxKey = (u64, u64, usize);
+
+/// The index the text view navigates.
+#[derive(Clone)]
+enum TextIx {
+    /// No edits: the Skeleton itself.
+    Plain,
+    /// Edits: the logical index with the line counts brought up to date.
+    Edited(Arc<Skeleton>),
+    /// Edits whose line counts are not available (written in place in this session, or the
+    /// file is still being indexed).
+    Unavailable,
+}
+
 #[derive(Default)]
 pub struct TextState {
     pub top: u64,
@@ -84,6 +100,8 @@ pub struct TextState {
     goal_col: Option<usize>,
     /// Horizontal scroll in points (Shift+wheel, or following the cursor).
     hscroll: f32,
+    /// Index of the edited document, computed once per edit.
+    edited_ix: Option<(IxKey, TextIx)>,
 }
 
 fn color_of(t: Tok, pal: &Palette) -> Color32 {
@@ -339,6 +357,42 @@ impl TextState {
         true
     }
 
+    /// An edit inserted / removed children (`RowSplice`): folds below them follow their node, folds
+    /// inside removed or replaced nodes go.
+    pub fn apply_splice(&mut self, r: &jv_core::edit::map::RowSplice) {
+        let d = r.parent.len();
+        let n = self.folds.len();
+        let folds: HashSet<Vec<u64>> = std::mem::take(&mut self.folds)
+            .into_iter()
+            .filter_map(|mut p| {
+                if r.collapse
+                    .as_ref()
+                    .is_some_and(|c| p.starts_with(c) && p.len() > c.len())
+                {
+                    return None;
+                }
+                if p.len() <= d || !p.starts_with(&r.parent) {
+                    return Some(p);
+                }
+                let o = p.get_mut(d)?;
+                if *o >= r.at && *o < r.at + r.removed {
+                    return None;
+                }
+                if *o >= r.at + r.removed {
+                    *o = *o - r.removed + r.inserted;
+                }
+                Some(p)
+            })
+            .collect();
+        let changed = folds.len() != n || folds != self.folds;
+        self.folds = folds;
+        if changed || n > 0 {
+            self.fold_gen += 1;
+            self.fold_key = None;
+        }
+        self.cache = None;
+    }
+
     pub fn unfold_all(&mut self) {
         self.folds.clear();
         self.fold_gen += 1;
@@ -498,6 +552,9 @@ struct Ctx<'a, 'b> {
     key: (u64, u64),
     l: Layout,
     file: &'a std::path::Path,
+    /// Editor mode: Enter / F2 edits the cursor's node, Insert adds one, Delete removes a
+    /// node whose lines are selected whole.
+    editing: bool,
 }
 
 impl Ctx<'_, '_> {
@@ -530,6 +587,37 @@ impl Ctx<'_, '_> {
             self.view.selected = Some(path.to_vec());
             self.st.synced = Some(path.to_vec());
         }
+    }
+
+    /// The node an edit applies to: the cursor line's node, or the node selected inside it (a
+    /// member of a container shown on one line, picked by a search hit or in the tree).
+    fn edit_target(&self, vis: &[VisLine]) -> Option<Vec<u64>> {
+        let (line, _) = self
+            .st
+            .line_at(self.doc, vis, self.st.cursor.line, self.l)?;
+        match &self.view.selected {
+            Some(p) if p.starts_with(&line.path) => Some(p.clone()),
+            _ => Some(line.path),
+        }
+    }
+
+    /// The node whose lines the selection covers exactly (from its indentation or the start of
+    /// its first line to the end of its last line, or the start of the next one).
+    fn whole_node_selected(&self, vis: &[VisLine]) -> Option<Vec<u64>> {
+        let (a, b) = self.st.selection()?;
+        let (first, _) = self.st.line_at(self.doc, vis, a.line, self.l)?;
+        if first.part == Part::Close || a.col > 2 * first.depth() {
+            return None;
+        }
+        let last = match first.part {
+            Part::Leaf => a.line,
+            _ => self
+                .st
+                .vis_of(self.doc.text_line_of(&first.path, true, self.l)?),
+        };
+        let to_end = b.line == last && b.col >= self.line_len(vis, last);
+        let to_next = b.line == last + 1 && b.col == 0;
+        (to_end || to_next).then_some(first.path)
     }
 
     /// The visible line of the bracket matching the one on the cursor's line.
@@ -583,6 +671,29 @@ impl Ctx<'_, '_> {
                 i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::CloseBracket),
             )
         });
+        if self.editing {
+            let (edit, ins_after, ins_into, del) = ui.input_mut(|i| {
+                (
+                    i.consume_key(Modifiers::NONE, Key::Enter)
+                        || i.consume_key(Modifiers::NONE, Key::F2),
+                    i.consume_key(Modifiers::NONE, Key::Insert),
+                    i.consume_key(Modifiers::SHIFT, Key::Insert),
+                    i.consume_key(Modifiers::NONE, Key::Delete),
+                )
+            });
+            if let Some(path) = self.edit_target(vis) {
+                if edit {
+                    actions.push(TreeAction::Edit(path));
+                } else if ins_after {
+                    actions.push(TreeAction::InsertAfter(path));
+                } else if ins_into {
+                    actions.push(TreeAction::InsertInto(path));
+                }
+            }
+            if del && let Some(path) = self.whole_node_selected(vis) {
+                actions.push(TreeAction::Delete(path));
+            }
+        }
         if copy {
             if self.st.selection().is_some() {
                 actions.push(TreeAction::CopyText);
@@ -916,9 +1027,55 @@ impl Ctx<'_, '_> {
 }
 
 impl OpenDoc {
+    fn ix_key(&self) -> IxKey {
+        (self.version, self.src.map.version, self.src.map.add.len())
+    }
+
+    /// The text view's index as last computed (no work; an outdated one counts as unavailable).
+    fn cached_text_ix(&self) -> TextIx {
+        if self.src.map.is_identity() {
+            return TextIx::Plain;
+        }
+        match &self.text.edited_ix {
+            Some((k, ix)) if *k == self.ix_key() => ix.clone(),
+            _ => TextIx::Unavailable,
+        }
+    }
+
+    /// The text view's index; for an edited document computed once per edit (pending edits
+    /// only, see `jv_core::nav::lines::edited_index`).
+    fn text_ix(&mut self) -> TextIx {
+        if self.src.map.is_identity() {
+            self.text.edited_ix = None;
+            return TextIx::Plain;
+        }
+        let key = self.ix_key();
+        if let Some((k, ix)) = &self.text.edited_ix
+            && *k == key
+        {
+            return ix.clone();
+        }
+        let ix = match jv_core::nav::lines::edited_index(&self.src, &self.skel, &self.cfg) {
+            Some(flat) => TextIx::Edited(Arc::new(flat)),
+            None => TextIx::Unavailable,
+        };
+        self.text.edited_ix = Some((key, ix.clone()));
+        ix
+    }
+
+    /// The text view's document: `ix` from [`Self::text_ix`].
+    fn text_doc<'a>(&'a self, ix: &'a TextIx) -> Doc<'a, EditedSource> {
+        let view = match ix {
+            TextIx::Edited(flat) => IndexView::plain(flat),
+            _ => self.src.index(&self.skel),
+        };
+        Doc::with_index(&self.src, view, &self.cfg)
+    }
+
     /// The selected text for the clipboard (`true`: cut at the copy limit).
     pub fn text_selection(&self, l: Layout) -> Option<(String, bool)> {
-        let doc = Doc::with_index(&self.src, self.src.index(&self.skel), &self.cfg);
+        let ix = self.cached_text_ix();
+        let doc = self.text_doc(&ix);
         self.text.copy(&doc, l)
     }
 
@@ -928,6 +1085,7 @@ impl OpenDoc {
         ui: &mut Ui,
         pal: &Palette,
         keyboard: bool,
+        editing: bool,
         l: Layout,
     ) -> Vec<TreeAction> {
         let indexing = self.indexing();
@@ -948,7 +1106,12 @@ impl OpenDoc {
             self.version,
             self.skel.indexed_until ^ u64::from(self.skel.complete),
         );
-        let doc = Doc::with_index(&self.src, self.src.index(&self.skel), &self.cfg);
+        let ix = self.text_ix();
+        let view = match &ix {
+            TextIx::Edited(flat) => IndexView::plain(flat),
+            _ => self.src.index(&self.skel),
+        };
+        let doc = Doc::with_index(&self.src, view, &self.cfg);
         let mut cx = Ctx {
             st: &mut self.text,
             view: &mut self.view,
@@ -956,6 +1119,7 @@ impl OpenDoc {
             key,
             l,
             file: &self.path,
+            editing,
         };
         let actions = show(&mut cx, ui, pal, keyboard, indexing);
         if self.first_rows_after.is_none()
@@ -981,8 +1145,11 @@ fn show(
         let saved = cx.doc.src.map.pending() == 0;
         let msg = if saved {
             "Saved. The text view needs the file indexed again."
+        } else if indexing {
+            "Indexing…"
         } else {
-            "The text view does not show uncommitted edits yet: use the tree view (Ctrl+1)"
+            "Part of the edits is already written to the file: \
+             the text view shows the document again after a reload (F5, unsaved edits are kept)"
         };
         ui.painter().text(
             full_rect.center(),
@@ -1384,6 +1551,31 @@ fn show(
                 ui.close();
             }
         }
+        if cx.editing
+            && let Some(path) = cx.edit_target(&vis)
+        {
+            ui.separator();
+            if ui.button("Edit… (F2)").clicked() {
+                actions.push(TreeAction::Edit(path.clone()));
+                ui.close();
+            }
+            if ui.button("Insert after… (Ins)").clicked() {
+                actions.push(TreeAction::InsertAfter(path.clone()));
+                ui.close();
+            }
+            if ui.button("Insert child… (Shift+Ins)").clicked() {
+                actions.push(TreeAction::InsertInto(path.clone()));
+                ui.close();
+            }
+            if ui
+                .button("Delete")
+                .on_hover_text("Del: with the node's whole lines selected")
+                .clicked()
+            {
+                actions.push(TreeAction::Delete(path));
+                ui.close();
+            }
+        }
         ui.separator();
         if ui.button("Go to line… (Ctrl+G)").clicked() {
             cx.st.goto = Some(String::new());
@@ -1494,6 +1686,7 @@ mod tests {
         doc: OpenDoc,
         l: Layout,
         actions: Vec<TreeAction>,
+        editing: bool,
     }
 
     impl Harness {
@@ -1503,6 +1696,7 @@ mod tests {
                 doc: open(content, name),
                 l: Layout { inline: true },
                 actions: Vec::new(),
+                editing: false,
             };
             h.frame(vec![]);
             h.frame(vec![]);
@@ -1516,10 +1710,10 @@ mod tests {
                 ..Default::default()
             };
             let pal = crate::tree::palette(true);
-            let (doc, l) = (&mut self.doc, self.l);
+            let (doc, l, editing) = (&mut self.doc, self.l, self.editing);
             let mut acts = Vec::new();
             let mut out = self.ctx.run_ui(input, |ui| {
-                acts = doc.show_text(ui, &pal, true, l);
+                acts = doc.show_text(ui, &pal, true, editing, l);
             });
             out.textures_delta.clear();
             self.actions.extend(acts);
@@ -1560,12 +1754,13 @@ mod tests {
         }
 
         fn row_text(&mut self, i: usize) -> String {
+            let ix = self.doc.text_ix();
+            let view = match &ix {
+                TextIx::Edited(flat) => IndexView::plain(flat),
+                _ => self.doc.src.index(&self.doc.skel),
+            };
             let st = &mut self.doc.text;
-            let doc = Doc::with_index(
-                &self.doc.src,
-                self.doc.src.index(&self.doc.skel),
-                &self.doc.cfg,
-            );
+            let doc = Doc::with_index(&self.doc.src, view, &self.doc.cfg);
             let key = (
                 self.doc.version,
                 self.doc.skel.indexed_until ^ u64::from(self.doc.skel.complete),
@@ -1836,6 +2031,172 @@ mod tests {
             }
         );
         assert_eq!(h.doc.text.status.as_deref(), Some("Ln 2, Col 13"));
+    }
+
+    /// Rows `from..to` of the view as text (from the current top).
+    fn rows(h: &mut Harness, from: usize, to: usize) -> Vec<String> {
+        (from..to).map(|i| h.row_text(i)).collect()
+    }
+
+    /// Unsaved edits show in the text view: the lines follow every edit and its undo, a fold
+    /// stays on its node when an insert moves it, and the status counts the new lines.
+    #[test]
+    fn edited_document_is_shown() {
+        use jv_core::edit::ops::Op;
+        let mut h = Harness::new(SAMPLE, "edited.json");
+        let before = rows(&mut h, 0, 12);
+        // Fold the second element of "list" (row 7: `    {`).
+        assert_eq!(h.row_text(7), "    {");
+        h.click(h.at(7, -1.0));
+        assert_eq!(h.row_text(7), "    { … }");
+        // Insert a new first element: the folded one is now the third.
+        h.doc
+            .commit(&Op::Insert {
+                parent: vec![0, 1],
+                at: 0,
+                key: None,
+                value: "{\"x\": 0}".into(),
+            })
+            .unwrap();
+        h.frame(vec![]);
+        assert_eq!(
+            rows(&mut h, 0, 11),
+            [
+                "{",
+                "  \"a\": 1,",
+                "  \"list\": [",
+                "    {\"x\": 0},",
+                "    {",
+                "      \"x\": 1,",
+                "      \"y\": [1, 2]",
+                "    },",
+                "    { … }",
+                "  ],",
+                "  \"z\": \"end\"",
+            ]
+        );
+        // A value that no longer fits on one line, and a deleted member.
+        let long: Vec<String> = (0..40).map(|i| format!("{}", i * 1000)).collect();
+        h.doc
+            .commit(&Op::Replace {
+                path: vec![0, 1, 1, 1],
+                value: format!("[{}]", long.join(", ")),
+            })
+            .unwrap();
+        h.doc.commit(&Op::Delete { path: vec![0, 0] }).unwrap();
+        h.frame(vec![]);
+        assert_eq!(h.row_text(1), "  \"list\": [");
+        assert_eq!(h.row_text(5), "      \"y\": [");
+        assert_eq!(h.row_text(6), "        0,");
+        assert_eq!(h.row_text(45), "        39000");
+        assert_eq!(h.row_text(46), "      ]");
+        assert_eq!(h.row_text(47), "    },");
+        assert_eq!(h.row_text(48), "    { … }");
+        // Ctrl+End: the last line, numbered in the edited document.
+        h.frame(vec![key(Key::End, Modifiers::COMMAND)]);
+        h.frame(vec![]);
+        assert_eq!(h.doc.text.status.as_deref(), Some("Ln 55, Col 1"));
+        // Everything undone: the original lines again.
+        for _ in 0..3 {
+            assert!(h.doc.undo_edit().is_some());
+        }
+        h.frame(vec![]);
+        h.doc.text.unfold_all();
+        h.doc.text.top = 0;
+        h.frame(vec![]);
+        assert_eq!(rows(&mut h, 0, 12), before);
+    }
+
+    /// Editor mode: F2 / Enter edits the cursor's node, Insert adds a sibling after it, and
+    /// Delete removes a node only when its lines are selected whole.
+    #[test]
+    fn editor_mode_keys() {
+        let mut h = Harness::new(SAMPLE, "keys.json");
+        let at3 = TextPos { line: 3, col: 0 }; // `    {` of list[0]
+        h.doc.text.cursor = at3;
+        h.frame(vec![key(Key::F2, Modifiers::NONE)]);
+        assert!(h.actions.is_empty(), "viewer mode edits nothing");
+        h.editing = true;
+        h.frame(vec![key(Key::F2, Modifiers::NONE)]);
+        h.frame(vec![key(Key::Insert, Modifiers::NONE)]);
+        h.frame(vec![key(Key::Delete, Modifiers::NONE)]);
+        assert!(matches!(
+            h.actions.as_slice(),
+            [TreeAction::Edit(a), TreeAction::InsertAfter(b)] if a == &[0, 1, 0] && b == &[0, 1, 0]
+        ));
+        h.actions.clear();
+        // Part of the node selected: no delete.
+        h.doc.text.anchor = Some(TextPos { line: 3, col: 4 });
+        h.doc.text.cursor = TextPos { line: 6, col: 5 };
+        h.frame(vec![key(Key::Delete, Modifiers::NONE)]);
+        assert!(h.actions.is_empty());
+        // From its indentation to the start of the line after its `},`: deleted.
+        h.doc.text.anchor = Some(TextPos { line: 3, col: 4 });
+        h.doc.text.cursor = TextPos { line: 7, col: 0 };
+        h.frame(vec![key(Key::Delete, Modifiers::NONE)]);
+        assert!(matches!(h.actions.as_slice(), [TreeAction::Delete(p)] if p == &[0, 1, 0]));
+        h.actions.clear();
+        // A scalar's line, selected to its end.
+        h.doc.text.anchor = Some(TextPos { line: 1, col: 0 });
+        h.doc.text.cursor = TextPos { line: 1, col: 9 };
+        h.frame(vec![key(Key::Delete, Modifiers::NONE)]);
+        assert!(matches!(h.actions.as_slice(), [TreeAction::Delete(p)] if p == &[0, 0]));
+    }
+
+    /// Cost of the edited text index on a big file (`JV_BIG=<file>`; an edit is made and undone,
+    /// so a sidecar appears next to the file for the duration).
+    #[test]
+    #[ignore = "needs a big file: JV_BIG=<path>"]
+    fn edited_index_cost() {
+        use jv_core::edit::ops::Op;
+        let Ok(path) = std::env::var("JV_BIG") else {
+            return;
+        };
+        let t = Instant::now();
+        let mut d =
+            OpenDoc::open(std::path::Path::new(&path), Mode::Pread, Arc::new(|| {})).unwrap();
+        while d.indexing() {
+            d.pump();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        eprintln!("indexed in {:?}", t.elapsed());
+        let l = Layout { inline: true };
+        for (i, op) in [
+            Op::Replace {
+                path: vec![0, 1, 5_000_000, 1],
+                value: "\"renamed\"".into(),
+            },
+            Op::Insert {
+                parent: vec![0, 1],
+                at: 10,
+                key: None,
+                value: "{\"id\": -1, \"tags\": [1, 2, 3, 4]}".into(),
+            },
+            Op::Delete {
+                path: vec![0, 1, 9_000_000],
+            },
+        ]
+        .iter()
+        .enumerate()
+        {
+            d.commit(op).unwrap();
+            let t = Instant::now();
+            let ix = d.text_ix();
+            let took = t.elapsed();
+            let TextIx::Edited(flat) = &ix else {
+                panic!("no edited index")
+            };
+            let doc = Doc::new(&d.src, flat, &d.cfg);
+            let n = doc.text_line_count(l).unwrap();
+            let t = Instant::now();
+            let mid = doc.text_lines(n / 2, l).take(60).count();
+            eprintln!(
+                "edit {i}: edited index {took:?}, {} containers, {n} lines; 60 lines from the middle in {:?} ({mid})",
+                flat.containers.len(),
+                t.elapsed()
+            );
+        }
+        while d.undo_edit().is_some() {}
     }
 
     #[test]

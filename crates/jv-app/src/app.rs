@@ -2347,7 +2347,7 @@ impl eframe::App for App {
                     Some(d) if self.text_view => {
                         self.was_text = true;
                         let layout = jv_core::nav::lines::Layout { inline: self.inline };
-                        actions = d.show_text(ui, &pal, keyboard, layout);
+                        actions = d.show_text(ui, &pal, keyboard, editing, layout);
                     }
                     Some(d) => {
                         // Back from the text view: the tree opens at the text cursor's node.

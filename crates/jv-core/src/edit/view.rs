@@ -114,8 +114,21 @@ impl<'a> IndexView<'a> {
         m.pieces.logical(Anchor::Orig(p))
     }
 
+    /// The edits, if any.
+    pub(crate) fn edit_map(&self) -> Option<&'a EditMap> {
+        self.map
+    }
+
+    /// Logical offset of a Skeleton offset, if the byte there is still live.
+    pub(crate) fn live(&self, o: u64) -> Option<u64> {
+        match self.map {
+            None => Some(o),
+            Some(m) => Self::skel_live(m, o),
+        }
+    }
+
     /// The indexer's record of a big container, with its pretty line counts (text view). `None`
-    /// for an edited document: the counts do not follow edits yet.
+    /// for an edited document: its counts are in [`crate::nav::lines::edited_index`].
     pub fn indexed(&self, idx: u32) -> Option<&'a BigContainer> {
         if self.map.is_some() {
             return None;
