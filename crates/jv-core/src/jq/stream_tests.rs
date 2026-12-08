@@ -267,6 +267,43 @@ fn chars() -> impl Strategy<Value = String> {
     .prop_map(|v| v.into_iter().collect())
 }
 
+/// Duplicate keys: jq keeps the last one, the prefilter scans every value. A literal that
+/// only an earlier duplicate holds gives no match (nothing to drop); one that the last
+/// duplicate holds, escaped or not, passes the prefilter.
+#[test]
+fn duplicate_keys_follow_jq_and_never_lose_a_match() {
+    let hits = |filter: &str, record: &[u8]| {
+        let p = Program::compile(filter).unwrap();
+        let mut n = 0;
+        p.run(val::parse(record, 64).unwrap(), |_| {
+            n += 1;
+            true
+        });
+        n
+    };
+    let quote = Prefilter::new(b"\"").unwrap();
+    // The shrunk proptest case: `.z` is the array, jq outputs nothing.
+    let shadowed = bs(r#"{"n":"~"","z":"~"","z":[1,"~""]}"#);
+    assert_eq!(
+        hits(&bs(r#"select(.["z"] == "~"")"#), shadowed.as_bytes()),
+        0
+    );
+    assert!(quote.may_match(shadowed.as_bytes(), &mut Vec::new()));
+    // The last duplicate holds the literal, as a short or a `u` escape: both match.
+    for last in [r#""~"""#, r#""~u0022""#] {
+        let record = bs(&format!(r#"{{"z":[1],"z":{last}}}"#));
+        assert_eq!(
+            hits(&bs(r#"select(.z == "~"")"#), record.as_bytes()),
+            1,
+            "{record}"
+        );
+        assert!(
+            quote.may_match(record.as_bytes(), &mut Vec::new()),
+            "{record}"
+        );
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(400))]
 
@@ -298,9 +335,13 @@ proptest! {
         let p = Program::compile(&filter).unwrap();
         let mut n = 0;
         p.run(val::parse(record.as_bytes(), 64).unwrap(), |_| { n += 1; true });
-        prop_assert_eq!(n, 1, "the filter matches {}", record);
+        // A key of "z" is overridden by the trailing `"z":[1,…]`: jq keeps the last duplicate,
+        // so the record does not match and there is nothing the prefilter could drop.
+        prop_assert_eq!(n, usize::from(key != "z"), "the filter on {}", record);
         let pf = Prefilter::new(lit.as_bytes()).unwrap();
-        prop_assert!(pf.may_match(record.as_bytes(), &mut Vec::new()), "{} on {}", filter, record);
+        if n > 0 {
+            prop_assert!(pf.may_match(record.as_bytes(), &mut Vec::new()), "{} on {}", filter, record);
+        }
     }
 
     /// The number prefilter is a necessary condition: whenever jaq's `select(.id == N)` keeps a
