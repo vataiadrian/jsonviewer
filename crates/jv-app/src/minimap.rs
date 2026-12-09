@@ -301,6 +301,7 @@ impl Minimap {
         } else {
             None
         };
+        let mut jumped = false;
         if let Some(p) = press {
             let y = p.y - rect.top();
             if y >= g.slider_y && y < g.slider_y + g.slider_h {
@@ -310,13 +311,17 @@ impl Minimap {
                 let line = g.first + ((y / ROW_H).max(0.0) as u64).min(shown.saturating_sub(1));
                 let t = line.saturating_sub(view_rows / 2).min(max_top);
                 new_top = Some(t);
-                self.grab = Some(geometry(rect.height(), t, view_rows, total).slider_h / 2.0);
+                jumped = true;
+                // Dragging on from here moves the view relative to where it went (the
+                // slider may have moved away from the pointer: the minimap scrolled too).
+                self.grab = Some(y - geometry(rect.height(), t, view_rows, total).slider_y);
             }
         }
         if resp.clicked() || resp.drag_stopped() {
             self.grab = None;
         }
         if resp.dragged()
+            && !jumped
             && let (Some(grab), Some(p)) = (self.grab, resp.interact_pointer_pos())
         {
             let y = (p.y - rect.top() - grab).max(0.0);

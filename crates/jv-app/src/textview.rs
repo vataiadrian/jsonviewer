@@ -2293,6 +2293,15 @@ mod tests {
             .rect
             .expect("a minimap at 800 points wide");
         assert!(r.width() >= 50.0, "{r:?}");
+        // The lines and the structure strip come within a time budget per frame.
+        let mut frames = 0;
+        while !(h.doc.text.minimap.strip_done() && h.doc.text.minimap.window_done()) && frames < 500
+        {
+            h.frame(vec![]);
+            frames += 1;
+        }
+        let mm = &h.doc.text.minimap;
+        assert!(mm.window_done() && mm.strip_done(), "{frames} frames");
         // The cached window starts at the top and draws the brackets and keys at their columns.
         let (first, lines) = h.doc.text.minimap.cached();
         assert_eq!(first, 0);
@@ -2300,13 +2309,7 @@ mod tests {
         assert_eq!(lines[0], Some((Tok::Punct, 0, 1)));
         assert_eq!(lines[1], Some((Tok::Punct, 2, 1)));
         assert_eq!(lines[200], Some((Tok::Punct, 2, 1)));
-        // The structure strip samples within a time budget per frame.
-        let mut frames = 0;
-        while !h.doc.text.minimap.strip_done() && frames < 500 {
-            h.frame(vec![]);
-            frames += 1;
-        }
-        assert!(h.doc.text.minimap.strip_done(), "{frames} frames");
+
         // A click below the slider centers the view on the line under the pointer.
         let rows = ((h.doc.text.text_rect.unwrap().height() / ROW_H).floor()) as u64;
         let y = 300.0;
