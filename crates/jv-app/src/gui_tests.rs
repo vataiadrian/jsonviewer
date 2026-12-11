@@ -2327,3 +2327,36 @@ fn typing_in_the_search_field_does_not_edit_the_text_view() {
     assert!(!d.src.map.is_dirty(), "the keys went into the document");
     assert_eq!(h.state().search.text, "error");
 }
+
+/// The editable (raw) view shows the search hits on its scrollbar too, at their rows.
+#[test]
+fn search_ticks_in_the_editable_view() {
+    let f = fixture(
+        "rawticks.json",
+        "[\n  {\"k\": \"x\"},\n  {\"k\": \"y\"},\n  {\"k\": \"x\"}\n]\n",
+    );
+    let mut h = harness(Some(f));
+    settle(&mut h, "index finished", indexed);
+    h.state_mut().text_view = true;
+    h.state_mut().formatted = Some(false);
+    h.run_steps(3);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::F);
+    h.run_steps(3);
+    h.get_by_role(egui::accesskit::Role::TextInput)
+        .type_text("x");
+    h.run_steps(2);
+    h.key_press(Key::Enter);
+    let rows = |a: &App| {
+        a.doc
+            .as_ref()
+            .map(|d| d.raw.hit_marks.lines())
+            .unwrap_or_default()
+    };
+    settle(&mut h, "raw ticks", |a| {
+        a.search.done && rows(a) == [Some(1), Some(3)]
+    });
+    assert!(
+        !h.state().doc.as_ref().unwrap().src.map.is_dirty(),
+        "searching did not edit"
+    );
+}

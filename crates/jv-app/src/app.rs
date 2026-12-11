@@ -3211,21 +3211,21 @@ impl eframe::App for App {
                         let layout = jv_core::nav::lines::Layout { inline: self.inline };
                         // Formatted: the read-only pretty layout; off: the file's real bytes,
                         // editable (the raw view).
+                        let hits = crate::search_marks::Hits {
+                            all: if self.search.stale { &[] } else { &self.search.hits },
+                            current: self.search.current,
+                            search: self.search.started,
+                            // A closed search bar shows no ticks (its hits stay for F3 /
+                            // reopening).
+                            hidden: !self.search.open,
+                        };
                         actions = if formatted {
                             d.text.minimap.off = self.minimap_off;
-                            let hits = crate::search_marks::Hits {
-                                all: if self.search.stale { &[] } else { &self.search.hits },
-                                current: self.search.current,
-                                search: self.search.started,
-                                // A closed search bar shows no ticks (its hits stay for F3 /
-                                // reopening).
-                                hidden: !self.search.open,
-                            };
                             let a = d.show_text(ui, &pal, keyboard, editing, layout, hits);
                             self.minimap_off = d.text.minimap.off;
                             a
                         } else {
-                            d.show_raw(ui, &pal, keyboard)
+                            d.show_raw(ui, &pal, keyboard, hits)
                         };
                     }
                     Some(d) => {
