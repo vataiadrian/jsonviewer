@@ -440,6 +440,7 @@ pub fn write_job(w: &mut impl Write, job: &Job) -> io::Result<()> {
             e.u8(match p.buf {
                 Buf::Orig => 0,
                 Buf::Add => 1,
+                Buf::Spill => 2,
             })
             .u64(p.start)
             .u64(p.len);
@@ -557,6 +558,7 @@ pub fn read_job(r: &mut impl Read) -> io::Result<Job> {
                     let buf = match d.u8()? {
                         0 => Buf::Orig,
                         1 => Buf::Add,
+                        2 => Buf::Spill,
                         _ => return Err(bad("piece buffer")),
                     };
                     pieces.push(Piece {

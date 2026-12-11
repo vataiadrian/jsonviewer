@@ -69,6 +69,300 @@ pub struct SavedStash {
     pub ranges: Vec<(u64, u64, u64)>,
 }
 
+/// The spill file: bytes too big to keep in memory (`Buf::Spill` pieces point into it), e.g. the
+/// output of Format Document on a multi-GB file. Append-only. Deleted when the last map that
+/// refers to it goes, unless it is kept for crash recovery ([`EditMap::keep_spill`]).
+#[derive(Debug)]
+pub struct SpillFile {
+    path: PathBuf,
+    file: std::fs::File,
+    keep: std::sync::atomic::AtomicBool,
+    /// Line feeds per [`SPILL_BLOCK`] of the file (blocks the pieces cover), and their running
+    /// sum: line counts over GBs of spilled text without reading it.
+    lf: std::sync::RwLock<LfIndex>,
+}
+
+/// Block of the spill file's line-feed index; appenders start on a block boundary.
+pub const SPILL_BLOCK: u64 = 64 * 1024;
+
+#[derive(Debug, Default)]
+struct LfIndex {
+    /// `cum[k]`: line feeds in blocks `0..k` (`cum[0] = 0`).
+    cum: Vec<u64>,
+}
+
+impl LfIndex {
+    fn set(&mut self, first_block: u64, counts: &[u32]) {
+        let first = usize::try_from(first_block).unwrap_or(usize::MAX);
+        if self.cum.is_empty() {
+            self.cum.push(0);
+        }
+        // Blocks no piece covers (an abandoned appender) count as empty.
+        while self.cum.len() <= first {
+            let last = self.cum.last().copied().unwrap_or(0);
+            self.cum.push(last);
+        }
+        self.cum.truncate(first + 1);
+        let mut acc = self.cum.last().copied().unwrap_or(0);
+        for &c in counts {
+            acc += u64::from(c);
+            self.cum.push(acc);
+        }
+    }
+
+    /// Line feeds in whole blocks `a..b` (`None`: not indexed).
+    fn blocks(&self, a: u64, b: u64) -> Option<u64> {
+        let (a, b) = (usize::try_from(a).ok()?, usize::try_from(b).ok()?);
+        Some(self.cum.get(b)? - self.cum.get(a)?)
+    }
+}
+
+impl Drop for SpillFile {
+    fn drop(&mut self) {
+        if !self.keep.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+impl SpillFile {
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    /// Fills `buf` from offset `off`.
+    pub fn read_exact_at(&self, buf: &mut [u8], off: u64) -> std::io::Result<()> {
+        let mut done = 0usize;
+        while done < buf.len() {
+            let Some(rest) = buf.get_mut(done..) else {
+                break;
+            };
+            #[cfg(windows)]
+            let n = std::os::windows::fs::FileExt::seek_read(&self.file, rest, off + done as u64)?;
+            #[cfg(unix)]
+            let n = std::os::unix::fs::FileExt::read_at(&self.file, rest, off + done as u64)?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "the spill file is shorter than expected",
+                ));
+            }
+            done += n;
+        }
+        Ok(())
+    }
+
+    /// `[off, off + len)` of the file (zeros past a short file: a reader never fails).
+    pub fn read(&self, off: u64, len: u64) -> Vec<u8> {
+        let mut v = vec![0u8; usize::try_from(len).unwrap_or(0)];
+        let _ = self.read_exact_at(&mut v, off);
+        v
+    }
+
+    pub fn len(&self) -> u64 {
+        self.file.metadata().map_or(0, |m| m.len())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Makes the written bytes durable (with the sidecar's Ctrl+S flush).
+    pub fn sync(&self) -> std::io::Result<()> {
+        self.file.sync_data()
+    }
+
+    /// CRC32 of `[start, start + len)` (an error if the file is shorter).
+    pub fn crc_of(&self, start: u64, len: u64) -> std::io::Result<u32> {
+        let mut h = crc32fast::Hasher::new();
+        let mut buf = vec![0u8; 1 << 20];
+        let mut at = start;
+        while at < start + len {
+            let n = (start + len - at).min(buf.len() as u64);
+            let b = buf.get_mut(..n as usize).unwrap_or(&mut []);
+            self.read_exact_at(b, at)?;
+            h.update(b);
+            at += n;
+        }
+        Ok(h.finalize())
+    }
+
+    /// Indexes `[start, start + len)` by reading it (a span replayed from the sidecar).
+    pub fn index_span(&self, start: u64, len: u64) -> std::io::Result<()> {
+        let first = start / SPILL_BLOCK;
+        let end = start + len;
+        let mut counts = Vec::new();
+        let mut buf = vec![0u8; SPILL_BLOCK as usize];
+        let mut k = first;
+        while k * SPILL_BLOCK < end {
+            let a = k * SPILL_BLOCK;
+            let n = SPILL_BLOCK.min(self.len().saturating_sub(a));
+            let b = buf.get_mut(..n as usize).unwrap_or(&mut []);
+            self.read_exact_at(b, a)?;
+            counts.push(memchr::memchr_iter(b'\n', b).count() as u32);
+            k += 1;
+        }
+        if let Ok(mut ix) = self.lf.write() {
+            ix.set(first, &counts);
+        }
+        Ok(())
+    }
+
+    fn scan(&self, a: u64, b: u64) -> Vec<u8> {
+        self.read(a, b.saturating_sub(a))
+    }
+
+    /// Line feeds in `[a, b)`.
+    pub fn count_lf(&self, a: u64, b: u64) -> u64 {
+        if a >= b {
+            return 0;
+        }
+        let (ka, kb) = (a.div_ceil(SPILL_BLOCK), b / SPILL_BLOCK);
+        if ka < kb
+            && let Some(mid) = self.lf.read().ok().and_then(|ix| ix.blocks(ka, kb))
+        {
+            let n = |x: &[u8]| memchr::memchr_iter(b'\n', x).count() as u64;
+            return n(&self.scan(a, ka * SPILL_BLOCK)) + mid + n(&self.scan(kb * SPILL_BLOCK, b));
+        }
+        memchr::memchr_iter(b'\n', &self.scan(a, b)).count() as u64
+    }
+
+    /// The `j`-th line feed (0-based) in `[a, b)`.
+    pub fn nth_lf(&self, a: u64, b: u64, mut j: u64) -> Option<u64> {
+        let mut pos = a;
+        while pos < b {
+            let k = pos / SPILL_BLOCK;
+            // Skip whole blocks by their counts.
+            if pos == k * SPILL_BLOCK
+                && let Ok(ix) = self.lf.read()
+            {
+                let lim = b / SPILL_BLOCK;
+                if k < lim && ix.blocks(k, lim).is_some() {
+                    // Last block start with fewer than j + 1 line feeds before it.
+                    let (mut lo, mut hi) = (k, lim);
+                    while lo < hi {
+                        let mid = (lo + hi).div_ceil(2);
+                        if ix.blocks(k, mid).is_some_and(|c| c <= j) {
+                            lo = mid;
+                        } else {
+                            hi = mid - 1;
+                        }
+                    }
+                    j -= ix.blocks(k, lo).unwrap_or(0);
+                    pos = lo * SPILL_BLOCK;
+                    if pos >= b {
+                        return None;
+                    }
+                }
+            }
+            let end = ((pos / SPILL_BLOCK + 1) * SPILL_BLOCK).min(b);
+            let bytes = self.scan(pos, end);
+            let mut it = memchr::memchr_iter(b'\n', &bytes);
+            let jj = usize::try_from(j).ok()?;
+            match it.nth(jj) {
+                Some(i) => return Some(pos + i as u64),
+                None => j -= memchr::memchr_iter(b'\n', &bytes).count() as u64,
+            }
+            pos = end;
+        }
+        None
+    }
+}
+
+/// Appends to the spill file, on any thread ([`EditMap::spill_appender`]).
+#[derive(Debug)]
+pub struct SpillAppender {
+    file: std::fs::File,
+    start: u64,
+    pos: u64,
+    /// Line feeds per block from `start` (block aligned).
+    lf: Vec<u32>,
+    crc: crc32fast::Hasher,
+    /// Finished: the bytes belong to a span. Otherwise dropping cuts them off again.
+    done: bool,
+}
+
+impl Drop for SpillAppender {
+    fn drop(&mut self) {
+        if !self.done && self.pos > self.start {
+            // Aborted (Format cancelled): the tail is nobody's.
+            let _ = self.file.set_len(self.start);
+        }
+    }
+}
+
+/// Bytes an appender wrote: `[start, start + len)` of the spill file, their CRC32 (the
+/// sidecar record carries it: a torn spill file is detected, never read as wrong bytes) and
+/// their line-feed index ([`EditMap::splice_spill`] installs it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpillSpan {
+    pub start: u64,
+    pub len: u64,
+    pub crc: u32,
+    lf: Vec<u32>,
+}
+
+impl SpillAppender {
+    pub fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        // Count the line feeds per block before the bytes go out.
+        let mut at = self.pos;
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let k = usize::try_from((at - self.start) / SPILL_BLOCK).unwrap_or(usize::MAX);
+            let room = usize::try_from(SPILL_BLOCK - at % SPILL_BLOCK).unwrap_or(usize::MAX);
+            let (head, tail) = rest.split_at(room.min(rest.len()));
+            if self.lf.len() <= k {
+                self.lf.resize(k + 1, 0);
+            }
+            if let Some(c) = self.lf.get_mut(k) {
+                *c += memchr::memchr_iter(b'\n', head).count() as u32;
+            }
+            at += head.len() as u64;
+            rest = tail;
+        }
+        self.crc.update(bytes);
+        let mut buf = bytes;
+        while !buf.is_empty() {
+            #[cfg(windows)]
+            let n = std::os::windows::fs::FileExt::seek_write(&self.file, buf, self.pos)?;
+            #[cfg(unix)]
+            let n = std::os::unix::fs::FileExt::write_at(&self.file, buf, self.pos)?;
+            if n == 0 {
+                return Err(std::io::ErrorKind::WriteZero.into());
+            }
+            buf = buf.get(n..).unwrap_or(&[]);
+            self.pos += n as u64;
+        }
+        Ok(())
+    }
+
+    /// Bytes written so far.
+    pub fn written(&self) -> u64 {
+        self.pos - self.start
+    }
+
+    pub fn finish(mut self) -> SpillSpan {
+        self.done = true;
+        SpillSpan {
+            start: self.start,
+            len: self.pos - self.start,
+            crc: std::mem::take(&mut self.crc).finalize(),
+            lf: std::mem::take(&mut self.lf),
+        }
+    }
+}
+
+impl std::io::Write for SpillAppender {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        SpillAppender::write(self, buf)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// What [`EditMap::rebase_after_save`] did with the history.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rebased {
@@ -329,6 +623,12 @@ pub struct EditMap {
     /// Lowest position where the document may differ from the last saved file because an
     /// undo went back past the save (`u64::MAX`: never).
     base_stale: u64,
+    /// The spill file `Buf::Spill` pieces read from.
+    pub spill: Option<Arc<SpillFile>>,
+    /// Where the next spill appender starts (one at a time).
+    spill_end: u64,
+    /// [`Self::keep_spill`]: also applies to a spill file attached later.
+    spill_keep: bool,
 }
 
 impl EditMap {
@@ -350,6 +650,9 @@ impl EditMap {
             stashes: Vec::new(),
             rebased_upto: self.rebased_upto,
             base_stale: self.base_stale,
+            spill: self.spill.clone(),
+            spill_end: self.spill_end,
+            spill_keep: self.spill_keep,
         }
     }
 
@@ -370,6 +673,9 @@ impl EditMap {
             stashes: Vec::new(),
             rebased_upto: 0,
             base_stale: u64::MAX,
+            spill: None,
+            spill_end: 0,
+            spill_keep: false,
         }
     }
 
@@ -620,15 +926,157 @@ impl EditMap {
         if at > len || remove > len - at {
             return Err(EditError::OutOfRange { at, remove, len });
         }
-        if remove == 0 && bytes.is_empty() {
-            return Ok(TextChange {
+        let insert = if bytes.is_empty() {
+            Vec::new()
+        } else {
+            vec![self.push_add(bytes)]
+        };
+        Ok(self.splice_pieces(at, remove, insert, group))
+    }
+
+    /// Opens (or creates) the spill file at `path` for `Buf::Spill` pieces; an existing one is
+    /// kept as it is (sidecar replay). Only one per map: a different path is refused.
+    pub fn attach_spill(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+        if let Some(s) = &self.spill {
+            return if s.path == path {
+                Ok(())
+            } else {
+                Err(std::io::Error::other(
+                    "this document already has another spill file",
+                ))
+            };
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        let len = file.metadata()?.len();
+        self.spill = Some(Arc::new(SpillFile {
+            path: path.to_path_buf(),
+            file,
+            keep: std::sync::atomic::AtomicBool::new(self.spill_keep),
+            lf: Default::default(),
+        }));
+        self.spill_end = self.spill_end.max(len);
+        Ok(())
+    }
+
+    /// An appender at the end of the spill file (attach one first, [`Self::attach_spill`]):
+    /// write the bytes, possibly on another thread, then [`Self::splice_spill`] the span. Only
+    /// one at a time; an appender dropped without a splice leaves unused bytes in the file.
+    pub fn spill_appender(&mut self) -> std::io::Result<SpillAppender> {
+        let s = self
+            .spill
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("no spill file attached"))?;
+        let start = self.spill_end.max(s.len()).next_multiple_of(SPILL_BLOCK);
+        Ok(SpillAppender {
+            file: s.file.try_clone()?,
+            start,
+            pos: start,
+            lf: Vec::new(),
+            crc: crc32fast::Hasher::new(),
+            done: false,
+        })
+    }
+
+    /// A span of the attached spill file without its index (sidecar replay; indexed by reading
+    /// when spliced).
+    pub fn spill_span(start: u64, len: u64, crc: u32) -> SpillSpan {
+        SpillSpan {
+            start,
+            len,
+            crc,
+            lf: Vec::new(),
+        }
+    }
+
+    /// Keep the spill file on disk when the map goes (a sidecar refers to it), or not.
+    pub fn keep_spill(&mut self, keep: bool) {
+        self.spill_keep = keep;
+        if let Some(s) = &self.spill {
+            s.keep.store(keep, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Replaces logical `[at, at + remove)` with spill bytes `span` (written by an appender):
+    /// one undo step, like [`Self::splice_text`] with `Group::New`.
+    pub fn splice_spill(
+        &mut self,
+        at: u64,
+        remove: u64,
+        span: &SpillSpan,
+    ) -> Result<TextChange, EditError> {
+        let len = self.len();
+        if at > len || remove > len - at {
+            return Err(EditError::OutOfRange { at, remove, len });
+        }
+        let file_len = self.spill.as_ref().map_or(0, |s| s.len());
+        if span.len > 0 && span.start.saturating_add(span.len) > file_len {
+            return Err(EditError::OutOfRange {
+                at: span.start,
+                remove: span.len,
+                len: file_len,
+            });
+        }
+        self.spill_end = self.spill_end.max(span.start + span.len);
+        let aligned = span.start.is_multiple_of(SPILL_BLOCK);
+        if let Some(s) = &self.spill {
+            if aligned && !span.lf.is_empty() {
+                if let Ok(mut ix) = s.lf.write() {
+                    ix.set(span.start / SPILL_BLOCK, &span.lf);
+                }
+            } else if span.len > 0 {
+                // Not from an appender here (a replayed span): index it by reading.
+                let _ = s.index_span(span.start, span.len);
+            }
+        }
+        let insert = if span.len == 0 {
+            Vec::new()
+        } else {
+            vec![Piece {
+                buf: Buf::Spill,
+                start: span.start,
+                len: span.len,
+            }]
+        };
+        Ok(self.splice_pieces(at, remove, insert, Group::New))
+    }
+
+    /// Bytes of one piece's `[from, to)` (offsets in its buffer; `Orig` is not here).
+    pub fn buf_bytes(&self, buf: Buf, from: u64, to: u64) -> std::borrow::Cow<'_, [u8]> {
+        match buf {
+            Buf::Add => {
+                std::borrow::Cow::Borrowed(self.add.get(from as usize..to as usize).unwrap_or(&[]))
+            }
+            Buf::Spill => std::borrow::Cow::Owned(
+                self.spill
+                    .as_ref()
+                    .map_or_else(Vec::new, |s| s.read(from, to.saturating_sub(from))),
+            ),
+            Buf::Orig => std::borrow::Cow::Borrowed(&[]),
+        }
+    }
+
+    fn splice_pieces(
+        &mut self,
+        at: u64,
+        remove: u64,
+        insert: Vec<Piece>,
+        group: Group,
+    ) -> TextChange {
+        let inserted: u64 = insert.iter().map(|p| p.len).sum();
+        if remove == 0 && insert.is_empty() {
+            return TextChange {
                 at,
                 removed: 0,
                 inserted: 0,
                 version: self.version,
                 seq: self.top_seq(),
                 merged: false,
-            });
+            };
         }
         let join = match (group, self.typing, self.undo.last()) {
             (Group::Typing(g), Some((tg, ts)), Some(top))
@@ -642,11 +1090,6 @@ impl EditMap {
                 Some(g)
             }
             _ => None,
-        };
-        let insert = if bytes.is_empty() {
-            Vec::new()
-        } else {
-            vec![self.push_add(bytes)]
         };
         let step = Step { at, remove, insert };
         let label = match group {
@@ -663,14 +1106,14 @@ impl EditMap {
                 seq
             }
         };
-        Ok(TextChange {
+        TextChange {
             at,
             removed: remove,
-            inserted: bytes.len() as u64,
+            inserted,
             version: self.version,
             seq,
             merged: join.is_some(),
-        })
+        }
     }
 
     /// Fold the top undo step (one text splice) into the one below it (also one text splice,
@@ -1082,6 +1525,7 @@ impl EditMap {
             let ok = match p.buf {
                 Buf::Orig => p.end() <= s.base_len,
                 Buf::Add => p.end() <= add_len,
+                Buf::Spill => self.spill.as_ref().is_some_and(|f| p.end() <= f.len()),
             };
             if !ok {
                 return Err("the snapshot pieces are out of bounds".into());

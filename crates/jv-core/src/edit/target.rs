@@ -57,7 +57,7 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
 
 /// Endings of the files jsonviewer keeps beside a document: the sidecar (and its scratch and
 /// set-aside copies), the tail-shift journal and the reflink's new file.
-const RESERVED: [&str; 3] = [".jvedit", ".jvshift", ".jvnew"];
+const RESERVED: [&str; 4] = [".jvedit", ".jvshift", ".jvnew", ".jvspill"];
 
 /// Whether `path` is (or would be) one of jsonviewer's own files: writing there destroys pending
 /// modifications, a journal or an interrupted commit.

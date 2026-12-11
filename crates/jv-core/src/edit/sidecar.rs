@@ -51,6 +51,8 @@ const K_TEXT: u8 = 7;
 /// The leading bytes of a text edit too big for one record; the `K_TEXT` that follows carries
 /// the rest (version 5).
 const K_TEXT_PART: u8 = 8;
+/// A text edit whose bytes are in the spill file (version 5): path, span and CRC.
+const K_SPILL: u8 = 9;
 const K_INTENT: u8 = 10;
 const K_SHIFT: u8 = 20;
 const K_STEP: u8 = 21;
@@ -492,6 +494,10 @@ impl W {
                 self.u8(1);
                 self.u64(o);
             }
+            Anchor::Spill(o) => {
+                self.u8(3);
+                self.u64(o);
+            }
             Anchor::End => {
                 self.u8(2);
                 self.u64(0);
@@ -499,7 +505,11 @@ impl W {
         }
     }
     fn piece(&mut self, p: &Piece) {
-        self.u8(u8::from(p.buf == Buf::Add));
+        self.u8(match p.buf {
+            Buf::Orig => 0,
+            Buf::Add => 1,
+            Buf::Spill => 2,
+        });
         self.u64(p.start);
         self.u64(p.len);
     }
@@ -705,11 +715,16 @@ impl R<'_> {
             0 => Some(Anchor::Orig(v)),
             1 => Some(Anchor::Add(v)),
             2 => Some(Anchor::End),
+            3 => Some(Anchor::Spill(v)),
             _ => None,
         }
     }
     fn piece(&mut self) -> Option<Piece> {
-        let buf = if self.u8()? == 1 { Buf::Add } else { Buf::Orig };
+        let buf = match self.u8()? {
+            1 => Buf::Add,
+            2 => Buf::Spill,
+            _ => Buf::Orig,
+        };
         Some(Piece {
             buf,
             start: self.u64()?,
@@ -890,6 +905,16 @@ pub enum Record {
         off: u64,
         bytes: Vec<u8>,
     },
+    /// A text edit with spilled bytes: logical `[at, at + remove)` became spill-file
+    /// `[start, start + len)` (CRC `crc`) of the file at `path`.
+    Spill {
+        path: PathBuf,
+        at: u64,
+        remove: u64,
+        start: u64,
+        len: u64,
+        crc: u32,
+    },
     Undo(u64),
     Redo(u64),
     /// Pending state that remained after a commit (E2).
@@ -957,6 +982,14 @@ fn decode_record(kind: u8, p: &[u8]) -> Option<Record> {
         K_TEXT_PART => Record::TextPart {
             off: r.u64()?,
             bytes: r.bytes()?,
+        },
+        K_SPILL => Record::Spill {
+            path: PathBuf::from(String::from_utf8(r.bytes()?).ok()?),
+            at: r.u64()?,
+            remove: r.u64()?,
+            start: r.u64()?,
+            len: r.u64()?,
+            crc: u32::try_from(r.u64()?).ok()?,
         },
         K_UNDO => Record::Undo(r.u64()?),
         K_REDO => Record::Redo(r.u64()?),
@@ -1056,7 +1089,7 @@ pub fn has_history(records: &[Record]) -> bool {
     records.iter().any(|r| {
         matches!(
             r,
-            Record::Txn(_) | Record::Text { .. } | Record::Snapshot(_)
+            Record::Txn(_) | Record::Text { .. } | Record::Spill { .. } | Record::Snapshot(_)
         )
     })
 }
@@ -1140,6 +1173,26 @@ pub fn replay(map: &mut EditMap, records: &[Record]) -> (usize, Option<String>) 
                     ))
                 }
             }
+            Record::Spill {
+                path,
+                at,
+                remove,
+                start,
+                len,
+                crc,
+            } => (|| {
+                map.attach_spill(path)
+                    .map_err(|e| format!("the spill file cannot be opened: {e}"))?;
+                let f = map.spill.as_ref().ok_or("no spill file")?;
+                // A short or changed spill file: the record is torn, not wrong bytes.
+                match f.crc_of(*start, *len) {
+                    Ok(c) if c == *crc => {}
+                    _ => return Err("the spill file does not hold the edit's bytes".to_owned()),
+                }
+                map.splice_spill(*at, *remove, &EditMap::spill_span(*start, *len, *crc))
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            })(),
             Record::Undo(seq) => match map.applied().last() {
                 Some(t) if t.seq == *seq => {
                     map.undo();
@@ -1366,6 +1419,16 @@ impl SidecarWriter {
     /// transaction (`K_TXN`, or `K_BATCH` for several splices). Survives a process crash (OS
     /// cache); [`Self::sync`] (Ctrl+S) protects against power loss.
     pub fn log_txn(&mut self, add: &[u8], t: &Txn) -> io::Result<()> {
+        if t.splices
+            .iter()
+            .flat_map(|s| s.removed.iter().chain(&s.inserted))
+            .any(|p| p.buf == Buf::Spill)
+        {
+            // The record cannot name the spill file: that step stays out of crash recovery.
+            return Err(io::Error::other(
+                "a transaction with spilled bytes is journaled with log_spill only",
+            ));
+        }
         if t.is_batch() {
             self.require(VERSION_BATCH)?;
         }
@@ -1441,6 +1504,30 @@ impl SidecarWriter {
         w.bytes(bytes);
         self.put(K_TEXT, &w.0)?;
         self.add_logged += bytes.len() as u64;
+        self.mark()
+    }
+
+    /// A text edit made with [`EditMap::splice_spill`]: only the reference goes into the
+    /// journal (the bytes are in the spill file, written before this record).
+    pub fn log_spill(
+        &mut self,
+        path: &Path,
+        at: u64,
+        remove: u64,
+        span: &super::map::SpillSpan,
+    ) -> io::Result<()> {
+        self.require(VERSION)?;
+        let p = path
+            .to_str()
+            .ok_or_else(|| io::Error::other("the spill path is not valid UTF-8"))?;
+        let mut w = W(Vec::with_capacity(p.len() + 48));
+        w.bytes(p.as_bytes());
+        w.u64(at);
+        w.u64(remove);
+        w.u64(span.start);
+        w.u64(span.len);
+        w.u64(u64::from(span.crc));
+        self.put(K_SPILL, &w.0)?;
         self.mark()
     }
 

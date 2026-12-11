@@ -397,6 +397,7 @@ impl OpenDoc {
                 self.edit.header = Some(header);
                 // Logging must never wait for the disk on the UI thread.
                 let _ = w.background();
+                self.src.map.keep_spill(true);
                 self.edit.writer = Some(w);
             }
             Err(e) => {
@@ -447,6 +448,8 @@ impl OpenDoc {
         let mut w = w;
         // Logging must never wait for the disk on the UI thread.
         let _ = w.background();
+        // The sidecar may refer to the spill file: it survives a close now.
+        self.src.map.keep_spill(true);
         self.edit.writer = Some(w);
         self.edit.session = Some(session);
         self.edit.header = Some(header);
@@ -470,6 +473,8 @@ impl OpenDoc {
         if let Some(w) = self.edit.writer.take() {
             let _ = w.delete();
         }
+        // No sidecar refers to it: it goes with the history.
+        self.src.map.keep_spill(false);
         self.edit.session = None;
         self.edit.header = None;
         self.edit.content_crc = None;
@@ -568,6 +573,52 @@ impl OpenDoc {
         if self.src.map.pending() == 0 {
             // Typed and erased again: nothing left to keep.
             self.close_session();
+        }
+        self.after_edit(&[]);
+        Ok(ch)
+    }
+
+    /// An appender for big generated text (Format Document on a multi-GB file): the bytes go
+    /// to `<file>.jvspill` beside the document, on any thread; then [`Self::commit_spill`].
+    // Format Document (its own thread) is the caller; the tests drive it meanwhile.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn spill_appender(&mut self) -> Result<jv_core::edit::map::SpillAppender, String> {
+        if let Some(b) = self.edit_blocker() {
+            return Err(b.into());
+        }
+        let mut p = self.path.as_os_str().to_owned();
+        p.push(".jvspill");
+        self.src
+            .map
+            .attach_spill(std::path::Path::new(&p))
+            .and_then(|()| self.src.map.spill_appender())
+            .map_err(|e| format!("the spill file cannot be written: {e}"))
+    }
+
+    /// Replaces logical `[at, at + remove)` with the spilled bytes `span` (one undo step) and
+    /// journals a reference to them.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn commit_spill(
+        &mut self,
+        at: u64,
+        remove: u64,
+        span: &jv_core::edit::map::SpillSpan,
+    ) -> Result<TextChange, String> {
+        if let Some(b) = self.edit_blocker() {
+            return Err(b.into());
+        }
+        self.open_session()?;
+        let ch = self
+            .src
+            .map
+            .splice_spill(at, remove, span)
+            .map_err(|e| e.to_string())?;
+        let path = self.src.spill_path().map(std::path::Path::to_path_buf);
+        if let (Some(w), Some(p)) = (self.edit.writer.as_mut(), path)
+            && let Err(e) = w.log_spill(&p, at, remove, span)
+        {
+            self.after_edit(&[]);
+            return Err(format!("the sidecar cannot be written: {e}"));
         }
         self.after_edit(&[]);
         Ok(ch)
@@ -737,6 +788,9 @@ impl OpenDoc {
 
     /// Ctrl+S: makes the sidecar durable (`FlushFileBuffers`).
     pub fn flush_sidecar(&self) -> Result<bool, String> {
+        if let Some(s) = &self.src.map.spill {
+            s.sync().map_err(|e| e.to_string())?;
+        }
         match &self.edit.writer {
             Some(w) => w.sync().map(|()| true).map_err(|e| e.to_string()),
             None => Ok(false),
@@ -1467,6 +1521,38 @@ mod e2_tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         d
+    }
+
+    /// Format Document's path: the output goes to the spill file, the edit references it; the
+    /// sidecar brings it back after a close, Ctrl+Z restores the original, and the spill file
+    /// goes away with the last edit.
+    #[test]
+    fn a_spilled_edit_survives_a_close() {
+        let p = dir().join("spill-close.json");
+        let original = b"[1,2,3]";
+        std::fs::write(&p, original).unwrap();
+        let spill = PathBuf::from(format!("{}.jvspill", p.display()));
+        let pretty = b"[
+  1,
+  2,
+  3
+]";
+        let mut d = open(&p, Mode::Pread);
+        let mut a = d.spill_appender().unwrap();
+        a.write(pretty).unwrap();
+        let span = a.finish();
+        d.commit_spill(0, original.len() as u64, &span).unwrap();
+        assert_eq!(d.src.read_range(0, d.src.len()).as_ref(), pretty);
+        drop(d);
+        assert!(spill.exists(), "the sidecar refers to it");
+        let mut d = open(&p, Mode::Pread);
+        assert_eq!(d.src.read_range(0, d.src.len()).as_ref(), pretty);
+        assert!(d.undo_edit().is_some());
+        assert_eq!(d.src.read_range(0, d.src.len()).as_ref(), original);
+        drop(d);
+        assert!(!spill.exists(), "nothing refers to it any more");
+        assert_eq!(std::fs::read(&p).unwrap(), original);
+        let _ = std::fs::remove_file(&p);
     }
 
     fn users(n: usize) -> String {

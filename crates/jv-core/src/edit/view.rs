@@ -81,7 +81,7 @@ impl<'a> IndexView<'a> {
             Some(m) => match m.pieces.anchor(l) {
                 Anchor::Orig(o) => Some(o),
                 Anchor::End => Some(self.skel.file_len),
-                Anchor::Add(_) => None,
+                Anchor::Add(_) | Anchor::Spill(_) => None,
             },
         }
     }
@@ -549,12 +549,16 @@ impl EditedSource {
             let from = p.start + (pos - s);
             let to = p.start + (b.min(s + p.len) - s);
             match p.buf {
-                Buf::Add => out
-                    .extend_from_slice(self.map.add.get(from as usize..to as usize).unwrap_or(&[])),
                 Buf::Orig => out.extend_from_slice(&self.base.read_range(from, to)),
+                b => out.extend_from_slice(&self.map.buf_bytes(b, from, to)),
             }
             pos = s + p.len;
         }
+    }
+
+    /// The spill file `Buf::Spill` pieces read from (a reader in another process opens it).
+    pub fn spill_path(&self) -> Option<&std::path::Path> {
+        self.map.spill.as_ref().map(|s| s.path())
     }
 
     /// Logical bytes of `[a, b)` (borrowed when it lies within one piece).
@@ -630,6 +634,17 @@ impl ByteSource for EditedSource {
                 (Buf::Orig, Some(m)) => {
                     let d = m.get(p.start as usize..p.end() as usize).unwrap_or(&[]);
                     return Win::Borrowed(Bytes::window(d, s, total));
+                }
+                (Buf::Spill, _) => {
+                    let o = p.start + (start - s);
+                    return Win::Owned {
+                        data: self
+                            .map
+                            .buf_bytes(Buf::Spill, o, o + (want_end - start))
+                            .into_owned(),
+                        base: start,
+                        file_len: total,
+                    };
                 }
                 (Buf::Orig, None) => {
                     let o = p.start + (start - s);

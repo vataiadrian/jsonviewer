@@ -163,6 +163,11 @@ impl ShiftPlan {
                     read_exact_at(f, &mut buf, from)?;
                     out.extend_from_slice(&buf);
                 }
+                Buf::Spill => {
+                    return Err(io::Error::other(
+                        "a tail shift cannot write spilled bytes; save instead",
+                    ));
+                }
             }
             pos = end;
         }

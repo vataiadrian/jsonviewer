@@ -720,7 +720,7 @@ fn edit_sites(pieces: &[Piece], base_len: u64) -> Vec<(u64, u64)> {
                 }
                 next = Some(p.end());
             }
-            Buf::Add => {
+            Buf::Add | Buf::Spill => {
                 push(l, l + p.len);
                 next = None;
             }

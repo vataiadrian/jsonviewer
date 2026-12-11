@@ -2553,3 +2553,76 @@ fn a_huge_text_insert_survives_the_sidecar() {
     let _ = std::fs::remove_file(&side);
     let _ = std::fs::remove_file(&path);
 }
+
+fn spilled_bytes(map: &EditMap, base: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for p in map.pieces.pieces() {
+        match p.buf {
+            Buf::Orig => out.extend_from_slice(&base[p.start as usize..p.end() as usize]),
+            b => out.extend_from_slice(&map.buf_bytes(b, p.start, p.end())),
+        }
+    }
+    out
+}
+
+/// A spilled insert (Format Document's output) is journaled by reference and replays from the
+/// spill file; a spill file that lost its bytes makes the record torn, never wrong text.
+#[test]
+fn a_spilled_edit_replays_from_the_sidecar() {
+    let base = br#"{"a": [1, 2, 3]}"#;
+    let path = tmp("spill.json", base);
+    let side = path.with_extension("jvedit");
+    let spill = path.with_extension("jvspill");
+    let mut w = SidecarWriter::create(&side, &header_for(&path, Format::Json)).unwrap();
+    let mut map = EditMap::new(base.len());
+    map.keep_spill(true);
+    map.attach_spill(&spill).unwrap();
+    let pretty: Vec<u8> = (0..200_000u32)
+        .flat_map(|i| format!("  {i},\n").into_bytes())
+        .collect();
+    let mut a = map.spill_appender().unwrap();
+    a.write(&pretty).unwrap();
+    let span = a.finish();
+    map.splice_spill(0, base.len(), &span).unwrap();
+    w.log_spill(&spill, 0, base.len(), &span).unwrap();
+    // Typing inside the spilled text, then an undo of it.
+    let ch = map.splice_text(5, 2, b"xy", Group::Typing(1)).unwrap();
+    w.log_text(&map.add, 5, 2, ch.inserted, Group::Typing(1))
+        .unwrap();
+    let ch = map.splice_text(9, 0, b"z", Group::New).unwrap();
+    w.log_text(&map.add, 9, 0, ch.inserted, Group::New).unwrap();
+    let seq = map.undo().unwrap().seq;
+    w.log_undo(seq).unwrap();
+    drop(w);
+    let want = spilled_bytes(&map, base);
+    drop(map);
+    assert!(spill.exists(), "kept for crash recovery");
+    let l = sidecar::read(&side).unwrap().unwrap();
+    let mut fresh = EditMap::new(base.len());
+    fresh.keep_spill(true);
+    assert_eq!(
+        sidecar::replay(&mut fresh, &l.records),
+        (l.records.len(), None)
+    );
+    assert_eq!(spilled_bytes(&fresh, base), want);
+    drop(fresh);
+    // The spill file lost its tail: replay stops before the spilled edit.
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&spill)
+        .unwrap();
+    f.set_len(span.start + span.len / 2).unwrap();
+    drop(f);
+    let mut torn = EditMap::new(base.len());
+    let (n, err) = sidecar::replay(&mut torn, &l.records);
+    assert_eq!(n, 0);
+    assert!(err.is_some());
+    torn.keep_spill(false);
+    drop(torn);
+    assert!(
+        !spill.exists(),
+        "deleted with the last map that does not keep it"
+    );
+    let _ = std::fs::remove_file(&side);
+    let _ = std::fs::remove_file(&path);
+}
