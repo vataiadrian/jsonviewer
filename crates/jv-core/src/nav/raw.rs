@@ -127,6 +127,10 @@ impl PieceLines {
                     let e = usize::try_from(p.end()).ok()?;
                     n += memchr::memchr_iter(b'\n', src.map.add.get(s..e)?).count() as u64;
                 }
+                Buf::Spill => {
+                    base_nl.push(0);
+                    n += src.map.spill.as_ref()?.count_lf(p.start, p.end());
+                }
             }
             l += p.len;
         }
@@ -231,7 +235,7 @@ impl PieceLines {
                     }
                     next = Some(p.end());
                 }
-                Buf::Add => {
+                Buf::Add | Buf::Spill => {
                     push(l, l + p.len);
                     next = None;
                 }
@@ -258,6 +262,7 @@ impl PieceLines {
                     let e = usize::try_from(p.end()).ok()?;
                     memchr::memchr(b'\n', src.map.add.get(s..e)?).map(|k| q + k as u64)
                 }
+                Buf::Spill => src.map.spill.as_ref()?.nth_lf(q, p.end(), 0),
                 Buf::Orig => {
                     let longs = &skel.long_lines;
                     let j = longs.partition_point(|x| x.start <= q);
@@ -368,6 +373,12 @@ impl<'a> RawText<'a> {
                         let e = usize::try_from(p.start + into).ok()?;
                         memchr::memchr_iter(b'\n', self.src.map.add.get(s..e)?).count() as u64
                     }
+                    Buf::Spill => self
+                        .src
+                        .map
+                        .spill
+                        .as_ref()?
+                        .count_lf(p.start, p.start + into),
                 },
         )
     }
@@ -397,6 +408,7 @@ impl<'a> RawText<'a> {
                 let bytes = self.src.map.add.get(s..e)?;
                 memchr::memchr_iter(b'\n', bytes).nth(usize::try_from(j).ok()?)? as u64
             }
+            Buf::Spill => self.src.map.spill.as_ref()?.nth_lf(p.start, p.end(), j)? - p.start,
         };
         Some(pl.ls(i) + at)
     }

@@ -61,6 +61,7 @@ fn job(path: &Path, a: u64, b: u64, filter: &str) -> Job {
         prefilter: None,
         sink: None,
         index: None,
+        spill: None,
         pieces: vec![Piece {
             buf: Buf::Orig,
             start: a,
@@ -318,6 +319,7 @@ fn queries_see_the_edited_view() {
     assert!(add.len() > MAX_FRAME, "the add buffer needs several frames");
     let j = Job {
         index: None,
+        spill: None,
         pieces,
         add,
         ..job(&path, 0, len, "")
@@ -616,6 +618,7 @@ fn a_stream_sees_the_edited_view() {
     let (pieces, add) = src.snapshot(0, len);
     let j = Job {
         index: None,
+        spill: None,
         pieces,
         add,
         ..stream_job(
@@ -668,6 +671,7 @@ fn replace_job(
     let (pieces, add) = src.snapshot(a, b);
     Job {
         index: None,
+        spill: None,
         pieces,
         add,
         sink: Some(Sink {
@@ -885,6 +889,7 @@ fn transformed_export_of_an_array_is_one_valid_array() {
     let array_job = |filter: &str, threads: u32, layout: &Layout| Job {
         offset: a,
         index: None,
+        spill: None,
         pieces: vec![Piece {
             buf: Buf::Orig,
             start: a,

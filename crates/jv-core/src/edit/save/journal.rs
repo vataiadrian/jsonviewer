@@ -2,7 +2,9 @@
 //!
 //! ```text
 //! [0, 128)            head: lengths, offsets, CRCs (its own CRC last)
-//! [128, ..)           body: ops (25 B each), steps (25 B each)
+//! [128, ..)           body: ops (25 B each), steps (25 B each); an op reads the old file, the
+//!                     add area or the document's spill file (only referenced: the length
+//!                     and CRC of the spilled bytes the ops read are in the head)
 //! [add_off, ..)       add-buffer bytes the ops write (ops point here)
 //! [slots_off, ..)     staging ring: 2 × (32 B header + chunk), only if a step is staged
 //! [log_off, ..)       records, 32 B each: BEGIN, START k, DONE, READY
@@ -69,6 +71,9 @@ pub(super) struct Head {
     log_off: u64,
     add_crc: u32,
     body_crc: u32,
+    /// Spilled bytes the ops read, and their CRC in op order.
+    pub spill_len: u64,
+    pub spill_crc: u32,
 }
 
 impl Head {
@@ -94,6 +99,16 @@ impl Head {
             log_off: 0,
             add_crc: 0,
             body_crc: 0,
+            spill_len: 0,
+            spill_crc: 0,
+        }
+    }
+
+    pub fn with_spill(self, spill_len: u64, spill_crc: u32) -> Self {
+        Self {
+            spill_len,
+            spill_crc,
+            ..self
         }
     }
 
@@ -130,6 +145,8 @@ impl Head {
         for v in [self.add_crc, self.body_crc] {
             b.extend_from_slice(&v.to_le_bytes());
         }
+        b.extend_from_slice(&self.spill_len.to_le_bytes());
+        b.extend_from_slice(&self.spill_crc.to_le_bytes());
         b.resize(HEAD as usize - 4, 0);
         let crc = crc32fast::hash(&b);
         b.extend_from_slice(&crc.to_le_bytes());
@@ -159,6 +176,8 @@ impl Head {
             log_off: u64_at(b, 88)?,
             add_crc: u32_at(b, 96)?,
             body_crc: u32_at(b, 100)?,
+            spill_len: u64_at(b, 104)?,
+            spill_crc: u32_at(b, 112)?,
         })
     }
 }
@@ -219,9 +238,10 @@ impl<'a, D: Disk> Journal<'a, D> {
                     add_len += o.len;
                     (1u8, at)
                 }
+                Src::Spill(s) => (2u8, s),
             };
             let jo = Op {
-                src: if tag == 0 { o.src } else { Src::Add(src) },
+                src: if tag == 1 { Src::Add(src) } else { o.src },
                 ..*o
             };
             jops.push(jo);
@@ -428,10 +448,11 @@ pub(super) fn load<D: Disk>(d: &D, path: &Path, h: &D::H) -> io::Result<Option<L
             ops.push(Op {
                 dst,
                 len: l,
-                src: if tag == 0 {
-                    Src::File(src)
-                } else {
-                    Src::Add(src)
+                src: match tag {
+                    0 => Src::File(src),
+                    1 => Src::Add(src),
+                    2 => Src::Spill(src),
+                    _ => return Ok(None),
                 },
             });
         }

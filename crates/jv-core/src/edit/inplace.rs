@@ -141,7 +141,7 @@ pub fn spans(src: &EditedSource) -> Vec<(u64, u64, u64, u64)> {
     let mut start: Option<u64> = None;
     for p in pieces {
         match p.buf {
-            Buf::Add => {
+            Buf::Add | Buf::Spill => {
                 start.get_or_insert(l);
             }
             Buf::Orig => {

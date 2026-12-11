@@ -201,8 +201,11 @@ fn raw_lines_and_rows_match_a_scan() {
                 1 => r.below(3 * LONG_LINE).min(len - at),
                 _ => r.below(300).min(len - at),
             };
+            // Every third insert goes through the spill file, some over many index blocks.
+            let spill = step % 3 == 0;
             let ins = match r.below(4) {
                 0 => Vec::new(),
+                1 if spill => text(&mut r, 150),
                 1 => text(&mut r, 3),
                 _ => {
                     let mut t = text(&mut r, 1);
@@ -210,12 +213,36 @@ fn raw_lines_and_rows_match_a_scan() {
                     t
                 }
             };
-            let piece = Piece {
-                buf: crate::edit::pieces::Buf::Add,
-                start: src.map.add.len() as u64,
-                len: ins.len() as u64,
+            let piece = if spill {
+                if src.map.spill.is_none() {
+                    src.map
+                        .attach_spill(&path.with_extension("jvspill"))
+                        .unwrap();
+                }
+                let mut w = src.map.spill_appender().unwrap();
+                // Written in odd slices: the line-feed counts cross block boundaries.
+                for c in ins.chunks(7919) {
+                    w.write(c).unwrap();
+                }
+                let span = w.finish();
+                // Through the map once to install the index, then undone: only the table
+                // splice below stays.
+                src.map.splice_spill(0, 0, &span).unwrap();
+                src.map.undo();
+                Piece {
+                    buf: crate::edit::pieces::Buf::Spill,
+                    start: span.start,
+                    len: span.len,
+                }
+            } else {
+                let p = Piece {
+                    buf: crate::edit::pieces::Buf::Add,
+                    start: src.map.add.len() as u64,
+                    len: ins.len() as u64,
+                };
+                src.map.add.extend_from_slice(&ins);
+                p
             };
-            src.map.add.extend_from_slice(&ins);
             let insert: Vec<Piece> = if ins.is_empty() {
                 Vec::new()
             } else {

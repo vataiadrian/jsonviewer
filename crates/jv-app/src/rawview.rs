@@ -6,8 +6,8 @@
 use crate::doc::OpenDoc;
 use crate::tree::{Palette, TreeAction};
 use eframe::egui::{
-    self, Align2, Color32, Event, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, Ui, Vec2,
-    text::{LayoutJob, TextFormat},
+    self, Align2, Color32, Event, FontId, Galley, Key, Mesh, Modifiers, Pos2, Rect, Sense, Stroke,
+    Ui, Vec2, epaint::Vertex,
 };
 use jv_core::edit::{EditedSource, Group};
 use jv_core::nav::lines::Tok;
@@ -571,6 +571,10 @@ impl OpenDoc {
         let mut in_string = false;
         let mut prev_line = None;
         let mut caret_col = None;
+        let mut glyphs: std::collections::HashMap<char, Arc<Galley>> = Default::default();
+        let mut text = Mesh::default();
+        let ppp = ui.ctx().pixels_per_point();
+        let snap = |v: f32| (v * ppp).round() / ppp;
         for (i, row) in vis.iter().enumerate() {
             let y = text_rect.top() + (i as f32 - self.raw.frac) * ROW_H;
             if y > full.bottom() {
@@ -612,12 +616,14 @@ impl OpenDoc {
                     }
                 }
             }
-            // Text: only the columns on screen.
-            let mut job = LayoutJob::default();
             let mut si = 0usize;
-            let mut run = String::new();
-            let mut run_color = None;
-            for &(o, c) in cs.iter().skip(col0).take(ncols as usize + 2) {
+            // Text: only the columns on screen, one cell per column. Each glyph is laid out once
+            // per frame (an egui cache hit after the first) and copied into one mesh: laying
+            // out every fresh row after a jump cost ~150 µs a row.
+            for (k, &(o, c)) in cs.iter().skip(col0).take(ncols as usize + 2).enumerate() {
+                if c == ' ' {
+                    continue;
+                }
                 let o = o as usize;
                 while spans.get(si).is_some_and(|s| s.1.end <= o) {
                     si += 1;
@@ -626,25 +632,27 @@ impl OpenDoc {
                     Some((t, r)) if r.start <= o => color_of(*t, pal),
                     _ => pal.text,
                 };
-                if run_color.is_some_and(|rc| rc != color) {
-                    job.append(
-                        &std::mem::take(&mut run),
-                        0.0,
-                        TextFormat::simple(font.clone(), run_color.unwrap_or(pal.text)),
-                    );
-                }
-                run_color = Some(color);
-                run.push(c);
-            }
-            if !run.is_empty() {
-                job.append(
-                    &run,
-                    0.0,
-                    TextFormat::simple(font.clone(), run_color.unwrap_or(pal.text)),
+                let g = glyphs.entry(c).or_insert_with(|| {
+                    painter.layout_no_wrap(c.to_string(), font.clone(), Color32::WHITE)
+                });
+                let at = Vec2::new(
+                    snap(x0 + k as f32 * cw),
+                    snap(y + (ROW_H - g.size().y) / 2.0),
                 );
+                for pr in &g.rows {
+                    let m = &pr.row.visuals.mesh;
+                    // Glyphs live in the font atlas (one texture).
+                    text.texture_id = m.texture_id;
+                    let base = text.vertices.len() as u32;
+                    let off = at + pr.pos.to_vec2();
+                    text.vertices.extend(m.vertices.iter().map(|v| Vertex {
+                        pos: v.pos + off,
+                        uv: v.uv,
+                        color,
+                    }));
+                    text.indices.extend(m.indices.iter().map(|i| base + i));
+                }
             }
-            let g = painter.layout_job(job);
-            painter.galley(Pos2::new(x0, y + (ROW_H - g.size().y) / 2.0), g, pal.text);
             // Caret: on this row if it lies in it (a wrapped row's end belongs to the next).
             let here =
                 caret >= row.start && (caret < row.end || (row.last && caret <= row.line_end));
@@ -659,6 +667,16 @@ impl OpenDoc {
                     );
                 }
             }
+        }
+        if !text.is_empty() {
+            // Galley meshes keep atlas texels (the tessellator normalizes them); the atlas may
+            // have grown for this frame's new glyphs, so its size is read after the layouts.
+            let [w, h] = ui.ctx().fonts(|f| f.font_image_size());
+            let n = Vec2::new(1.0 / w.max(1) as f32, 1.0 / h.max(1) as f32);
+            for v in &mut text.vertices {
+                v.uv = Pos2::new(v.uv.x * n.x, v.uv.y * n.y);
+            }
+            painter.add(text);
         }
         // Scrollbar thumb.
         if total > full_rows {

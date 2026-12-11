@@ -372,6 +372,20 @@ pub mod sim {
         }
 
         /// Fail at (and after) the `n`-th operation from now.
+        /// Adds a file whose name is durable but whose bytes are still only in the page cache
+        /// (written, never synced).
+        pub fn add_unsynced(&self, p: &Path, data: &[u8]) {
+            let mut st = self.st.lock().unwrap();
+            let id = st.inodes.len();
+            st.inodes.push(Inode {
+                vol: data.to_vec(),
+                dur: Vec::new(),
+                pend: vec![Pend::Write(0, data.to_vec())],
+            });
+            st.names.insert(p.to_path_buf(), id);
+            st.dur_names.insert(p.to_path_buf(), id);
+        }
+
         pub fn fail_at(&self, n: u64) {
             let mut o = self.ops.lock().unwrap();
             o.1 = Some(o.0 + n);

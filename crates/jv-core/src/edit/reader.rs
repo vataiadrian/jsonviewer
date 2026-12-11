@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub struct PieceReader {
     file: File,
+    /// The spill file, for `Buf::Spill` pieces.
+    spill: Option<File>,
     pieces: Vec<Piece>,
     add: Arc<Vec<u8>>,
     idx: usize,
@@ -24,6 +26,7 @@ impl EditedSource {
     pub fn reader(&self, path: &Path) -> io::Result<PieceReader> {
         Ok(PieceReader {
             file: File::open(path)?,
+            spill: self.spill_path().map(File::open).transpose()?,
             pieces: self.map.pieces.pieces().to_vec(),
             add: Arc::new(self.map.add.clone()),
             idx: 0,
@@ -36,7 +39,8 @@ impl EditedSource {
 impl EditedSource {
     /// Snapshot of the logical range `[a, b)` for a reader in another process: the pieces
     /// covering it (logical position 0 = `a`), add-buffer bytes copied and rebased into the
-    /// returned buffer. Only the add bytes inside the range travel.
+    /// returned buffer. Only the add bytes inside the range travel; `Buf::Spill` pieces stay as
+    /// they are (the reader opens [`EditedSource::spill_path`]).
     pub fn snapshot(&self, a: u64, b: u64) -> (Vec<Piece>, Vec<u8>) {
         let mut out = Vec::new();
         let mut add = Vec::new();
@@ -62,6 +66,11 @@ impl EditedSource {
                         });
                         add.extend_from_slice(self.map.add.get(from..to).unwrap_or(&[]));
                     }
+                    Buf::Spill => out.push(Piece {
+                        buf: Buf::Spill,
+                        start: p.start + skip,
+                        len,
+                    }),
                 }
             }
             pos += p.len;
@@ -79,6 +88,7 @@ impl PieceReader {
         let total = pieces.iter().map(|p| p.len).sum();
         Self {
             file,
+            spill: None,
             pieces,
             add: Arc::new(add),
             idx: 0,
@@ -89,6 +99,12 @@ impl PieceReader {
 
     pub fn total(&self) -> u64 {
         self.total
+    }
+
+    /// The spill file the snapshot's `Buf::Spill` pieces read from.
+    pub fn with_spill(mut self, spill: Option<File>) -> Self {
+        self.spill = spill;
+        self
     }
 }
 
@@ -130,6 +146,10 @@ impl Read for PieceReader {
                     })
                 }
                 Buf::Orig => read_at(&self.file, dst, p.start + self.off)?,
+                Buf::Spill => match &self.spill {
+                    Some(f) => read_at(f, dst, p.start + self.off)?,
+                    None => return Err(io::Error::other("the spill file is not open")),
+                },
             };
             if n == 0 {
                 return Err(io::Error::new(

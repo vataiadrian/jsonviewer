@@ -450,6 +450,7 @@ fn a_job_with_a_large_snapshot_travels_in_chunks() {
             format: proto::SinkFormat::Array(Layout::pretty(b"\t", b"  ", true)),
         }),
         index: None,
+        spill: None,
         pieces,
         add,
     };
@@ -526,6 +527,7 @@ fn a_bad_snapshot_is_rejected() {
         prefilter: None,
         sink: None,
         index: None,
+        spill: None,
         pieces,
         add,
     };
