@@ -7,6 +7,77 @@ use super::patch::{
 };
 use super::pieces::{Anchor, Buf, Piece, PieceTable, cut, merged};
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// A piece inside a history transaction that lives in an undo stash file (old bytes kept by a
+/// save): `Buf::Add` with this bit set, the stash's index in bits 48..63 and the offset in the
+/// low 48 bits. Never in the live table: undo / redo read it into the add buffer first.
+const STASH_BIT: u64 = 1 << 63;
+const STASH_SHIFT: u32 = 48;
+const STASH_OFF: u64 = (1 << STASH_SHIFT) - 1;
+
+fn stash_ref(p: &Piece) -> Option<(usize, u64)> {
+    (p.buf == Buf::Add && p.start & STASH_BIT != 0).then_some((
+        ((p.start & !STASH_BIT) >> STASH_SHIFT) as usize,
+        p.start & STASH_OFF,
+    ))
+}
+
+/// An undo stash file the history refers to; deleted when the last reference goes.
+#[derive(Debug)]
+struct StashFile {
+    path: PathBuf,
+    file: std::fs::File,
+}
+
+impl Drop for StashFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+impl StashFile {
+    fn read(&self, off: u64, len: u64) -> std::io::Result<Vec<u8>> {
+        let mut buf = vec![0u8; usize::try_from(len).map_err(std::io::Error::other)?];
+        let mut done = 0usize;
+        while done < buf.len() {
+            let Some(rest) = buf.get_mut(done..) else {
+                break;
+            };
+            #[cfg(windows)]
+            let n = std::os::windows::fs::FileExt::seek_read(&self.file, rest, off + done as u64)?;
+            #[cfg(unix)]
+            let n = std::os::unix::fs::FileExt::read_at(&self.file, rest, off + done as u64)?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "the undo stash file is shorter than expected",
+                ));
+            }
+            done += n;
+        }
+        Ok(buf)
+    }
+}
+
+/// The undo stash a save wrote: old-file `[old, old + len)` is at `at` in the file at `path`
+/// (`ranges`: `(old, len, at)`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedStash {
+    pub path: PathBuf,
+    pub ranges: Vec<(u64, u64, u64)>,
+}
+
+/// What [`EditMap::rebase_after_save`] did with the history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rebased {
+    /// Undo / redo still work across the save.
+    Kept,
+    /// The history referred to old bytes that were not kept (no stash, or a range missing from
+    /// it): it is gone, the saved state is the new start.
+    Dropped,
+}
 
 /// Row-model adjustment (applied to the jv-app `RowModel`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -250,6 +321,14 @@ pub struct EditMap {
     /// reachable state does.
     saved: Option<u64>,
     saved_baseline: usize,
+    /// Undo stash files the history refers to (index = the stash index in a stash piece).
+    stashes: Vec<Arc<StashFile>>,
+    /// Transactions up to this seq were made before the last save: their pieces are stash or
+    /// add bytes, so a redo checks only their lengths against the table.
+    rebased_upto: u64,
+    /// Lowest position where the document may differ from the last saved file because an
+    /// undo went back past the save (`u64::MAX`: never).
+    base_stale: u64,
 }
 
 impl EditMap {
@@ -268,6 +347,9 @@ impl EditMap {
             typing: None,
             saved: self.saved,
             saved_baseline: self.saved_baseline,
+            stashes: Vec::new(),
+            rebased_upto: self.rebased_upto,
+            base_stale: self.base_stale,
         }
     }
 
@@ -285,6 +367,9 @@ impl EditMap {
             typing: None,
             saved: Some(0),
             saved_baseline: 0,
+            stashes: Vec::new(),
+            rebased_upto: 0,
+            base_stale: u64::MAX,
         }
     }
 
@@ -663,9 +748,16 @@ impl EditMap {
 
     /// Whether the Skeleton still describes the document, or from where it does not.
     pub fn structure(&self) -> Structure {
-        match self.stale.last() {
-            Some(&from) if from != u64::MAX => Structure::Stale { from },
-            _ => Structure::Clean,
+        let from = self
+            .stale
+            .last()
+            .copied()
+            .unwrap_or(u64::MAX)
+            .min(self.base_stale);
+        if from == u64::MAX {
+            Structure::Clean
+        } else {
+            Structure::Stale { from }
         }
     }
 
@@ -697,10 +789,18 @@ impl EditMap {
         }
         let before = self.pieces.clone();
         let removed = self.pieces.splice_many(&txn.forward());
-        if !removed
-            .iter()
-            .eq(txn.splices.iter().rev().map(|s| &s.removed))
-        {
+        let same = if txn.seq <= self.rebased_upto {
+            // Made before a save: the same bytes, now in the saved file.
+            removed
+                .iter()
+                .map(|v| v.iter().map(|p| p.len).sum::<u64>())
+                .eq(txn.splices.iter().rev().map(Splice::removed_len))
+        } else {
+            removed
+                .iter()
+                .eq(txn.splices.iter().rev().map(|s| &s.removed))
+        };
+        if !same {
             self.pieces = before;
             return Err(format!(
                 "the removed pieces of transaction {} differ",
@@ -744,7 +844,16 @@ impl EditMap {
 
     /// Undo; returns the undone transaction (an `Undo` record goes to the sidecar).
     pub fn undo(&mut self) -> Option<&Txn> {
-        let t = self.pop_undo()?;
+        let mut t = self.pop_undo()?;
+        if self.load_stashed(&mut t).is_err() {
+            // The old bytes cannot be read back: the step stays where it was.
+            self.push_undo(t);
+            return None;
+        }
+        if t.seq <= self.rebased_upto {
+            // Back past the save: the document now differs from the saved file here.
+            self.base_stale = self.base_stale.min(t.first_at());
+        }
         let n = |v: usize, k: usize| v.saturating_sub(k);
         self.patch
             .overlays
@@ -786,7 +895,11 @@ impl EditMap {
 
     /// Redo; returns the re-applied transaction.
     pub fn redo(&mut self) -> Option<&Txn> {
-        let t = self.redo.pop()?;
+        let mut t = self.redo.pop()?;
+        if self.load_stashed(&mut t).is_err() {
+            self.redo.push(t);
+            return None;
+        }
         if self.apply_forward(&t).is_err() {
             return None;
         }
@@ -812,6 +925,142 @@ impl EditMap {
     /// Drop all edits (discarding the sidecar).
     pub fn reset(&mut self) {
         *self = Self::new(self.pieces.base_len());
+    }
+
+    /// The old-file ranges `(start, len)` the undo / redo history refers to, sorted and merged:
+    /// a save keeps these in an undo stash before it overwrites them
+    /// (`SaveInput::preserve`).
+    pub fn preserve_ranges(&self) -> Vec<(u64, u64)> {
+        let mut v: Vec<(u64, u64)> = self
+            .undo
+            .iter()
+            .chain(&self.redo)
+            .flat_map(|t| &t.splices)
+            .flat_map(|s| s.removed.iter().chain(&s.inserted))
+            .filter(|p| p.buf == Buf::Orig && p.len > 0)
+            .map(|p| (p.start, p.end()))
+            .collect();
+        v.sort_unstable();
+        let mut out: Vec<(u64, u64)> = Vec::new();
+        for (a, b) in v {
+            match out.last_mut() {
+                Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                _ => out.push((a, b)),
+            }
+        }
+        out.into_iter().map(|(a, b)| (a, b - a)).collect()
+    }
+
+    /// After a successful save: the file now holds the logical document (`new_len` bytes), so
+    /// the table becomes its identity and the history moves onto the stash the save wrote
+    /// (the map takes the file over and deletes it when the history no longer needs it). Every
+    /// history step becomes a text step (the structure is indexed again from the new file).
+    /// Marks the state saved.
+    pub fn rebase_after_save(&mut self, new_len: u64, stash: Option<SavedStash>) -> Rebased {
+        let mut ranges = Vec::new();
+        let mut file = None;
+        if let Some(SavedStash { path, ranges: r }) = stash {
+            ranges = r;
+            ranges.sort_unstable();
+            match std::fs::File::open(&path) {
+                Ok(f) => file = Some(StashFile { path, file: f }),
+                Err(_) => {
+                    let _ = std::fs::remove_file(&path);
+                    ranges.clear();
+                }
+            }
+        }
+        let idx = self.stashes.len() as u64;
+        // An old-file piece → its place in the stash (split where the ranges split).
+        let translate = |p: &Piece| -> Option<Vec<Piece>> {
+            if p.buf != Buf::Orig {
+                return Some(vec![*p]);
+            }
+            let i = ranges.partition_point(|r| r.0 + r.1 <= p.start);
+            let &(old, len, at) = ranges.get(i)?;
+            (old <= p.start && p.end() <= old + len && file.is_some()).then(|| {
+                vec![Piece {
+                    buf: Buf::Add,
+                    start: STASH_BIT | (idx << STASH_SHIFT) | (at + (p.start - old)),
+                    len: p.len,
+                }]
+            })
+        };
+        let mut kept = true;
+        let mut undo = std::mem::take(&mut self.undo);
+        let mut redo = std::mem::take(&mut self.redo);
+        'all: for t in undo.iter_mut().chain(redo.iter_mut()) {
+            for s in &mut t.splices {
+                for v in [&mut s.removed, &mut s.inserted] {
+                    let mut out = Vec::with_capacity(v.len());
+                    for p in v.iter() {
+                        match translate(p) {
+                            Some(x) => out.extend(x),
+                            None => {
+                                kept = false;
+                                break 'all;
+                            }
+                        }
+                    }
+                    *v = out;
+                }
+            }
+            // A text step from now on: the patch is rebuilt from the new file's index.
+            t.reanchored.clear();
+            t.extras_removed.clear();
+            t.committed_reanchored.clear();
+            t.committed_extras_removed.clear();
+            t.deltas.clear();
+            t.extras.clear();
+            t.overlays.clear();
+            t.rows.clear();
+        }
+        self.pieces = PieceTable::identity(new_len);
+        self.patch = StructPatch::default();
+        self.baseline = 0;
+        self.stale.clear();
+        self.typing = None;
+        self.base_stale = u64::MAX;
+        self.version += 1;
+        if kept {
+            if let Some(f) = file {
+                self.stashes.push(Arc::new(f));
+            }
+            self.rebased_upto = self.next_seq.saturating_sub(1);
+            // The steps in effect are the saved file now: nothing stale below them.
+            self.stale = vec![u64::MAX; undo.len()];
+            self.undo = undo;
+            self.redo = redo;
+        } else {
+            // `file` drops here and deletes the stash; older stashes go with the history.
+            self.stashes.clear();
+        }
+        self.saved = Some(self.undo.last().map_or(0, |t| t.seq));
+        self.saved_baseline = 0;
+        if kept {
+            Rebased::Kept
+        } else {
+            Rebased::Dropped
+        }
+    }
+
+    /// Reads a transaction's stash pieces into the add buffer (before it is applied again).
+    fn load_stashed(&mut self, t: &mut Txn) -> std::io::Result<()> {
+        for s in &mut t.splices {
+            for v in [&mut s.removed, &mut s.inserted] {
+                for p in v.iter_mut() {
+                    let Some((i, off)) = stash_ref(p) else {
+                        continue;
+                    };
+                    let f = self.stashes.get(i).cloned().ok_or_else(|| {
+                        std::io::Error::other("the undo stash of this step is gone")
+                    })?;
+                    let bytes = f.read(off, p.len)?;
+                    *p = self.push_add(&bytes);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Snapshot to write to the sidecar (the pending state that remained after a commit).

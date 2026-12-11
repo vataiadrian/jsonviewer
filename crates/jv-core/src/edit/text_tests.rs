@@ -1,7 +1,7 @@
 //! Text edits (`EditMap::splice_text`): bytes, typing runs folded into one undo step, undo /
 //! redo, dirty state and structure staleness, against a plain `Vec<u8>` model.
 
-use super::map::{EditMap, Group, Structure};
+use super::map::{EditMap, Group, Rebased, SavedStash, Structure};
 use super::pieces::Buf;
 use proptest::prelude::*;
 
@@ -26,6 +26,9 @@ enum Act {
     Undo,
     Redo,
     Save,
+    /// A save to disk: the file becomes the document; the history keeps working through an
+    /// undo stash (or is dropped, without one).
+    Write(bool),
 }
 
 fn act() -> impl Strategy<Value = Act> {
@@ -35,12 +38,48 @@ fn act() -> impl Strategy<Value = Act> {
         2 => Just(Act::Undo),
         1 => Just(Act::Redo),
         1 => Just(Act::Save),
+        1 => Just(Act::Write(true)),
+        1 => any::<bool>().prop_map(Act::Write),
     ]
+}
+
+static STASH_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What a save does to the disk and the map: the stash gets the preserved old ranges.
+fn write(
+    map: &mut EditMap,
+    disk: &mut Vec<u8>,
+    cur: &[u8],
+    keep: bool,
+) -> (Rebased, Option<std::path::PathBuf>) {
+    let stash = keep.then(|| {
+        let path = std::env::temp_dir().join(format!(
+            "jv-stash-test-{}-{}.bin",
+            std::process::id(),
+            STASH_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let mut bytes = Vec::new();
+        let mut ranges = Vec::new();
+        for (old, len) in map.preserve_ranges() {
+            ranges.push((old, len, bytes.len() as u64));
+            bytes.extend_from_slice(&disk[old as usize..(old + len) as usize]);
+        }
+        std::fs::write(&path, bytes).unwrap();
+        SavedStash { path, ranges }
+    });
+    let path = stash.as_ref().map(|s| s.path.clone());
+    *disk = cur.to_vec();
+    (map.rebase_after_save(cur.len() as u64, stash), path)
 }
 
 fn run(base: &[u8], acts: &[Act]) {
     let mut map = EditMap::new(base.len() as u64);
     let mut cur = base.to_vec();
+    // The file on disk, the oldest state undo can reach, the stash files written.
+    let mut disk = base.to_vec();
+    let mut floor = base.to_vec();
+    let mut stashes = Vec::new();
+    let mut wrote = false;
     // The state before each undo step, and the states undone (for redo).
     let mut undo: Vec<Vec<u8>> = Vec::new();
     let mut redo: Vec<Vec<u8>> = Vec::new();
@@ -89,25 +128,46 @@ fn run(base: &[u8], acts: &[Act]) {
                 map.mark_saved();
                 saved = cur.clone();
             }
+            Act::Write(keep) => {
+                let (r, path) = write(&mut map, &mut disk, &cur, *keep);
+                stashes.extend(path);
+                saved = cur.clone();
+                if *keep {
+                    assert_eq!(r, Rebased::Kept);
+                }
+                wrote = true;
+                if r == Rebased::Dropped {
+                    undo.clear();
+                    redo.clear();
+                    floor = cur.clone();
+                }
+                assert!(!map.is_dirty());
+            }
         }
-        assert_eq!(bytes(&map, base), cur);
+        assert_eq!(bytes(&map, &disk), cur);
         assert_eq!(map.len(), cur.len() as u64);
         if !map.is_dirty() {
             assert_eq!(cur, saved);
         }
         match map.structure() {
-            Structure::Clean => assert!(undo.is_empty()),
+            Structure::Clean => assert_eq!(cur, disk),
             Structure::Stale { from } => {
-                assert!(!undo.is_empty());
                 let f = from as usize;
-                assert_eq!(cur.get(..f), base.get(..f));
+                assert_eq!(cur.get(..f), disk.get(..f));
             }
         }
     }
     while map.undo().is_some() {}
-    assert_eq!(bytes(&map, base), base);
-    assert!(map.pieces.is_identity());
-    assert_eq!(map.structure(), Structure::Clean);
+    assert_eq!(bytes(&map, &disk), floor);
+    if !wrote {
+        assert!(map.pieces.is_identity());
+        assert_eq!(map.structure(), Structure::Clean);
+    }
+    // The stash files go with the history.
+    drop(map);
+    for p in stashes {
+        assert!(!p.exists(), "{} left behind", p.display());
+    }
 }
 
 proptest! {
