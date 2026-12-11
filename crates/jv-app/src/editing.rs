@@ -45,6 +45,7 @@ pub fn save_input(d: &OpenDoc) -> crate::save_ui::engine::SaveInput {
         pieces,
         add: add.into(),
         preserve: d.src.map.preserve_ranges(),
+        spill: d.src.spill_path().map(std::path::Path::to_path_buf),
     }
 }
 
@@ -57,6 +58,9 @@ pub fn rebase_after_save(
 ) -> bool {
     use jv_core::edit::map::{Rebased, SavedStash};
     d.src.map = history;
+    // The save removed the sidecar: nothing on disk refers to the spill file any more, it goes
+    // with the history (a new edit's sidecar keeps it again).
+    d.src.map.keep_spill(false);
     let stash = out.undo_stash.as_ref().map(|s| SavedStash {
         path: s.path.clone(),
         ranges: s.ranges.iter().map(|r| (r.old, r.len, r.at)).collect(),

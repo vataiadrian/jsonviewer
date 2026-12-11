@@ -232,6 +232,10 @@ pub fn describe_error(e: &SaveError) -> Option<String> {
         SaveError::Changed { .. } => Some(format!(
             "Saving failed: {e}. Another program changed the file on disk; nothing was written. Use \"Save as…\" to keep your changes in another file."
         )),
+        SaveError::Spill(_) => Some(format!(
+            "{e}. Put the spill file back (from the Recycle Bin or a backup) and open the file \
+             again to finish the save."
+        )),
         SaveError::Mismatch(_) => Some(format!(
             "Saving failed: {e}. The file on disk was left as it is."
         )),
@@ -413,6 +417,7 @@ mod tests {
             ],
             add: Arc::from(&b"42, "[..]),
             preserve: Vec::new(),
+            spill: None,
         };
         let plan = engine::plan(&input, false).unwrap();
         let cancel = AtomicBool::new(true);
