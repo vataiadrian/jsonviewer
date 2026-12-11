@@ -106,6 +106,8 @@ pub struct TextState {
     /// Index of the edited document, computed once per edit.
     edited_ix: Option<(IxKey, TextIx)>,
     pub(crate) minimap: Minimap,
+    /// A search hit to select once its node is shown: (offset, length) in the document.
+    pub hit: Option<(u64, u64)>,
 }
 
 fn color_of(t: Tok, pal: &Palette) -> Color32 {
@@ -570,6 +572,48 @@ impl TextState {
     }
 }
 
+/// The columns of a search hit at `off` (`len` bytes) on `line`. Keys and scalars show their
+/// source bytes as they are, so the column counts the characters before the hit; a short
+/// container on one line is respaced, so there the hit's text is looked up after the key.
+fn hit_cols(doc: &D<'_>, line: &Line, off: u64, len: u64) -> Option<(usize, usize)> {
+    if line.part == Part::Close {
+        return None;
+    }
+    let r = doc.render_line(line, TOKEN_CAP);
+    let text = r.text();
+    let indent = 2 * r.depth;
+    let key_chars = r
+        .spans
+        .first()
+        .filter(|(t, _)| *t == Tok::Key)
+        .map_or(0, |(_, t)| chars(t));
+    let info = &line.info;
+    let (tok_src, tok_col) = match info.key {
+        Some(k) if off < info.value => (k, indent),
+        Some(_) => (info.value, indent + key_chars + 2),
+        None => (info.value, indent),
+    };
+    let lossy = |a: u64, b: u64| String::from_utf8_lossy(&doc.src.read_range(a, b)).into_owned();
+    let m = chars(&lossy(off, off.saturating_add(len)));
+    let total = chars(&text);
+    let start = if line.part == Part::Leaf && info.kind.is_container() {
+        let needle = lossy(off, off.saturating_add(len));
+        let from = text
+            .char_indices()
+            .nth(tok_col)
+            .map_or(text.len(), |(i, _)| i);
+        let at = text.get(from..)?.find(&needle)? + from;
+        chars(text.get(..at)?)
+    } else {
+        // Past the shown part of a long token: nothing to select.
+        if off < tok_src || off - tok_src > TOKEN_CAP as u64 {
+            return None;
+        }
+        tok_col + chars(&lossy(tok_src, off))
+    };
+    (start < total).then(|| (start, (start + m).min(total)))
+}
+
 /// The source bytes a line shows.
 fn line_span(doc: &D<'_>, line: &Line) -> (u64, u64) {
     let i = &line.info;
@@ -759,14 +803,32 @@ impl Ctx<'_, '_> {
                     actions.push(TreeAction::InsertInto(path));
                 }
             }
-            if del && let Some(path) = self.whole_node_selected(vis) {
-                actions.push(TreeAction::Delete(path));
+            if del {
+                // Without a selection the cursor's node goes (as the selected row in the tree);
+                // a selection must cover a node's lines whole.
+                let target = if self.st.selection().is_some() {
+                    self.whole_node_selected(vis)
+                } else {
+                    self.edit_target(vis)
+                };
+                actions.push(match target {
+                    Some(path) => TreeAction::Delete(path),
+                    None => TreeAction::Notice(
+                        "Not deleted: select whole lines of a value, or no selection for the cursor's value"
+                            .into(),
+                    ),
+                });
             }
         }
         if copy {
             if self.st.selection().is_some() {
                 actions.push(TreeAction::CopyText);
-            } else if let Some(p) = self.view.selected.clone() {
+            } else if let Some(p) = self.view.selected.clone().or_else(|| {
+                // Right after opening nothing is selected yet: the cursor's node.
+                self.st
+                    .line_at(self.doc, vis, self.st.cursor.line, self.l)
+                    .map(|(x, _)| x.path)
+            }) {
                 actions.push(TreeAction::CopyValue(p));
             }
         }
@@ -1352,6 +1414,22 @@ fn show(
         }
     }
 
+    // A search hit: its text selected on its line (after the jump above to its node).
+    let mut hit_moved = false;
+    if let Some((off, len)) = cx.st.hit.take()
+        && let Some(p) = cx.view.selected.clone()
+        && let Some(f) = cx.doc.text_line_of(&p, false, cx.l)
+        && let Some(line) = cx.doc.text_lines(f, cx.l).next()
+        && let Some((a, b)) = hit_cols(cx.doc, &line, off, len)
+    {
+        let v = cx.st.vis_of(f);
+        cx.st.anchor = Some(TextPos { line: v, col: a });
+        cx.st.cursor = TextPos { line: v, col: b };
+        cx.st.goal_col = None;
+        cx.st.reveal(v, full_rows);
+        hit_moved = true;
+    }
+
     // Scrolling.
     if resp.hovered() || sb.hovered() || mm.as_ref().is_some_and(|m| m.hovered()) {
         let (dx, dy) = ui.input(|i| (i.smooth_scroll_delta.x, i.smooth_scroll_delta.y));
@@ -1396,7 +1474,7 @@ fn show(
             .lines(cx.doc, cx.key, cx.st.top, full_rows as usize + 2, cx.l);
         moved = cx.keys(ui, &vis, full_rows, &mut actions);
     }
-    let key_moved = moved;
+    let key_moved = moved || hit_moved;
     // Folds opened above (a jump or a search hit into a folded block) make the document longer.
     let total = cx.total();
     let max_top = total.saturating_sub(full_rows);
@@ -2570,16 +2648,19 @@ mod tests {
         h.frame(vec![key(Key::F2, Modifiers::NONE)]);
         h.frame(vec![key(Key::Insert, Modifiers::NONE)]);
         h.frame(vec![key(Key::Delete, Modifiers::NONE)]);
+        // Delete without a selection takes the cursor's node, like the selected row in the tree.
         assert!(matches!(
             h.actions.as_slice(),
-            [TreeAction::Edit(a), TreeAction::InsertAfter(b)] if a == &[0, 1, 0] && b == &[0, 1, 0]
+            [TreeAction::Edit(a), TreeAction::InsertAfter(b), TreeAction::Delete(c)]
+                if a == &[0, 1, 0] && b == &[0, 1, 0] && c == &[0, 1, 0]
         ));
         h.actions.clear();
-        // Part of the node selected: no delete.
+        // Part of the node selected: no delete, but a reason.
         h.doc.text.anchor = Some(TextPos { line: 3, col: 4 });
         h.doc.text.cursor = TextPos { line: 6, col: 5 };
         h.frame(vec![key(Key::Delete, Modifiers::NONE)]);
-        assert!(h.actions.is_empty());
+        assert!(matches!(h.actions.as_slice(), [TreeAction::Notice(_)]));
+        h.actions.clear();
         // From its indentation to the start of the line after its `},`: deleted.
         h.doc.text.anchor = Some(TextPos { line: 3, col: 4 });
         h.doc.text.cursor = TextPos { line: 7, col: 0 };

@@ -583,6 +583,14 @@ pub fn show_shortcuts(ctx: &egui::Context) -> bool {
     // Anchored at the top with a fixed width: centred, a first frame of unknown size put the
     // sheet half off-screen.
     let area = egui::Modal::default_area(id).anchor(Align2::CENTER_TOP, [0.0, 24.0]);
+    // Shown last frame too? A fresh sheet starts at the top: egui keeps (and persists between
+    // runs) the scroll offset, so it used to open wherever it was left.
+    let frame = ctx.cumulative_frame_nr();
+    let fresh = ctx.data_mut(|d| {
+        let last = d.get_temp::<u64>(id);
+        d.insert_temp(id, frame);
+        last.is_none_or(|l| l + 1 < frame)
+    });
     let resp = egui::Modal::new(id).area(area).show(ctx, |ui| {
         let width = (r.width() - 48.0).clamp(300.0, 900.0);
         ui.set_width(width);
@@ -604,39 +612,47 @@ pub fn show_shortcuts(ctx: &egui::Context) -> bool {
         ));
         ui.separator();
         let height = (r.height() - 150.0).max(120.0);
-        egui::ScrollArea::vertical()
+        // A solid bar: the default floating one is invisible until hovered.
+        ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+        let mut scroll = egui::ScrollArea::vertical()
+            .id_salt("jv-shortcuts-scroll")
+            // A long list whose end is off-screen: the bar shows there is more.
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
             .max_height(height)
             .min_scrolled_height(height)
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                // Fixed key and name columns, so every group lines up; the help wraps.
-                let key_w = (width * 0.26).min(220.0);
-                let name_w = (width * 0.27).min(240.0);
-                for g in Group::ALL {
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(g.title()).strong());
-                    for a in ACTIONS.iter().filter(|a| a.group == g) {
-                        let keys = a.keys_text();
-                        ui.horizontal_top(|ui| {
-                            ui.allocate_ui(egui::vec2(key_w, 0.0), |ui| {
-                                ui.set_min_width(key_w);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(if keys.is_empty() { "—" } else { &keys })
-                                            .monospace(),
-                                    )
-                                    .wrap(),
-                                );
-                            });
-                            ui.allocate_ui(egui::vec2(name_w, 0.0), |ui| {
-                                ui.set_min_width(name_w);
-                                ui.add(egui::Label::new(a.name).wrap());
-                            });
-                            ui.add(egui::Label::new(RichText::new(a.help).weak()).wrap());
+            .auto_shrink([false, true]);
+        if fresh {
+            scroll = scroll.vertical_scroll_offset(0.0);
+        }
+        scroll.show(ui, |ui| {
+            // Fixed key and name columns, so every group lines up; the help wraps.
+            let key_w = (width * 0.26).min(220.0);
+            let name_w = (width * 0.27).min(240.0);
+            for g in Group::ALL {
+                ui.add_space(4.0);
+                ui.label(RichText::new(g.title()).strong());
+                for a in ACTIONS.iter().filter(|a| a.group == g) {
+                    let keys = a.keys_text();
+                    ui.horizontal_top(|ui| {
+                        ui.allocate_ui(egui::vec2(key_w, 0.0), |ui| {
+                            ui.set_min_width(key_w);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(if keys.is_empty() { "—" } else { &keys })
+                                        .monospace(),
+                                )
+                                .wrap(),
+                            );
                         });
-                    }
+                        ui.allocate_ui(egui::vec2(name_w, 0.0), |ui| {
+                            ui.set_min_width(name_w);
+                            ui.add(egui::Label::new(a.name).wrap());
+                        });
+                        ui.add(egui::Label::new(RichText::new(a.help).weak()).wrap());
+                    });
                 }
-            });
+            }
+        });
     });
     let f1 = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F1));
     !(close || f1 || resp.should_close())

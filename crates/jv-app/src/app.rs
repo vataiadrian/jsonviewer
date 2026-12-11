@@ -677,6 +677,8 @@ impl App {
                 jv_core::search::match_len_at(&probe, q) as u64
             });
             self.search.context = Some(d.context_at(off, len, 40));
+            // The text view selects the matched text (an editor's find), not just the line.
+            d.text.hit = Some((off, len));
         }
     }
 
@@ -1049,6 +1051,7 @@ impl App {
                         None => {}
                     }
                 }
+                TreeAction::Notice(msg) => self.flash(msg),
                 TreeAction::Reload => {
                     self.reload();
                     return;
@@ -1851,162 +1854,174 @@ impl App {
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
+        // A narrow window (e.g. a side panel) wraps onto more rows, with the settings at the
+        // end, instead of cutting the buttons off at the edge.
+        if ui.available_width() < 840.0 {
+            ui.horizontal_wrapped(|ui| {
+                self.toolbar_buttons(ui);
+                self.toolbar_settings(ui);
+            });
+            return;
+        }
         ui.horizontal(|ui| {
-            if ui.button("Open…").on_hover_text(tip(Cmd::Open)).clicked() {
-                self.run_cmd(ui.ctx(), Cmd::Open);
-            }
-            // No emoji in the toolbar: a missing glyph on the FIRST frame loads a system emoji font
-            // (system_fonts), which delayed the first rows by 3–6 ms (measured).
-            if ui
-                .add_enabled(self.last_path.is_some(), egui::Button::new("Reload"))
-                .on_hover_text(tip(Cmd::Reload))
-                .clicked()
-            {
-                self.reload();
-            }
-            ui.separator();
-            let has_doc = self.doc.is_some();
-            if ui
-                .selectable_label(!self.text_view, "Tree")
-                .on_hover_text(tip(Cmd::TreeView))
-                .clicked()
-            {
-                self.text_view = false;
-            }
-            if ui
-                .selectable_label(self.text_view, "Text")
-                .on_hover_text(format!(
-                    "{}. Fold with the arrows in the margin or {}, go to line with {}, select with the mouse or Shift+arrows, copy with {}",
-                    tip(Cmd::TextView),
-                    crate::actions::fold_keys(),
-                    crate::actions::shortcut(Cmd::GoToLine).unwrap_or_default(),
-                    crate::actions::shortcut(Cmd::CopyValue).unwrap_or_default(),
-                ))
-                .clicked()
-            {
-                self.text_view = true;
-            }
-            if self.text_view {
-                ui.checkbox(&mut self.inline, "Short arrays on one line")
-                    .on_hover_text(
-                        "Arrays and objects of a few plain values (up to 120 bytes) on one line, e.g. [x, y, z]. Off: every value on its own line, like a formatter would print it.",
-                    );
-            }
-            ui.separator();
-            // Tree-only buttons: the text view folds from its gutter (and keeps the toolbar
-            // narrow enough for a half-screen window).
-            if !self.text_view
-                && ui
+            self.toolbar_buttons(ui);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.toolbar_settings(ui);
+            });
+        });
+    }
+
+    fn toolbar_buttons(&mut self, ui: &mut egui::Ui) {
+        if ui.button("Open…").on_hover_text(tip(Cmd::Open)).clicked() {
+            self.run_cmd(ui.ctx(), Cmd::Open);
+        }
+        // No emoji in the toolbar: a missing glyph on the FIRST frame loads a system emoji font
+        // (system_fonts), which delayed the first rows by 3–6 ms (measured).
+        if ui
+            .add_enabled(self.last_path.is_some(), egui::Button::new("Reload"))
+            .on_hover_text(tip(Cmd::Reload))
+            .clicked()
+        {
+            self.reload();
+        }
+        ui.separator();
+        let has_doc = self.doc.is_some();
+        if ui
+            .selectable_label(!self.text_view, "Tree")
+            .on_hover_text(tip(Cmd::TreeView))
+            .clicked()
+        {
+            self.text_view = false;
+        }
+        if ui
+            .selectable_label(self.text_view, "Text")
+            .on_hover_text(format!(
+                "{}. Fold with the arrows in the margin or {}, go to line with {}, select with the mouse or Shift+arrows, copy with {}",
+                tip(Cmd::TextView),
+                crate::actions::fold_keys(),
+                crate::actions::shortcut(Cmd::GoToLine).unwrap_or_default(),
+                crate::actions::shortcut(Cmd::CopyValue).unwrap_or_default(),
+            ))
+            .clicked()
+        {
+            self.text_view = true;
+        }
+        if self.text_view {
+            ui.checkbox(&mut self.inline, "Short arrays on one line")
+                .on_hover_text(
+                    "Arrays and objects of a few plain values (up to 120 bytes) on one line, e.g. [x, y, z]. Off: every value on its own line, like a formatter would print it.",
+                );
+        }
+        ui.separator();
+        // Tree-only buttons: the text view folds from its gutter (and keeps the toolbar
+        // narrow enough for a half-screen window).
+        if !self.text_view
+            && ui
                 .add_enabled(has_doc, egui::Button::new("Expand"))
                 .on_hover_text(tip(Cmd::ExpandAll))
                 .clicked()
-                && let Some(d) = &mut self.doc
-            {
-                let p = d.view.selected.clone().unwrap_or_else(|| vec![0]);
-                let n = d.expand_all(&p, 10_000, 5);
-                self.flash(format!("{} expanded", count(n as u64, "container")));
-            }
-            if !self.text_view
-                && ui
+            && let Some(d) = &mut self.doc
+        {
+            let p = d.view.selected.clone().unwrap_or_else(|| vec![0]);
+            let n = d.expand_all(&p, 10_000, 5);
+            self.flash(format!("{} expanded", count(n as u64, "container")));
+        }
+        if !self.text_view
+            && ui
                 .add_enabled(has_doc, egui::Button::new("Collapse"))
                 .on_hover_text(tip(Cmd::CollapseAll))
                 .clicked()
-                && let Some(d) = &mut self.doc
-            {
-                d.collapse_all();
-            }
-            if ui
-                .add_enabled(has_doc, egui::Button::new("Search"))
-                .on_hover_text(tip(Cmd::Search))
-                .clicked()
-            {
-                self.search.open = true;
-                self.search.focus = true;
-            }
-            if ui
-                .add_enabled(
-                    has_doc,
-                    egui::Button::selectable(self.query.open, "Query (jq)"),
-                )
-                .on_hover_text(tip(Cmd::Query))
-                .clicked()
-            {
-                self.toggle_query();
-            }
-            ui.separator();
-            if ui
-                .add_enabled(has_doc, egui::Button::selectable(self.editing, "Edit"))
+            && let Some(d) = &mut self.doc
+        {
+            d.collapse_all();
+        }
+        if ui
+            .add_enabled(has_doc, egui::Button::new("Search"))
+            .on_hover_text(tip(Cmd::Search))
+            .clicked()
+        {
+            self.search.open = true;
+            self.search.focus = true;
+        }
+        if ui
+            .add_enabled(
+                has_doc,
+                egui::Button::selectable(self.query.open, "Query (jq)"),
+            )
+            .on_hover_text(tip(Cmd::Query))
+            .clicked()
+        {
+            self.toggle_query();
+        }
+        ui.separator();
+        if ui
+            .add_enabled(has_doc, egui::Button::selectable(self.editing, "Edit"))
+            .on_hover_text(format!(
+                "{}.\n{}\nIn viewer mode nothing is modified and the file is not locked.",
+                tip(Cmd::Editing),
+                crate::actions::group_keys(crate::actions::Group::Edit, Cmd::Editing),
+            ))
+            .clicked()
+        {
+            self.toggle_editing();
+        }
+        if self.editing
+            && let Some(d) = &self.doc
+        {
+            let (u, r) = (d.src.map.pending() > 0, d.src.map.can_redo());
+            let undo = ui
+                .add_enabled(u, egui::Button::new("↶"))
                 .on_hover_text(format!(
-                    "{}.\n{}\nIn viewer mode nothing is modified and the file is not locked.",
-                    tip(Cmd::Editing),
-                    crate::actions::group_keys(crate::actions::Group::Edit, Cmd::Editing),
-                ))
-                .clicked()
-            {
-                self.toggle_editing();
+                    "Undo ({}){}",
+                    crate::actions::shortcut(Cmd::Undo).unwrap_or_default(),
+                    d.src
+                        .map
+                        .last_label()
+                        .map_or(String::new(), |l| format!(": {l}"))
+                ));
+            crate::a11y::name(&undo, "Undo");
+            if undo.clicked() {
+                self.undo();
             }
-            if self.editing
-                && let Some(d) = &self.doc
-            {
-                let (u, r) = (d.src.map.pending() > 0, d.src.map.can_redo());
-                let undo = ui
-                    .add_enabled(u, egui::Button::new("↶"))
-                    .on_hover_text(format!(
-                        "Undo ({}){}",
-                        crate::actions::shortcut(Cmd::Undo).unwrap_or_default(),
-                        d.src
-                            .map
-                            .last_label()
-                            .map_or(String::new(), |l| format!(": {l}"))
-                    ));
-                crate::a11y::name(&undo, "Undo");
-                if undo.clicked() {
-                    self.undo();
-                }
-                let redo = ui
-                    .add_enabled(r, egui::Button::new("↷"))
-                    .on_hover_text(format!(
-                        "Redo ({})",
-                        crate::actions::shortcut(Cmd::Redo).unwrap_or_default()
-                    ));
-                crate::a11y::name(&redo, "Redo");
-                if redo.clicked() {
-                    self.redo();
-                }
+            let redo = ui
+                .add_enabled(r, egui::Button::new("↷"))
+                .on_hover_text(format!(
+                    "Redo ({})",
+                    crate::actions::shortcut(Cmd::Redo).unwrap_or_default()
+                ));
+            crate::a11y::name(&redo, "Redo");
+            if redo.clicked() {
+                self.redo();
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // A narrow window drops these settings rather than drawing them over the buttons.
-                if ui.available_width() < 100.0 {
-                    return;
-                }
-                let label = if self.dark {
-                    "Light theme"
-                } else {
-                    "Dark theme"
-                };
-                if ui.button(label).on_hover_text(tip(Cmd::Theme)).clicked() {
-                    self.set_dark(ui.ctx(), !self.dark);
-                }
-                if ui.available_width() < 80.0 {
-                    return;
-                }
-                // pread mode (no mmap) — takes effect from the next open.
-                let resp = ui
-                    .add_enabled(
-                        !self.force_pread && !self.force_mmap,
-                        egui::Checkbox::new(&mut self.prefer_pread, "No mmap"),
-                    )
-                    .on_hover_text(MMAP_HELP);
-                if resp.changed() {
-                    self.flash(if cfg!(unix) && !self.prefer_pread {
-                        "mmap from the next open — if another program truncates the file, the app \
-                         crashes (SIGBUS)"
-                    } else {
-                        "The setting takes effect from the next open"
-                    });
-                }
+        }
+    }
+
+    fn toolbar_settings(&mut self, ui: &mut egui::Ui) {
+        let label = if self.dark {
+            "Light theme"
+        } else {
+            "Dark theme"
+        };
+        if ui.button(label).on_hover_text(tip(Cmd::Theme)).clicked() {
+            self.set_dark(ui.ctx(), !self.dark);
+        }
+        // pread mode (no mmap) — takes effect from the next open.
+        let resp = ui
+            .add_enabled(
+                !self.force_pread && !self.force_mmap,
+                egui::Checkbox::new(&mut self.prefer_pread, "No mmap"),
+            )
+            .on_hover_text(MMAP_HELP);
+        if resp.changed() {
+            self.flash(if cfg!(unix) && !self.prefer_pread {
+                concat!(
+                    "mmap from the next open — if another program truncates the file, ",
+                    "the app crashes (SIGBUS)"
+                )
+            } else {
+                "The setting takes effect from the next open"
             });
-        });
+        }
     }
 
     fn search_bar(&mut self, ui: &mut egui::Ui) {
@@ -2205,143 +2220,214 @@ impl App {
         }
     }
 
+    /// The status bar's left side: the file and its metrics, or a fresh message in their place.
+    /// `Some(offset)`: the error button was clicked.
+    fn status_left(&self, ui: &mut egui::Ui) -> Option<u64> {
+        let mut jump = None;
+        // A label only where it fits whole: a narrow window drops the metrics one by one.
+        let fit = |ui: &mut egui::Ui, t: RichText| {
+            let w = egui::WidgetText::from(t.clone())
+                .into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Extend),
+                    f32::INFINITY,
+                    egui::FontSelection::Default,
+                )
+                .size()
+                .x;
+            (w <= ui.available_width()).then(|| ui.label(t))
+        };
+        let flash = self
+            .status
+            .as_ref()
+            .filter(|(_, at)| at.elapsed() < Duration::from_secs(4))
+            .map(|(m, _)| m.clone());
+        // A fresh message (e.g. "Copied …", "Saved in place …") takes all the room left.
+        let show_flash = |ui: &mut egui::Ui, m: &str| {
+            let w = ui.available_width().max(40.0);
+            ui.add_sized(
+                [w, ui.spacing().interact_size.y],
+                egui::Label::new(RichText::new(m).italics()).truncate(),
+            )
+            .on_hover_text(m);
+        };
+        let Some(d) = &self.doc else {
+            fit(
+                ui,
+                RichText::new(format!(
+                    "{}: keyboard shortcuts · {}: all commands",
+                    crate::actions::shortcut(Cmd::Shortcuts).unwrap_or_default(),
+                    crate::actions::shortcut(Cmd::Palette).unwrap_or_default(),
+                )),
+            );
+            if let Some(m) = &flash {
+                show_flash(ui, m);
+            }
+            return None;
+        };
+        let name = d.path.file_name().map_or_else(
+            || d.path.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        // At most half the room: a long name must leave space for the rest.
+        let half = egui::vec2(ui.available_width() / 2.0, ui.spacing().interact_size.y);
+        ui.allocate_ui(half, |ui| {
+            ui.add(egui::Label::new(RichText::new(&name).strong()).truncate())
+                .on_hover_text(d.path.display().to_string());
+        });
+        let pending = d.src.map.pending();
+        if pending > 0 {
+            ui.label(RichText::new("●").strong()).on_hover_text(format!(
+                "{} not saved yet",
+                count(pending as u64, "modification")
+            ));
+        }
+        // Parse errors before the metrics: the button stays reachable in a narrow window.
+        if d.skel.error_count > 0 {
+            let first = d.skel.errors.first().copied();
+            let label = format!("(!) {}", count(d.skel.error_count, "error"));
+            let hover = first.map_or(String::new(), |e| {
+                let line = d
+                    .skel
+                    .line_of(&d.src.base, e.offset)
+                    .map_or(String::new(), |l| format!("line {}, ", l + 1));
+                format!("First: {}{} — click to jump", line, e)
+            });
+            if ui
+                .add(egui::Button::new(
+                    RichText::new(label).color(ui.visuals().error_fg_color),
+                ))
+                .on_hover_text(hover)
+                .clicked()
+            {
+                // Error offsets are original offsets: translate them to logical ones in an
+                // edited document.
+                jump = first.map(|e| d.ix().logical_of_orig(e.offset));
+            }
+        }
+        if let Some(e) = &d.index_error {
+            let red = ui.visuals().error_fg_color;
+            ui.add(
+                egui::Label::new(RichText::new(format!("index error: {e}")).color(red)).truncate(),
+            );
+        }
+        // In a narrow window a message pushes the metrics out.
+        let metrics = flash.is_none() || ui.available_width() > 640.0;
+        if metrics {
+            fit(ui, RichText::new(human_bytes(d.src.len())));
+            fit(
+                ui,
+                RichText::new(match d.skel.format {
+                    jv_core::Format::Json => "JSON",
+                    jv_core::Format::Ndjson => "NDJSON",
+                }),
+            );
+            let (mode, tip) = match (d.src.mode(), d.src.fallback_reason()) {
+                (Mode::Mmap, _) => ("mmap", "Memory-mapped file (default)".to_owned()),
+                (Mode::Pread, Some(r)) => ("pread (fallback)", r.to_owned()),
+                (Mode::Pread, None) => (
+                    "pread",
+                    "Positioned reads with a 4 MiB page cache (no mmap)".to_owned(),
+                ),
+            };
+            if let Some(r) = fit(ui, RichText::new(mode).weak()) {
+                r.on_hover_text(tip);
+                ui.separator();
+            }
+        }
+        // While indexing, a fresh message takes the place of the (still growing) element count.
+        if metrics && !(d.indexing() && flash.is_some()) {
+            let root_n = d.ix().root_children();
+            let elems = if d.skel.format == jv_core::Format::Ndjson {
+                count(root_n, "row")
+            } else {
+                let top = d
+                    .skel
+                    .containers
+                    .get(1)
+                    .filter(|c| c.parent == 0)
+                    .and_then(|_| d.ix().container(1))
+                    .map(|c| c.child_count);
+                top.map_or_else(
+                    || count(root_n, "top-level value"),
+                    |n| format!("{} in the root", count(n, "item")),
+                )
+            };
+            if fit(ui, RichText::new(elems)).is_some() {
+                ui.separator();
+            }
+        }
+        if d.indexing() && ui.available_width() >= 120.0 {
+            let pct = d.skel.indexed_until as f64 * 100.0 / d.src.base.len().max(1) as f64;
+            ui.add(
+                egui::ProgressBar::new((pct / 100.0) as f32)
+                    .desired_width(120.0)
+                    .text(format!("index {pct:.0}%")),
+            );
+        }
+        // A message from a reopen after a commit (reflink / tail shift) stays visible during
+        // reindexing too.
+        if let Some(m) = &flash {
+            show_flash(ui, m);
+        } else {
+            if let Some(t) = d.indexed_after
+                && !d.indexing()
+            {
+                fit(
+                    ui,
+                    RichText::new(format!("index done: {:.2} s", t.as_secs_f64())),
+                );
+            }
+            if let Some(t) = d.first_rows_after {
+                fit(
+                    ui,
+                    RichText::new(format!("first rows: {} ms", t.as_millis())),
+                );
+            }
+        }
+        jump
+    }
+
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         let mem = self.sample_memory(false);
         let peak = self.peak_ws;
         let mut jump_error: Option<u64> = None;
-        // Room kept on the right for the RAM / UI labels (and the text view's position).
-        let text_status =
-            self.text_view && self.doc.as_ref().is_some_and(|d| d.text.status.is_some());
-        let reserve = if text_status { 800.0 } else { 560.0 };
+        // The right side first (editor position, diagnostics), the file's information in what is
+        // left: in a narrow window the left side is cut, nothing overlaps.
+        let width = ui.available_width();
         ui.horizontal(|ui| {
-            if let Some(d) = &self.doc {
-                let name = d.path.file_name().map_or_else(|| d.path.display().to_string(), |n| n.to_string_lossy().into_owned());
-                ui.label(RichText::new(name).strong());
-                let pending = d.src.map.pending();
-                if pending > 0 {
-                    ui.label(RichText::new("●").strong())
-                        .on_hover_text(format!("{} not saved yet", count(pending as u64, "modification")));
-                }
-                ui.label(human_bytes(d.src.len()));
-                ui.label(match d.skel.format {
-                    jv_core::Format::Json => "JSON",
-                    jv_core::Format::Ndjson => "NDJSON",
-                });
-                let (mode, tip) = match (d.src.mode(), d.src.fallback_reason()) {
-                    (Mode::Mmap, _) => ("mmap", "Memory-mapped file (default)".to_owned()),
-                    (Mode::Pread, Some(r)) => ("pread (fallback)", r.to_owned()),
-                    (Mode::Pread, None) => ("pread", "Positioned reads with a 4 MiB page cache (no mmap)".to_owned()),
-                };
-                ui.label(RichText::new(mode).weak()).on_hover_text(tip);
-                ui.separator();
-                let flash = self
-                    .status
-                    .as_ref()
-                    .filter(|(_, at)| at.elapsed() < Duration::from_secs(4))
-                    .map(|(m, _)| m.clone());
-                let root_n = d.ix().root_children();
-                let elems = if d.skel.format == jv_core::Format::Ndjson {
-                    count(root_n, "row")
-                } else {
-                    let top = d.skel.containers.get(1).filter(|c| c.parent == 0).and_then(|_| d.ix().container(1)).map(|c| c.child_count);
-                    top.map_or_else(|| count(root_n, "top-level value"), |n| format!("{} in the root", count(n, "item")))
-                };
-                // While indexing, a fresh message takes the place of the (still growing) element
-                // count.
-                if !(d.indexing() && flash.is_some()) {
-                    ui.label(elems);
-                    ui.separator();
-                }
-                if d.indexing() {
-                    let pct = d.skel.indexed_until as f64 * 100.0 / d.src.base.len().max(1) as f64;
-                    ui.add(egui::ProgressBar::new((pct / 100.0) as f32).desired_width(120.0).text(format!("index {pct:.0}%")));
-                    // A message from a reopen after a commit (reflink / tail shift) must stay
-                    // visible during
-                    // reindexing too.
-                    if let Some(m) = &flash {
-                        let max = (ui.available_width() - reserve).max(120.0);
-                        ui.add_sized(
-                            [max, ui.spacing().interact_size.y],
-                            egui::Label::new(RichText::new(m).italics()).truncate(),
-                        )
-                        .on_hover_text(m);
-                    }
-                } else if let Some(m) = &flash {
-                    // Fresh feedback (e.g. "Saved in place …") replaces the
-                    // static metrics;
-                    // room is left for the RAM / UI labels on the right.
-                    let max = (ui.available_width() - reserve).max(120.0);
-                    ui.add_sized(
-                        [max, ui.spacing().interact_size.y],
-                        egui::Label::new(RichText::new(m).italics()).truncate(),
-                    )
-                    .on_hover_text(m);
-                } else if let Some(t) = d.indexed_after
-                    && ui.available_width() > reserve
-                {
-                    ui.label(format!("index done: {:.2} s", t.as_secs_f64()));
-                }
-                if flash.is_none()
-                    && ui.available_width() > reserve
-                    && let Some(t) = d.first_rows_after
-                {
-                    ui.label(format!("first rows: {} ms", t.as_millis()));
-                }
-                if let Some(e) = &d.index_error {
-                    ui.colored_label(ui.visuals().error_fg_color, format!("index error: {e}"));
-                }
-                if d.skel.error_count > 0 {
-                    let first = d.skel.errors.first().copied();
-                    let label = format!("(!) {}", count(d.skel.error_count, "error"));
-                    let hover = first.map_or(String::new(), |e| {
-                        let line = d.skel.line_of(&d.src.base, e.offset).map_or(String::new(), |l| format!("line {}, ", l + 1));
-                        format!("First: {}{} — click to jump", line, e)
-                    });
-                    if ui.add(egui::Button::new(RichText::new(label).color(ui.visuals().error_fg_color))).on_hover_text(hover).clicked() {
-                        // Error offsets are original offsets: translate them to logical ones in an
-                        // edited document.
-                        jump_error = first.map(|e| d.ix().logical_of_orig(e.offset));
-                    }
-                }
-            } else {
-                ui.label(format!(
-                    "{}: keyboard shortcuts · {}: all commands",
-                    crate::actions::shortcut(Cmd::Shortcuts).unwrap_or_default(),
-                    crate::actions::shortcut(Cmd::Palette).unwrap_or_default(),
-                ));
-            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if self.text_view
                     && let Some(d) = &self.doc
                     && let Some(pos) = &d.text.status
                 {
                     // Like an editor's status bar: position, indentation, encoding, line ends.
-                    if let Some(eol) = d.text.eol {
-                        ui.label(eol).on_hover_text("Line ends in the file (the text view and copying use LF)");
+                    if width > 640.0 {
+                        if let Some(eol) = d.text.eol {
+                            ui.label(eol).on_hover_text("Line ends in the file (the text view and copying use LF)");
+                        }
+                        ui.label("UTF-8");
+                        ui.label("Spaces: 2").on_hover_text("Indentation of the text view");
                     }
-                    ui.label("UTF-8");
-                    ui.label("Spaces: 2").on_hover_text("Indentation of the text view");
                     ui.label(RichText::new(pos).strong());
                     ui.separator();
                 }
-                // Narrow window: the diagnostics give way to the file's own information.
-                if ui.available_width() < 520.0 {
-                    return;
+                // The diagnostics give way to the file's own information.
+                if ui.available_width() > 1000.0 {
+                    if let Some((ws, private)) = mem {
+                        ui.label(format!("RAM: {} (peak {}) · private {}", human_bytes(ws), human_bytes(peak), human_bytes(private)))
+                            .on_hover_text("Working set / RSS: also includes the currently touched pages of the mmapped file (shared, the OS can reclaim them at any time). Private: the process's own allocations.");
+                    }
+                    ui.label(format!("UI: {:.1} ms", self.last_frame_cpu.as_secs_f64() * 1000.0)).on_hover_text("CPU time of the last frame (building the UI)");
+                    if let Some(t) = self.first_frame_after {
+                        ui.label(format!("startup: {} ms", t.as_millis())).on_hover_text("From process start to the first frame");
+                    }
                 }
-                if let Some((ws, private)) = mem {
-                    ui.label(format!("RAM: {} (peak {}) · private {}", human_bytes(ws), human_bytes(peak), human_bytes(private)))
-                        .on_hover_text("Working set / RSS: also includes the currently touched pages of the mmapped file (shared, the OS can reclaim them at any time). Private: the process's own allocations.");
-                }
-                ui.label(format!("UI: {:.1} ms", self.last_frame_cpu.as_secs_f64() * 1000.0)).on_hover_text("CPU time of the last frame (building the UI)");
-                if let Some(t) = self.first_frame_after {
-                    ui.label(format!("startup: {} ms", t.as_millis())).on_hover_text("From process start to the first frame");
-                }
-                if self.doc.is_none()
-                    && let Some((m, at)) = &self.status
-                    && at.elapsed() < Duration::from_secs(4)
-                {
-                    ui.add(egui::Label::new(RichText::new(m).italics()).truncate());
-                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let clip = ui.clip_rect().intersect(ui.max_rect());
+                    ui.set_clip_rect(clip);
+                    jump_error = self.status_left(ui);
+                });
             });
         });
         if let (Some(off), Some(d)) = (jump_error, &mut self.doc)

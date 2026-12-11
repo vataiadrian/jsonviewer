@@ -719,3 +719,298 @@ fn the_jq_panel_buttons_stay_inside_a_narrow_window() {
         }
     }
 }
+
+// ---------------- Pre-v0.4.0 retest findings ----------------
+
+fn status(a: &App) -> String {
+    a.status
+        .as_ref()
+        .map(|(m, _)| m.clone())
+        .unwrap_or_default()
+}
+
+#[test]
+fn ctrl_c_right_after_opening_copies_the_cursors_node() {
+    let f = fixture("copy-fresh.json", r#"{"a": 1, "b": [1, 2]}"#);
+    let mut h = harness(Some(f));
+    settle(&mut h, "index finished", indexed);
+    assert!(h.state().text_view);
+    h.event(egui::Event::Copy);
+    h.run_steps(1);
+    let copied: Vec<_> = h
+        .output()
+        .platform_output
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            egui::OutputCommand::CopyText(t) => Some(t.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(copied.len(), 1, "one copy, the root: {copied:?}");
+    assert!(copied[0].contains("\"b\""), "{copied:?}");
+    assert!(
+        status(h.state()).starts_with("Copied"),
+        "{}",
+        status(h.state())
+    );
+}
+
+#[test]
+fn delete_in_the_text_view_removes_the_cursors_value() {
+    let f = fixture("del-text.json", "{\n  \"a\": 1,\n  \"b\": 2\n}\n");
+    let mut h = harness(Some(f));
+    settle(&mut h, "index finished", indexed);
+    assert!(h.state().text_view);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::E);
+    h.run_steps(3);
+    assert!(h.state().editing, "{}", status(h.state()));
+    if h.state().inline {
+        h.get_by_label("Short arrays on one line").click();
+        h.run_steps(3);
+    }
+    h.key_press(Key::ArrowDown);
+    h.run_steps(2);
+    h.key_press(Key::Delete);
+    settle(&mut h, "the delete is pending", |a| {
+        pending(a) == 1 || status(a).starts_with("Cannot")
+    });
+    assert_eq!(pending(h.state()), 1, "{}", status(h.state()));
+    assert!(status(h.state()).contains("undo"), "{}", status(h.state()));
+}
+
+/// The top edge of the widget labelled exactly `label` (the first one).
+fn top_of(h: &Harness<'_, App>, label: &str) -> f64 {
+    h.query_all_by(|n| n.label() == Some(label.into()) || n.value() == Some(label.into()))
+        .find_map(|n| n.accesskit_node().bounding_box())
+        .map_or(f64::NAN, |r| r.y0)
+}
+
+#[test]
+fn the_shortcut_sheet_opens_at_the_top_even_after_scrolling() {
+    // A file open, so no welcome text repeats the group names.
+    let mut h = harness(Some(fixture("sheet.json", "[1]")));
+    settle(&mut h, "index finished", indexed);
+    // A short window: the sheet scrolls.
+    h.set_size(egui::vec2(900.0, 420.0));
+    h.run_steps(3);
+    h.key_press(Key::F1);
+    h.run_steps(3);
+    let top = top_of(&h, "File");
+    assert!(
+        top > 0.0 && top < 200.0,
+        "File group at the top: {top}\n{}",
+        dump(&h)
+    );
+    // Scrolled down, closed, reopened: at the top again.
+    h.event(egui::Event::PointerMoved(egui::pos2(450.0, 250.0)));
+    for _ in 0..20 {
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -5.0),
+            modifiers: Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+        });
+        h.run_steps(1);
+    }
+    h.run_steps(10);
+    assert!(
+        top_of(&h, "File") < top - 50.0,
+        "the wheel scrolled the sheet"
+    );
+    h.key_press(Key::F1);
+    h.run_steps(3);
+    h.key_press(Key::F1);
+    h.run_steps(3);
+    let again = top_of(&h, "File");
+    assert!(
+        (again - top).abs() < 1.0,
+        "reopened at {again}, first at {top}"
+    );
+}
+
+/// Every named widget in the band `y0..y1`: label (or value) and rect.
+fn widgets_in(h: &Harness<'_, App>, y0: f32, y1: f32) -> Vec<(String, Rect)> {
+    use egui::accesskit::Role;
+    h.query_all_by(|n| {
+        n.role() != Role::TextRun
+            && (n.label().is_some_and(|l| !l.is_empty())
+                || n.value().is_some_and(|v| !v.is_empty()))
+    })
+    .filter_map(|n| {
+        let n = n.accesskit_node();
+        let b = n.bounding_box()?;
+        let r = Rect::from_min_max(
+            egui::pos2(b.x0 as f32, b.y0 as f32),
+            egui::pos2(b.x1 as f32, b.y1 as f32),
+        );
+        let name = n
+            .label()
+            .filter(|l| !l.is_empty())
+            .or(n.value())
+            .unwrap_or_default();
+        (r.center().y > y0 && r.center().y < y1 && r.is_positive()).then_some((name, r))
+    })
+    .collect()
+}
+
+#[track_caller]
+fn assert_apart(h: &Harness<'_, App>, what: &str, width: f32, items: &[(String, Rect)]) {
+    for (i, (an, a)) in items.iter().enumerate() {
+        assert!(
+            a.left() >= -0.5 && a.right() <= width + 0.5,
+            "{what}: {an:?} sticks out ({a:?})\n{}",
+            dump(h)
+        );
+        for (bn, b) in &items[i + 1..] {
+            let o = a.intersect(*b);
+            assert!(
+                !(o.width() > 1.0 && o.height() > 1.0),
+                "{what}: {an:?} {a:?} overlaps {bn:?} {b:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_380_px_window_keeps_the_toolbar_status_bar_and_jq_help_usable() {
+    let f = fixture("w380.json", r#"{"a":[1,2,3],"b":{"c":"d"}}"#);
+    let mut h = harness(Some(f));
+    settle(&mut h, "index finished", indexed);
+    let (width, height) = (380.0, 700.0);
+    h.set_size(egui::vec2(width, height));
+    for (view, editing) in [(Key::Num2, false), (Key::Num1, false), (Key::Num2, true)] {
+        h.key_press_modifiers(Modifiers::COMMAND, view);
+        h.run_steps(2);
+        if h.state().editing != editing {
+            h.key_press_modifiers(Modifiers::COMMAND, Key::E);
+        }
+        h.run_steps(4);
+        let what = format!("{view:?}, editing {editing}");
+        // Every toolbar button there and inside the window (on a second row if need be).
+        let bar: Vec<_> = clickables(&h)
+            .into_iter()
+            .filter(|(_, r)| r.center().y < 110.0 && r.is_positive())
+            .collect();
+        for name in [
+            "Open…",
+            "Search",
+            "Query (jq)",
+            "Edit",
+            "Light theme",
+            "No mmap",
+        ] {
+            assert!(
+                bar.iter().any(|(n, _)| n == name),
+                "{what}: no {name:?} in the toolbar\n{}",
+                dump(&h)
+            );
+        }
+        assert_apart(&h, &format!("toolbar, {what}"), width, &bar);
+        // The status bar: nothing overlaps, nothing runs off the edge.
+        let status = widgets_in(&h, height - 26.0, height);
+        assert!(!status.is_empty(), "{what}: no status bar\n{}", dump(&h));
+        assert_apart(&h, &format!("status bar, {what}"), width, &status);
+    }
+    // A message in the status bar, then the jq panel and its help box.
+    h.event(egui::Event::Copy);
+    h.run_steps(2);
+    let status = widgets_in(&h, height - 26.0, height);
+    assert!(
+        status.iter().any(|(n, _)| n.starts_with("Copied")),
+        "{}",
+        dump(&h)
+    );
+    assert_apart(&h, "status bar with a message", width, &status);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::J);
+    h.run_steps(4);
+    if !shows(&h, "jq in short") {
+        h.get_by_label("jq syntax help").click();
+        h.run_steps(3);
+    }
+    assert!(shows(&h, "jq in short"), "{}", dump(&h));
+    for name in ["Hide", "Close", "Run"] {
+        let r = h
+            .query_all_by(|n| n.label().is_some_and(|l| l == name))
+            .filter_map(|n| n.accesskit_node().bounding_box())
+            .next()
+            .unwrap_or_else(|| panic!("no {name:?}\n{}", dump(&h)));
+        assert!(
+            r.x1 <= f64::from(width) + 0.5,
+            "{name:?} sticks out ({r:?})\n{}",
+            dump(&h)
+        );
+    }
+    for (code, _) in crate::query::SYNTAX {
+        let r = h
+            .query_all_by(|n| {
+                n.value().is_some_and(|v| v == *code) || n.label().is_some_and(|l| l == *code)
+            })
+            .filter_map(|n| n.accesskit_node().bounding_box())
+            .next()
+            .unwrap_or_else(|| panic!("no {code:?}\n{}", dump(&h)));
+        assert!(
+            r.x1 <= f64::from(width) + 0.5,
+            "{code:?} sticks out ({r:?})"
+        );
+    }
+}
+
+/// The selected text of the text view (its whole lines as shown, then the columns).
+fn text_selection(h: &Harness<'_, App>) -> Option<(u64, usize, usize)> {
+    let t = &h.state().doc.as_ref()?.text;
+    let a = t.anchor?;
+    (a.line == t.cursor.line).then_some((a.line, a.col.min(t.cursor.col), a.col.max(t.cursor.col)))
+}
+
+#[test]
+fn a_search_hit_is_selected_in_its_line() {
+    let f = fixture(
+        "hit.json",
+        "{\n  \"id\": 1,\n  \"name\": \"xyzabc\",\n  \"abc-key\": \"é abc\"\n}\n",
+    );
+    let mut h = harness(Some(f));
+    settle(&mut h, "index finished", indexed);
+    assert!(h.state().text_view);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::F);
+    h.run_steps(3);
+    h.get_by_role(egui::accesskit::Role::TextInput)
+        .type_text("abc");
+    h.run_steps(2);
+    h.key_press(Key::Enter);
+    settle(&mut h, "search finished", |a| {
+        a.search.query.is_some() && a.search.done
+    });
+    assert_eq!(
+        h.state().search.total,
+        3,
+        "in a value, in a key, after an é"
+    );
+    h.run_steps(3);
+    // Short containers on one line (the default): the root is `{"id": 1, "name": "xyzabc", …`.
+    assert!(h.state().inline);
+    assert_eq!(text_selection(&h), Some((0, 22, 25)), "{}", dump(&h));
+    // Every value on its own line.
+    h.get_by_label("Short arrays on one line").click();
+    h.run_steps(3);
+    let next = |h: &mut Harness<'_, App>| {
+        h.get_by_label("Next >").click();
+        h.run_steps(4);
+        text_selection(h)
+    };
+    // `  "abc-key": "é abc"`: in the key, column 3.
+    assert_eq!(next(&mut h), Some((3, 3, 6)));
+    // After `"é ` in the value: characters, not bytes.
+    assert_eq!(next(&mut h), Some((3, 16, 19)));
+    // `  "name": "xyzabc",`: the value's quote at column 10, "abc" at 14..17.
+    assert_eq!(next(&mut h), Some((2, 14, 17)));
+    // Ctrl+C copies the match.
+    h.event(egui::Event::Copy);
+    h.run_steps(1);
+    assert!(
+        status(h.state()).starts_with("Copied"),
+        "{}",
+        status(h.state())
+    );
+}

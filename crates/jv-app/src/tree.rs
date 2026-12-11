@@ -85,6 +85,8 @@ pub enum TreeAction {
     OpenIn(std::path::PathBuf),
     /// Read the file again (text view after a save).
     Reload,
+    /// A message for the status bar (why a key did nothing).
+    Notice(String),
 }
 
 const ROW_H: f32 = 20.0;
