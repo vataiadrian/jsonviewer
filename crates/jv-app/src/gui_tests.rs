@@ -7,6 +7,7 @@
 //! and rect, so a failure is readable without a screenshot.
 
 use super::*;
+use egui::Rect;
 use egui_kittest::Harness;
 use egui_kittest::kittest::{AccessKitNode, NodeT, Queryable};
 
@@ -183,6 +184,53 @@ fn a_missing_file_shows_an_error_not_a_panic() {
     assert!(e.starts_with("Could not open"), "{e}");
 }
 
+/// Tree view, editor mode, select the `row`-th row (1 = first child of the root) and edit its
+/// value to `value` through F2 and the dialog's "Save to sidecar", as a user would.
+#[track_caller]
+fn edit_value(h: &mut Harness<'_, App>, row: usize, value: &str) {
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Num1);
+    h.run_steps(2);
+    if !h.state().editing {
+        h.key_press_modifiers(Modifiers::COMMAND, Key::E);
+        h.run_steps(3);
+    }
+    assert!(
+        h.state().editing,
+        "Ctrl+E: editor mode
+{}",
+        dump(h)
+    );
+    // The first Down selects the root row, each further one the next row.
+    for _ in 0..=row {
+        h.key_press(Key::ArrowDown);
+        h.run_steps(2);
+    }
+    h.key_press(Key::F2);
+    h.run_steps(3);
+    assert!(
+        h.state().dialog.is_some(),
+        "F2 opens the edit dialog
+{}",
+        dump(h)
+    );
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.run_steps(1);
+    h.get_by(|n| n.role() == egui::accesskit::Role::MultilineTextInput || n.is_focused())
+        .type_text(value);
+    h.run_steps(2);
+    h.get_by_label("Save to sidecar").click();
+    h.run_steps(3);
+    assert!(h.state().dialog.is_none(), "{}", dump(h));
+}
+
+fn pending(a: &App) -> usize {
+    a.doc.as_ref().map_or(0, |d| d.src.map.pending())
+}
+
+fn sidecar_of(f: &std::path::Path) -> PathBuf {
+    jv_core::edit::sidecar::beside(f)
+}
+
 /// Retest "edit + commit": tree, editor mode, F2 on a value, new value, save to the sidecar,
 /// Commit to .json; the file on disk has the new value and the sidecar is gone.
 #[test]
@@ -190,43 +238,264 @@ fn editing_a_value_and_committing_writes_the_file() {
     let f = fixture("edit.json", r#"{"version": 41, "name": "x"}"#);
     let mut h = harness(Some(f.clone()));
     settle(&mut h, "index finished", indexed);
-
-    h.key_press_modifiers(Modifiers::COMMAND, Key::Num1);
-    h.key_press_modifiers(Modifiers::COMMAND, Key::E);
-    h.run_steps(3);
-    assert!(h.state().editing, "Ctrl+E: editor mode\n{}", dump(&h));
-    h.key_press(Key::ArrowDown);
-    h.run_steps(2);
-    h.key_press(Key::ArrowDown);
-    h.run_steps(2);
-    h.key_press(Key::F2);
-    h.run_steps(3);
-    assert!(
-        h.state().dialog.is_some(),
-        "F2 opens the edit dialog\n{}",
-        dump(&h)
-    );
-    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
-    h.run_steps(1);
-    h.get_by(|n| n.role() == egui::accesskit::Role::MultilineTextInput || n.is_focused())
-        .type_text("42");
-    h.run_steps(2);
-    h.get_by_label("Save to sidecar").click();
-    h.run_steps(3);
-    assert!(h.state().dialog.is_none(), "{}", dump(&h));
+    edit_value(&mut h, 1, "42");
+    assert_eq!(pending(h.state()), 1);
+    assert!(sidecar_of(&f).exists(), "the edit is kept in the sidecar");
 
     h.get_by_label("Commit to .json").click();
-    settle(&mut h, "commit finished", |a| {
-        a.doc.as_ref().is_some_and(|d| d.src.map.pending() == 0)
-    });
+    settle(&mut h, "commit finished", |a| pending(a) == 0);
     let on_disk = std::fs::read_to_string(&f).unwrap();
     let v: serde_json::Value = serde_json::from_str(&on_disk).unwrap();
     assert_eq!(v["version"], 42, "{on_disk}");
     assert_eq!(v["name"], "x");
-    let mut sidecar = f.into_os_string();
-    sidecar.push(".jvedit");
     assert!(
-        !PathBuf::from(sidecar).exists(),
+        !sidecar_of(&f).exists(),
         "the sidecar is removed after the commit"
     );
+}
+
+/// Steps until the UI map file contains every one of `needles` (it is rewritten at most every
+/// 100 ms), and returns it.
+#[track_caller]
+fn map_with(h: &mut Harness<'_, App>, path: &std::path::Path, needles: &[&str]) -> String {
+    let t = Instant::now();
+    loop {
+        h.step();
+        let s = std::fs::read_to_string(path).unwrap_or_default();
+        if needles.iter().all(|n| s.contains(n)) {
+            return s;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(10),
+            "map lacks {needles:?}:\n{s}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// `JV_UI_MAP`: toolbar widgets come from AccessKit, tree rows and text lines from the views'
+/// own painting; the file is valid JSON and a driver finds things in it by name.
+#[test]
+fn the_ui_map_lists_widgets_tree_rows_and_text_lines() {
+    let f = fixture("map.json", r#"{"hello":"világ","n":[1,2,3]}"#);
+    let map = f.with_extension("map.json");
+    let mut h = harness(Some(f));
+    let ctx = h.ctx.clone();
+    h.state_mut().ui_map = Some(crate::ui_map::UiMap::to_file(&ctx, map.clone()));
+    settle(&mut h, "index finished", indexed);
+
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Num1);
+    let s = map_with(&mut h, &map, &["\"kind\":\"row\"", "hello"]);
+    let v: serde_json::Value = serde_json::from_str(&s).unwrap_or_else(|e| panic!("{e}: {s}"));
+    let widgets = v["widgets"].as_array().unwrap();
+    let open = widgets
+        .iter()
+        .find(|w| w["name"] == "Open…")
+        .unwrap_or_else(|| panic!("no Open… button: {s}"));
+    assert_eq!(open["role"], "Button");
+    let r = open["rect"].as_array().unwrap();
+    assert_eq!(r.len(), 4);
+    assert!(r[2].as_f64().unwrap() > 0.0 && r[3].as_f64().unwrap() > 0.0);
+    assert!(widgets.iter().any(|w| w["name"] == "Tree"), "{s}");
+    let rows: Vec<&str> = v["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["kind"] == "row")
+        .filter_map(|c| c["name"].as_str())
+        .collect();
+    assert!(
+        rows.iter()
+            .any(|r| r.contains("hello") && r.contains("világ")),
+        "{rows:?}"
+    );
+
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Num2);
+    let s = map_with(&mut h, &map, &["\"kind\":\"line\"", "\"1: {"]);
+    assert!(!s.contains("\"kind\":\"row\""), "the tree is gone: {s}");
+    let _ = std::fs::remove_file(&map);
+}
+
+/// Every clickable widget's name and rect, from the AccessKit tree.
+fn clickables(h: &Harness<'_, App>) -> Vec<(String, Rect)> {
+    use egui::accesskit::Role;
+    h.query_all_by(|n| {
+        matches!(
+            n.role(),
+            Role::Button | Role::CheckBox | Role::Switch | Role::RadioButton | Role::ComboBox
+        )
+    })
+    .filter_map(|n| {
+        let n = n.accesskit_node();
+        let b = n.bounding_box()?;
+        let name = n.label().or(n.value()).unwrap_or_default();
+        Some((
+            name,
+            Rect::from_min_max(
+                egui::pos2(b.x0 as f32, b.y0 as f32),
+                egui::pos2(b.x1 as f32, b.y1 as f32),
+            ),
+        ))
+    })
+    .collect()
+}
+
+/// Retest "toolbar at 840 px": no two buttons of the toolbar or the search bar overlap or
+/// stick out of the window, in either view, editor mode on or off.
+#[test]
+fn toolbar_buttons_never_overlap_in_a_narrow_window() {
+    let f = fixture("narrow.json", r#"{"a":[1,2,3],"b":{"c":"d"}}"#);
+    let mut h = harness(Some(f));
+    settle(&mut h, "index finished", indexed);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::F);
+    h.run_steps(3);
+    for width in [1100.0, 840.0] {
+        h.set_size(egui::vec2(width, 760.0));
+        for (view, editing) in [
+            (Key::Num1, false),
+            (Key::Num2, false),
+            (Key::Num1, true),
+            (Key::Num2, true),
+        ] {
+            h.key_press_modifiers(Modifiers::COMMAND, view);
+            h.run_steps(2);
+            if h.state().editing != editing {
+                h.key_press_modifiers(Modifiers::COMMAND, Key::E);
+            }
+            h.run_steps(4);
+            let bars: Vec<(String, Rect)> = clickables(&h)
+                .into_iter()
+                .filter(|(_, r)| r.center().y < 90.0 && r.is_positive())
+                .collect();
+            assert!(bars.len() >= 5, "{width}: toolbar not found\n{}", dump(&h));
+            for (i, (an, a)) in bars.iter().enumerate() {
+                assert!(
+                    a.right() <= width + 0.5,
+                    "{width} px, {view:?}, editing {editing}: {an:?} sticks out ({a:?})\n{}",
+                    dump(&h)
+                );
+                for (bn, b) in &bars[i + 1..] {
+                    let o = a.intersect(*b);
+                    assert!(
+                        !(o.width() > 1.0 && o.height() > 1.0),
+                        "{width} px, {view:?}, editing {editing}: {an:?} {a:?} overlaps {bn:?} {b:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// QA "same file in two windows": the second window sees the first one's live sidecar as
+/// busy, cannot set it aside or edit, and the first window's edit commits untouched.
+#[test]
+fn a_second_window_on_the_same_file_leaves_the_first_ones_edits_alone() {
+    let f = fixture("two.json", r#"{"v": 1, "w": 2}"#);
+    let mut a = harness(Some(f.clone()));
+    settle(&mut a, "A indexed", indexed);
+    edit_value(&mut a, 1, "11");
+    assert_eq!(pending(a.state()), 1);
+
+    let mut b = harness(Some(f.clone()));
+    settle(&mut b, "B indexed", indexed);
+    let busy = b
+        .state()
+        .doc
+        .as_ref()
+        .and_then(|d| d.edit.conflict.as_ref())
+        .is_some_and(|c| c.busy);
+    assert!(busy, "B sees a busy sidecar\n{}", dump(&b));
+    assert!(shows(&b, "cannot be applied"), "{}", dump(&b));
+    assert!(
+        b.query_by_label("Set sidecar aside (.bak)").is_none(),
+        "a live sidecar is never set aside"
+    );
+    b.key_press_modifiers(Modifiers::COMMAND, Key::E);
+    b.run_steps(3);
+    assert!(!b.state().editing, "{:?}", b.state().status);
+    drop(b);
+
+    a.get_by_label("Commit to .json").click();
+    settle(&mut a, "A committed", |s| pending(s) == 0);
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+    assert_eq!(v["v"], 11);
+    assert_eq!(v["w"], 2);
+}
+
+/// New-user test: a read-only file refuses editor mode up front, with the reason on screen.
+#[test]
+fn a_read_only_file_refuses_editor_mode_with_the_reason() {
+    let f = fixture("ro.json", r#"{"a": 1}"#);
+    let mut perm = std::fs::metadata(&f).unwrap().permissions();
+    perm.set_readonly(true);
+    std::fs::set_permissions(&f, perm.clone()).unwrap();
+    let mut h = harness(Some(f.clone()));
+    settle(&mut h, "index finished", indexed);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::E);
+    h.run_steps(3);
+    let editing = h.state().editing;
+    let on_screen = shows(&h, "read-only");
+    let tree = dump(&h);
+    #[allow(clippy::permissions_set_readonly_false)]
+    perm.set_readonly(false);
+    std::fs::set_permissions(&f, perm).unwrap();
+    // As root (some Linux containers) the file stays writable: nothing to refuse then.
+    if editing && std::fs::OpenOptions::new().write(true).open(&f).is_ok() && cfg!(unix) {
+        return;
+    }
+    assert!(!editing, "editor mode refused");
+    assert!(on_screen, "the reason is on screen\n{tree}");
+}
+
+/// Ctrl+Z on the only edit: the sidecar is deleted, the banner goes, the file is untouched.
+#[test]
+fn undoing_the_only_edit_removes_the_sidecar() {
+    let body = r#"{"a": 1, "b": 2}"#;
+    let f = fixture("undo.json", body);
+    let mut h = harness(Some(f.clone()));
+    settle(&mut h, "index finished", indexed);
+    edit_value(&mut h, 2, "3");
+    assert_eq!(pending(h.state()), 1);
+    assert!(shows(&h, "uncommitted modification"), "{}", dump(&h));
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    settle(&mut h, "undone", |a| pending(a) == 0);
+    assert!(!sidecar_of(&f).exists());
+    assert!(!shows(&h, "uncommitted modification"), "{}", dump(&h));
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), body);
+}
+
+/// Retest "Ctrl+1 from the text cursor": Ctrl+G to a line in the text view, then Ctrl+1
+/// selects that line's node in the tree.
+#[test]
+fn ctrl_g_then_ctrl_1_selects_the_text_cursors_node_in_the_tree() {
+    let f = fixture(
+        "goto.json",
+        "{\n  \"a\": 1,\n  \"b\": {\n    \"c\": 2,\n    \"d\": 3\n  }\n}\n",
+    );
+    let mut h = harness(Some(f));
+    settle(&mut h, "index finished", indexed);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Num2);
+    h.run_steps(3);
+    // Every value on its own line, as in the file (the default puts {"c": 2, "d": 3} on one).
+    if h.state().inline {
+        h.get_by_label("Short arrays on one line").click();
+        h.run_steps(3);
+    }
+    assert!(!h.state().inline);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::G);
+    h.run_steps(3);
+    h.get_by_role(egui::accesskit::Role::TextInput)
+        .type_text("5");
+    h.run_steps(2);
+    h.key_press(Key::Enter);
+    h.run_steps(4);
+    let line = h.state().doc.as_ref().map(|d| d.text.cursor.line);
+    assert_eq!(line, Some(4), "Ctrl+G 5: cursor on line 5\n{}", dump(&h));
+    assert!(shows(&h, "Ln 5"), "{}", dump(&h));
+
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Num1);
+    h.run_steps(4);
+    let sel = h.state().doc.as_ref().and_then(|d| d.view.selected.clone());
+    // Root, then "b" (child 1), then "d" (child 1).
+    assert_eq!(sel, Some(vec![0, 1, 1]), "{}", dump(&h));
 }

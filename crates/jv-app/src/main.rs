@@ -22,6 +22,7 @@ mod query;
 mod restore;
 mod textview;
 mod tree;
+mod ui_map;
 mod util;
 mod watch;
 

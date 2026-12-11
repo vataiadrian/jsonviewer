@@ -1456,6 +1456,9 @@ fn show(
             painter.rect_filled(text_row, CornerRadius::ZERO, pal.hover);
         }
         let line_text = v.text.text();
+        crate::ui_map::note(ui.ctx(), "line", text_row.intersect(text_rect), || {
+            format!("{}: {}", v.full + 1, line_text.trim())
+        });
         if let Some((a, b)) = sel
             && vl >= a.line
             && vl <= b.line

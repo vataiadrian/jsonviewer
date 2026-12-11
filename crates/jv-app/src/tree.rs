@@ -479,6 +479,9 @@ impl OpenDoc {
             let galley = painter.layout_job(row_job(self, row, pal, &font));
             // Clip per row — a pile of stacked combining marks (Zalgo) must not bleed into
             // neighboring rows.
+            crate::ui_map::note(ui.ctx(), "row", r.intersect(list_rect), || {
+                galley.text().to_owned()
+            });
             painter.with_clip_rect(r.intersect(list_rect)).galley(
                 Pos2::new(x + 16.0, y + (ROW_H - galley.size().y) / 2.0),
                 galley,
