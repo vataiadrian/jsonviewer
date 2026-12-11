@@ -257,6 +257,8 @@ pub struct App {
     shift_job: Option<ShiftJob>,
     /// The user asked to close during a running shift too, and confirmed it.
     allow_close: bool,
+    /// `JV_UI_MAP=<file>`: the screen as JSON for scripted GUI tests (off otherwise).
+    ui_map: Option<crate::ui_map::UiMap>,
 }
 
 impl App {
@@ -329,6 +331,7 @@ impl App {
             shift_offer: None,
             shift_job: None,
             allow_close: false,
+            ui_map: crate::ui_map::UiMap::from_env(&cc.egui_ctx),
         };
         if let Some(f) = args.file {
             app.open(f);
@@ -2157,6 +2160,9 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let frame_start = Instant::now();
         let ctx = ui.ctx().clone();
+        if self.ui_map.is_some() {
+            crate::ui_map::UiMap::begin(&ctx);
+        }
         if self.first_frame_after.is_none() {
             self.first_frame_after = Some(self.t0.elapsed());
         }
@@ -2398,7 +2404,17 @@ impl eframe::App for App {
             // heartbeat.
             ctx.request_repaint_after(Duration::from_millis(250));
         }
+        if let Some(m) = &mut self.ui_map {
+            m.end(&ctx);
+        }
         self.last_frame_cpu = frame_start.elapsed();
+    }
+
+    /// Scripted tests (JV_UI_MAP): see [`crate::ui_map::UiMap::filter_input`].
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if let Some(m) = &mut self.ui_map {
+            m.filter_input(raw);
+        }
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
