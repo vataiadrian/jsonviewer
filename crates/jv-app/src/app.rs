@@ -2403,6 +2403,10 @@ impl eframe::App for App {
 }
 
 #[cfg(test)]
+#[path = "gui_tests.rs"]
+mod gui_tests;
+
+#[cfg(test)]
 mod open_retry_tests {
     use super::*;
 

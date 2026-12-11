@@ -19,6 +19,15 @@ codegen-units = 1
 panic = "unwind"
 strip = true
 
+# GUI test builds (retests by hand or by script): release speed without the fat-LTO link.
+# cargo build --profile qa  ->  target/qa/jsonviewer(.exe)
+[profile.qa]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+incremental = true
+strip = false
+
 [profile.bench]
 inherits = "release"
 strip = false
