@@ -48,7 +48,8 @@ details in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)):
   every output to a JSON Lines file; a stream over an array exports one JSON array in the
   array's own layout. In editing mode, **Replace node…** rewrites the selected node with the
   filter's result (exactly one output, in the document's indentation, numbers as written) after a
-  preview, as one edit that Ctrl+Z undoes.
+  preview, as one edit that Ctrl+Z undoes. New to jq? **Examples** has ready-made filters with a
+  one-line explanation each, and **?** shows the syntax in short with a link to the manual.
 - **Robust input:** tolerant parser for broken / truncated files, UTF-8 BOM, UTF-16 and binary
   detection, very long strings (50 MiB tested), megabytes of whitespace, deep nesting.
 - **Editing** (off by default — the app starts read-only):
@@ -70,6 +71,8 @@ details in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)):
 
 | Key | Action |
 |---|---|
+| Ctrl+Shift+P | Command palette: every command, searchable by name |
+| F1 | All keyboard shortcuts |
 | Ctrl+O | Open a file (or drag & drop) |
 | Ctrl+F | Search; F3 next hit |
 | F5 | Reload, keeping the view |

@@ -36,32 +36,86 @@ const MAX_ERRORS: usize = 100;
 /// Text of the current and the new value shown in the replacement preview.
 const REPLACE_PREVIEW: usize = 32 << 10;
 
-/// Quick templates of a node query: (menu label, filter).
-pub const TEMPLATES: &[(&str, &str)] = &[
-    ("Filter by field", r#".[] | select(.status == "error")"#),
-    (
-        "Count by field (reduce)",
-        r#"reduce .[] as $x ({}; .[$x.status | tostring] += 1)"#,
-    ),
-    (
-        "Group and count",
-        r#"group_by(.status) | map({status: .[0].status, count: length})"#,
-    ),
-    ("Extract fields", ".[] | {id, name}"),
+/// A ready-made filter of the Examples menu.
+pub struct Example {
+    pub label: &'static str,
+    pub code: &'static str,
+    /// One line on what it does.
+    pub what: &'static str,
+}
+
+const fn ex(label: &'static str, code: &'static str, what: &'static str) -> Example {
+    Example { label, code, what }
+}
+
+/// Examples of a node query (the input is the selected node, typically an array of objects).
+#[rustfmt::skip]
+pub const EXAMPLES: &[Example] = &[
+    ex("Filter by field", r#".[] | select(.status == "error")"#,
+        "Every element whose status is \"error\""),
+    ex("Extract fields", ".[] | {id, name}",
+        "A smaller object per element with only id and name"),
+    ex("One field as an array", "map(.name)", "The name of every element, in one array"),
+    ex("Count matches", "[.[] | select(.price > 100)] | length",
+        "How many elements have a price over 100"),
+    ex("Group and count", "group_by(.status) | map({status: .[0].status, count: length})",
+        "One row per status with the number of elements"),
+    ex("Count by field (reduce)", r#"reduce .[] as $x ({}; .[$x.status | tostring] += 1)"#,
+        "An object of status -> count, built with reduce"),
+    ex("Sort and take the first 5", "sort_by(.created) | reverse | .[:5]",
+        "The five newest elements by their created field"),
+    ex("Regex match", r#".[] | select(.name | test("^adm"; "i"))"#,
+        "Names starting with adm, case ignored"),
+    ex("Keys and sizes", "{keys: keys, length: length}",
+        "The keys (or indices) of the node and its size"),
+    ex("Search at any depth", "[.. | .id? // empty]",
+        "Every id field anywhere below the node; .. walks every value"),
+    ex("Null-valued keys", "to_entries | map(select(.value == null) | .key)",
+        "The keys of an object whose value is null"),
+    ex("Set a field (mutation)", ".[] |= (.active = true)",
+        "Use with Replace node… or Whole-file mutation…: sets active on every element"),
+    ex("Delete a field (mutation)", "del(.[] | .password)",
+        "Use with Replace node… or Whole-file mutation…: drops password everywhere"),
 ];
 
-/// Quick templates of a stream query (the input is one record).
-pub const STREAM_TEMPLATES: &[(&str, &str)] = &[
-    ("Filter by field", r#"select(.level == "error")"#),
+/// Examples of a stream query (the input is one record / one array element).
+#[rustfmt::skip]
+pub const STREAM_EXAMPLES: &[Example] = &[
+    ex("Filter by field", r#"select(.level == "error")"#, "Keep the error records"),
+    ex("Filter and extract", r#"select(.level == "error") | {ts, msg}"#,
+        "Error records, only their time and message"),
+    ex("Field matches a regex", r#"select(.msg | test("timeout"; "i"))"#,
+        "Records whose message mentions timeout, case ignored"),
+    ex("Extract fields", "{id, name}", "A smaller object per record"),
+    ex("Numeric threshold", "select(.duration_ms > 1000)", "Slow requests: over a second"),
+    ex("Has a field", r#"select(has("error"))"#, "Records with an error field (objects only)"),
+    ex("Nested field", ".user.id // empty", "One nested value per record; // empty skips missing ones"),
+    ex("Rewrite a field (export)", ".tags |= map(ascii_downcase)",
+        "With Transformed export…: every tag in lower case"),
+];
+
+/// The short jq guide of the panel's "?" button: (syntax, meaning).
+pub const SYNTAX: &[(&str, &str)] = &[
+    (".", "the input itself"),
     (
-        "Filter and extract",
-        r#"select(.level == "error") | {ts, msg}"#,
+        ".name  .a.b  .[0]  .[2:5]",
+        "a field, a nested field, an element, a slice",
     ),
+    (".[]", "every element (or value) - one output each"),
+    ("f | g", "pipe: g runs on every output of f"),
     (
-        "Field matches a regex",
-        r#"select(.msg | test("timeout"; "i"))"#,
+        "[f]  {a: f, b}",
+        "collect outputs into an array / build an object",
     ),
-    ("Extract fields", "{id, name}"),
+    ("select(cond)", "keep the input only where cond is true"),
+    ("map(f)  keys  length  has(k)", "common builtins"),
+    ("..", "every value at any depth"),
+    ("a // b", "a, or b when a is null / false / empty"),
+    (
+        ".x |= f  .x = v  del(.x)",
+        "update, set, delete (Replace node / mutation)",
+    ),
+    ("test(re; \"i\")", "regex match; \"i\" ignores case"),
 ];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -269,6 +323,8 @@ pub struct QueryUi {
     pub open: bool,
     pub focus: bool,
     pub has_focus: bool,
+    /// The syntax help box is shown (the "?" button).
+    pub help: bool,
     pub scope: Scope,
     pub text: String,
     /// Stream mode: manual prefilter (empty: derived from the filter when possible).
@@ -1182,6 +1238,39 @@ impl QueryUi {
         format!("cut at {}", human_bytes(u64::from(n)))
     }
 
+    /// The "?" box under the filter: the syntax in short and the manual's link.
+    fn syntax_help(&mut self, ui: &mut egui::Ui) {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("jq in short").strong());
+                ui.weak(match self.scope {
+                    Scope::Node => "— the input is the selected node",
+                    Scope::Stream => "— the filter runs once per record",
+                });
+                // Left to right: the panel's button row can be wider than the window, and a
+                // right-aligned link would end up off-screen with it.
+                ui.hyperlink_to("jq manual", crate::actions::JQ_MANUAL)
+                    .on_hover_text(
+                        "The manual of jaq, the jq engine of this app; it marks where jaq \
+                         differs from jq",
+                    );
+                if ui.small_button("Hide").clicked() {
+                    self.help = false;
+                }
+            });
+            egui::Grid::new("jv-jq-syntax")
+                .num_columns(2)
+                .spacing([16.0, 2.0])
+                .show(ui, |ui| {
+                    for (code, what) in SYNTAX {
+                        ui.label(RichText::new(*code).monospace());
+                        ui.weak(*what);
+                        ui.end_row();
+                    }
+                });
+        });
+    }
+
     /// `can_replace`: whether the document may be edited now (else why not); `can_mutate`:
     /// whether the whole file may be changed now; `can_mutate_export`: whether a mutation's
     /// result may be written to a new file now.
@@ -1194,19 +1283,27 @@ impl QueryUi {
         can_mutate_export: Result<(), &str>,
     ) -> PanelAction {
         let mut act = PanelAction::default();
+        // Close first, from the right; the rest wraps onto a second row in a narrow window
+        // instead of running under (and hiding) Close.
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Query (jq)").strong());
-            if ui
-                .add(egui::Button::selectable(
-                    self.scope == Scope::Node,
-                    "Selected node",
-                ))
-                .on_hover_text("Run the filter once, on the selected node (up to 8 MiB)")
-                .clicked()
-            {
-                self.scope = Scope::Node;
-            }
-            if ui
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                if ui.button("Close").on_hover_text("Esc").clicked() {
+                    act.close = true;
+                }
+                let row = egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true);
+                ui.with_layout(row, |ui| {
+                    ui.label(RichText::new("Query (jq)").strong());
+                    if ui
+                        .add(egui::Button::selectable(
+                            self.scope == Scope::Node,
+                            "Selected node",
+                        ))
+                        .on_hover_text("Run the filter once, on the selected node (up to 8 MiB)")
+                        .clicked()
+                    {
+                        self.scope = Scope::Node;
+                    }
+                    if ui
                 .add(egui::Button::selectable(
                     self.scope == Scope::Stream,
                     "Stream",
@@ -1219,134 +1316,161 @@ impl QueryUi {
             {
                 self.scope = Scope::Stream;
             }
-            match target {
-                Ok(t) => {
-                    let text = format!("{} · {}", t.label, human_bytes(t.size));
-                    if t.mode == Mode::Single && t.size > NODE_LIMIT {
-                        ui.colored_label(ui.visuals().warn_fg_color, text)
-                            .on_hover_text(format!(
-                                "Larger than the {} limit of a node query",
-                                human_bytes(NODE_LIMIT)
-                            ));
+                    match target {
+                        Ok(t) => {
+                            let text = format!("{} · {}", t.label, human_bytes(t.size));
+                            if t.mode == Mode::Single && t.size > NODE_LIMIT {
+                                ui.colored_label(ui.visuals().warn_fg_color, text)
+                                    .on_hover_text(format!(
+                                        "Larger than the {} limit of a node query",
+                                        human_bytes(NODE_LIMIT)
+                                    ));
+                            } else {
+                                ui.label(RichText::new(text).monospace());
+                            }
+                        }
+                        Err(e) => {
+                            ui.colored_label(ui.visuals().warn_fg_color, e);
+                        }
+                    }
+                    let examples = ui
+                        .menu_button("Examples", |ui| {
+                            let list = match self.scope {
+                                Scope::Node => EXAMPLES,
+                                Scope::Stream => STREAM_EXAMPLES,
+                            };
+                            ui.weak(match self.scope {
+                                Scope::Node => "Input: the selected node",
+                                Scope::Stream => "Input: one record (or array element)",
+                            });
+                            for e in list {
+                                let b = ui
+                                    .button(format!("{} — {}", e.label, e.what))
+                                    .on_hover_text(RichText::new(e.code).monospace());
+                                if b.clicked() {
+                                    self.text = e.code.to_owned();
+                                    self.focus = true;
+                                    ui.close();
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text(
+                            "Ready-made filters to start from; picking one puts it in the field",
+                        );
+                    crate::a11y::name(&examples, "jq examples");
+                    let help = ui
+                        .add(egui::Button::selectable(self.help, "?"))
+                        .on_hover_text("jq syntax in short, and a link to the manual");
+                    crate::a11y::name(&help, "jq syntax help");
+                    if help.clicked() {
+                        self.help = !self.help;
+                    }
+                    let can_run = target
+                        .as_ref()
+                        .is_ok_and(|t| t.mode.is_stream() || t.size <= NODE_LIMIT)
+                        && !self.text.trim().is_empty();
+                    if self.running() {
+                        if ui
+                            .button("Cancel")
+                            .on_hover_text("Stops the worker at once")
+                            .clicked()
+                        {
+                            self.cancel();
+                        }
                     } else {
-                        ui.label(RichText::new(text).monospace());
-                    }
-                }
-                Err(e) => {
-                    ui.colored_label(ui.visuals().warn_fg_color, e);
-                }
-            }
-            ui.menu_button("Templates", |ui| {
-                let list = match self.scope {
-                    Scope::Node => TEMPLATES,
-                    Scope::Stream => STREAM_TEMPLATES,
-                };
-                for (label, code) in list {
-                    if ui.button(*label).on_hover_text(*code).clicked() {
-                        self.text = (*code).to_owned();
-                        self.focus = true;
-                        ui.close();
-                    }
-                }
-            });
-            let can_run = target
-                .as_ref()
-                .is_ok_and(|t| t.mode.is_stream() || t.size <= NODE_LIMIT)
-                && !self.text.trim().is_empty();
-            if self.running() {
-                if ui
-                    .button("Cancel")
-                    .on_hover_text("Stops the worker at once")
-                    .clicked()
-                {
-                    self.cancel();
-                }
-            } else {
-                if ui
-                    .add_enabled(can_run, egui::Button::new("Run"))
-                    .on_hover_text("Ctrl+Enter")
-                    .clicked()
-                {
-                    act.run = true;
-                }
-                let mode = target.as_ref().map_or(Mode::Single, |t| t.mode);
-                let (label, hover) = match mode {
-                    // A query target is never a whole-document mutation (F4-4 starts those).
-                    Mode::Single | Mode::Document => (
-                        "Export…",
-                        "Run and write every output to a file, one per line (JSON Lines) — \
+                        if ui
+                            .add_enabled(can_run, egui::Button::new("Run"))
+                            .on_hover_text("Ctrl+Enter")
+                            .clicked()
+                        {
+                            act.run = true;
+                        }
+                        let mode = target.as_ref().map_or(Mode::Single, |t| t.mode);
+                        let (label, hover) = match mode {
+                            // A query target is never a whole-document mutation (F4-4 starts those).
+                            Mode::Single | Mode::Document => (
+                                "Export…",
+                                "Run and write every output to a file, one per line (JSON Lines) — \
                          no 10,000 limit",
-                    ),
-                    Mode::Lines => (
-                        "Transformed export…",
-                        "Run and write the outputs of every record to a file, one per line \
+                            ),
+                            Mode::Lines => (
+                                "Transformed export…",
+                                "Run and write the outputs of every record to a file, one per line \
                          (JSON Lines): a record without output is left out, one with N outputs \
                          gives N lines",
-                    ),
-                    Mode::Elements => (
-                        "Transformed export…",
-                        "Run and write the outputs of every element as one JSON array, in \
+                            ),
+                            Mode::Elements => (
+                                "Transformed export…",
+                                "Run and write the outputs of every element as one JSON array, in \
                          order and in the array's own layout (a .jsonl / .ndjson name gives \
                          JSON Lines)",
-                    ),
-                };
-                if ui
-                    .add_enabled(can_run, egui::Button::new(label))
-                    .on_hover_text(hover)
-                    .clicked()
-                {
-                    act.export = true;
-                }
-                if self.scope == Scope::Node {
-                    let blocker = match &can_replace {
-                        Err(e) => Some((*e).to_owned()),
-                        Ok(()) if !can_run => {
-                            Some("Select a node up to 8 MiB and enter a filter".to_owned())
+                            ),
+                        };
+                        if ui
+                            .add_enabled(can_run, egui::Button::new(label))
+                            .on_hover_text(hover)
+                            .clicked()
+                        {
+                            act.export = true;
                         }
-                        Ok(()) => None,
-                    };
-                    let resp = ui
+                        if self.scope == Scope::Node {
+                            let blocker = match &can_replace {
+                                Err(e) => Some((*e).to_owned()),
+                                Ok(()) if !can_run => {
+                                    Some("Select a node up to 8 MiB and enter a filter".to_owned())
+                                }
+                                Ok(()) => None,
+                            };
+                            let resp = ui
                         .add_enabled(blocker.is_none(), egui::Button::new("Replace node…"))
                         .on_hover_text(
                             "Run and replace the selected node with the filter's single output, \
                              in the document's layout — after a preview; Ctrl+Z undoes it",
                         );
-                    let resp = match &blocker {
-                        Some(b) => resp.on_disabled_hover_text(b.as_str()),
-                        None => resp,
-                    };
-                    if resp.clicked() {
-                        act.replace = true;
-                    }
-                }
-                let blocker = match &can_mutate {
-                    Err(e) => Some((*e).to_owned()),
-                    Ok(()) if self.text.trim().is_empty() => Some("Enter a filter".to_owned()),
-                    Ok(()) => None,
-                };
-                let resp = ui
-                    .add_enabled(blocker.is_none(), egui::Button::new("Whole-file mutation…"))
-                    .on_hover_text(
-                        "Run the filter on the whole file and change the document with its \
+                            let resp = match &blocker {
+                                Some(b) => resp.on_disabled_hover_text(b.as_str()),
+                                None => resp,
+                            };
+                            if resp.clicked() {
+                                act.replace = true;
+                            }
+                        }
+                        let blocker = match &can_mutate {
+                            Err(e) => Some((*e).to_owned()),
+                            Ok(()) if self.text.trim().is_empty() => {
+                                Some("Enter a filter".to_owned())
+                            }
+                            Ok(()) => None,
+                        };
+                        let resp = ui
+                            .add_enabled(
+                                blocker.is_none(),
+                                egui::Button::new("Whole-file mutation…"),
+                            )
+                            .on_hover_text(
+                                "Run the filter on the whole file and change the document with its \
                          result — after a preview of the edits; one Ctrl+Z undoes them. \
                          Element-wise shapes (.users[] |= f, (.users[] | select(.id == 5)).x \
                          = v, del(.users[] | select(…))) run on every thread with a prefilter; \
                          anything else (.meta.x = 1, del(.users[5]), setpath, walk) on the \
                          general engine, one thread.",
-                    );
-                let resp = match &blocker {
-                    Some(b) => resp.on_disabled_hover_text(b.as_str()),
-                    None => resp,
-                };
-                if resp.clicked() {
-                    act.mutate = true;
-                }
-                let blocker = match &can_mutate_export {
-                    Err(e) => Some((*e).to_owned()),
-                    Ok(()) if self.text.trim().is_empty() => Some("Enter a filter".to_owned()),
-                    Ok(()) => None,
-                };
-                let resp = ui
+                            );
+                        let resp = match &blocker {
+                            Some(b) => resp.on_disabled_hover_text(b.as_str()),
+                            None => resp,
+                        };
+                        if resp.clicked() {
+                            act.mutate = true;
+                        }
+                        let blocker = match &can_mutate_export {
+                            Err(e) => Some((*e).to_owned()),
+                            Ok(()) if self.text.trim().is_empty() => {
+                                Some("Enter a filter".to_owned())
+                            }
+                            Ok(()) => None,
+                        };
+                        let resp = ui
                     .add_enabled(
                         blocker.is_none(),
                         egui::Button::new("Transformed export (whole file)…"),
@@ -1358,18 +1482,15 @@ impl QueryUi {
                          shapes (.users[] |= f, del(.users[] | select(…)), …) and any filter on \
                          NDJSON.",
                     );
-                let resp = match &blocker {
-                    Some(b) => resp.on_disabled_hover_text(b.as_str()),
-                    None => resp,
-                };
-                if resp.clicked() {
-                    act.mutate_export = true;
-                }
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Close").on_hover_text("Esc").clicked() {
-                    act.close = true;
-                }
+                        let resp = match &blocker {
+                            Some(b) => resp.on_disabled_hover_text(b.as_str()),
+                            None => resp,
+                        };
+                        if resp.clicked() {
+                            act.mutate_export = true;
+                        }
+                    }
+                });
             });
         });
         let editor = ui.add(
@@ -1411,6 +1532,9 @@ impl QueryUi {
                 crate::a11y::name(&field, "Prefilter");
                 focused |= field.has_focus();
             });
+        }
+        if self.help {
+            self.syntax_help(ui);
         }
         self.has_focus = focused;
         if self.has_focus {
@@ -1785,5 +1909,56 @@ mod clip_tests {
         let c = clip_message(&long);
         assert_eq!(c.chars().count(), 401);
         assert!(c.ends_with('…'));
+    }
+}
+
+#[cfg(test)]
+mod example_tests {
+    use super::{EXAMPLES, Example, STREAM_EXAMPLES};
+    use jv_core::jq::engine::{Program, RunEnd};
+    use jv_core::jq::val;
+
+    const ARRAY: &str = r#"[
+        {"id": 1, "name": "admin", "status": "error", "price": 120, "created": "2026-01-02",
+         "password": "x", "active": false, "meta": {"id": 7}},
+        {"id": 2, "name": "bob", "status": "ok", "price": 80, "created": "2026-01-01",
+         "password": "y", "active": true}
+    ]"#;
+    const OBJECT: &str = r#"{"a": null, "b": 1, "c": null}"#;
+    const RECORD: &str = r#"{"id": 3, "name": "c", "level": "error", "ts": 1, "msg": "Timeout",
+        "duration_ms": 1500, "error": "x", "user": {"id": 9}, "tags": ["A", "b"]}"#;
+
+    fn outputs(e: &Example, input: &str) -> usize {
+        let p = Program::compile(e.code)
+            .unwrap_or_else(|err| panic!("{}: `{}` does not compile: {err}", e.label, e.code));
+        let mut n = 0;
+        let end = p.run(val::parse(input.as_bytes(), 64).unwrap(), |_| {
+            n += 1;
+            true
+        });
+        assert!(
+            matches!(end, RunEnd::Finished),
+            "{}: `{}` failed on its sample",
+            e.label,
+            e.code
+        );
+        n
+    }
+
+    /// Every example compiles in the app's engine (jaq) and gives output on a typical input:
+    /// a menu entry that errors would teach the wrong thing.
+    #[test]
+    fn every_example_runs() {
+        for e in EXAMPLES {
+            let input = if e.code.starts_with("to_entries") {
+                OBJECT
+            } else {
+                ARRAY
+            };
+            assert!(outputs(e, input) > 0, "{}: no output", e.label);
+        }
+        for e in STREAM_EXAMPLES {
+            assert!(outputs(e, RECORD) > 0, "{}: no output", e.label);
+        }
     }
 }

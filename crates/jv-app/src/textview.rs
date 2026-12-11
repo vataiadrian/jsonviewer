@@ -276,7 +276,21 @@ fn closer(kind: Kind) -> &'static str {
     if kind == Kind::Object { "}" } else { "]" }
 }
 
+/// A context-menu label with the command's shortcut from the action table: "Copy (Ctrl+C)".
+fn menu_label(name: &str, cmd: crate::actions::Cmd) -> String {
+    match crate::actions::shortcut(cmd) {
+        Some(k) => format!("{name} ({k})"),
+        None => name.to_owned(),
+    }
+}
+
 impl TextState {
+    /// Opens the "Go to line" field (Ctrl+G, or the command palette).
+    pub fn open_goto(&mut self) {
+        self.goto = Some(String::new());
+        self.goto_focus = true;
+    }
+
     /// Rebuilds the fold map if the document, the layout or the folds changed.
     fn refresh_folds(&mut self, doc: &D<'_>, version: u64, l: Layout) {
         let key = (version, self.fold_gen, l);
@@ -757,8 +771,7 @@ impl Ctx<'_, '_> {
             }
         }
         if goto {
-            self.st.goto = Some(String::new());
-            self.st.goto_focus = true;
+            self.st.open_goto();
         }
         let total = self.total();
         let last = total.saturating_sub(1);
@@ -1659,7 +1672,11 @@ fn show(
     cx.st.status = Some(cx.status(&vis));
 
     resp.context_menu(|ui| {
-        if cx.st.selection().is_some() && ui.button("Copy (Ctrl+C)").clicked() {
+        if cx.st.selection().is_some()
+            && ui
+                .button(menu_label("Copy", crate::actions::Cmd::CopyValue))
+                .clicked()
+        {
             actions.push(TreeAction::CopyText);
             ui.close();
         }
@@ -1703,9 +1720,11 @@ fn show(
             }
         }
         ui.separator();
-        if ui.button("Go to line… (Ctrl+G)").clicked() {
-            cx.st.goto = Some(String::new());
-            cx.st.goto_focus = true;
+        if ui
+            .button(menu_label("Go to line…", crate::actions::Cmd::GoToLine))
+            .clicked()
+        {
+            cx.st.open_goto();
             ui.close();
         }
         if ui.button("Unfold all").clicked() {
