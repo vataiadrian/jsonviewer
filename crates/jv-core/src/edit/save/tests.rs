@@ -749,6 +749,8 @@ fn big_file_every_route() {
             f.write_all(&block).unwrap();
             n += block.len() as u64;
         }
+        // Flushed before timing: the first fsync of the save must not pay for the base.
+        f.into_inner().unwrap().sync_all().unwrap();
     };
     // Edits: near the end (tail rewrite), and both shift directions.
     let pieces = |base_len: u64| {

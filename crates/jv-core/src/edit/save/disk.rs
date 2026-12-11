@@ -234,8 +234,9 @@ impl Disk for Real {
         if let Some(b) = cluster.filter(|&b| b > 0) {
             use super::super::reflink::{BlockClone, Cloner};
             let whole = len / b * b;
-            if whole > 0 {
-                BlockClone.clone_range(src, dst, 0, 0, whole)?;
+            // A volume that refuses the clone (a sparse source on ReFS, a probe that lied)
+            // still gets a byte copy.
+            if whole > 0 && BlockClone.clone_range(src, dst, 0, 0, whole).is_ok() {
                 done = whole;
             }
         }
