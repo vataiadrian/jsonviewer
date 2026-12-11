@@ -127,6 +127,8 @@ pub struct EditState {
     /// read-only file system): editing is refused up front instead of at the commit. Checked at
     /// open and again whenever editor mode is switched on.
     pub read_only: bool,
+    /// A save of this document runs: it is read-only until the save ends.
+    pub saving: bool,
     /// The user chose to load a sidecar whose base file differs in its mtime only and cannot be
     /// verified further ([`SidecarConflict::unverified`]). Consumed by the next load.
     trust_date: bool,
@@ -861,6 +863,9 @@ impl OpenDoc {
         }
         if self.content != jv_core::source::Content::Text {
             return Some("not a text file");
+        }
+        if self.edit.saving {
+            return Some("saving — wait for it to finish");
         }
         if self.edit.read_only {
             return Some(

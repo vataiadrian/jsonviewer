@@ -1405,33 +1405,71 @@ impl App {
         self.watch.unwatch();
         self.dialog = None;
         self.formatted_hint = false;
-        let path = input.path.clone();
+        // The document stays on screen, read-only, until the engine asks for the file.
         if let Some(d) = &mut self.doc {
+            d.edit.saving = true;
+        }
+        match SaveJob::spawn(input, plan, after, snap, sidecar, self.ctx.clone()) {
+            Ok(j) => self.save = Some(j),
+            Err(e) => {
+                if let Some(d) = &mut self.doc {
+                    d.edit.saving = false;
+                }
+                self.save_error = Some(e);
+            }
+        }
+    }
+
+    /// The save is about to write the file: close the document (keeping its edit history and
+    /// the view) and let the engine go on.
+    fn hand_over_for_save(&mut self) {
+        let Some(job) = self.save.as_mut() else {
+            return;
+        };
+        if !job.wants_file() {
+            return;
+        }
+        if let Some(d) = &mut self.doc {
+            job.snap = Some(d.snapshot());
             self.save_history = Some(std::mem::replace(
                 &mut d.src.map,
                 jv_core::edit::EditMap::new(0),
             ));
         }
         self.doc = None;
-        match SaveJob::spawn(input, plan, after, snap, sidecar, self.ctx.clone()) {
-            Ok(j) => self.save = Some(j),
-            Err(e) => {
-                self.save_history = None;
-                self.quiet_reopen = true;
-                self.open_with(path, None);
-                self.save_error = Some(e);
-            }
-        }
+        job.hand_over();
     }
 
     /// A finished save: reopen the file (view kept), then run what waited for it.
     fn poll_save(&mut self) {
+        self.hand_over_for_save();
         let Some(r) = self.save.as_ref().and_then(SaveJob::try_take) else {
             return;
         };
         let Some(job) = self.save.take() else { return };
         let secs = job.started.elapsed().as_secs_f64();
         let name = job.name();
+        if !job.handed_over {
+            // The engine never touched the file (nothing to write, cancelled, or it failed
+            // early): the document is still open with its history.
+            if let Some(d) = &mut self.doc {
+                d.edit.saving = false;
+                if r.is_ok() {
+                    d.src.map.mark_saved();
+                }
+            }
+            match r {
+                Ok(_) => {
+                    self.flash(format!("Saved {name} (nothing to write)"));
+                    self.perform(job.after);
+                }
+                Err(e) => match crate::save_ui::describe_error(&e) {
+                    None => self.flash("Save cancelled — the file on disk is unchanged"),
+                    Some(m) => self.save_error = Some(m),
+                },
+            }
+            return;
+        }
         self.quiet_reopen = true;
         match r {
             Ok(out) => {

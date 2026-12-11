@@ -35,8 +35,10 @@ pub enum Choice {
     Cancel,
 }
 
-/// A save running on a background thread. The document is closed meanwhile (its mapping and
-/// lock would stand in the engine's way); it is reopened when the save ends.
+/// A save running on a background thread. The document stays open, read-only, while the save
+/// prepares; when the engine is about to write the file it asks for it ([`Self::wants_file`]),
+/// the app closes the document (its mapping and lock would stand in the way) and hands it over
+/// ([`Self::hand_over`]). The file is reopened when the save ends.
 pub struct SaveJob {
     pub path: PathBuf,
     pub total: u64,
@@ -51,6 +53,10 @@ pub struct SaveJob {
     pub snap: Option<Snapshot>,
     /// The crash-recovery sidecar: deleted once the file holds the changes.
     pub sidecar: Option<PathBuf>,
+    want_rx: std::sync::mpsc::Receiver<()>,
+    ack_tx: std::sync::mpsc::Sender<()>,
+    /// The document was closed for the engine.
+    pub handed_over: bool,
 }
 
 impl SaveJob {
@@ -72,7 +78,9 @@ impl SaveJob {
             snap,
             sidecar,
             ctx,
-            move |progress, cancel| engine::execute(&input, &plan, progress, cancel),
+            move |progress, cancel, release| {
+                engine::execute_with_release(&input, &plan, progress, cancel, release)
+            },
         )
     }
 
@@ -85,7 +93,7 @@ impl SaveJob {
         snap: Option<Snapshot>,
         sidecar: Option<PathBuf>,
         ctx: egui::Context,
-        work: impl FnOnce(&dyn Fn(Progress), &AtomicBool) -> Result<SaveOutcome, SaveError>
+        work: impl FnOnce(&dyn Fn(Progress), &AtomicBool, &dyn Fn()) -> Result<SaveOutcome, SaveError>
         + Send
         + 'static,
     ) -> Result<Self, String> {
@@ -93,6 +101,9 @@ impl SaveJob {
         let cancellable = Arc::new(AtomicBool::new(true));
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
+        let (want_tx, want_rx) = std::sync::mpsc::channel::<()>();
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel::<()>();
+        let ctx2 = ctx.clone();
         let (done2, cancellable2, cancel2) = (
             Arc::clone(&done),
             Arc::clone(&cancellable),
@@ -113,8 +124,16 @@ impl SaveJob {
                         ctx.request_repaint();
                     }
                 };
+                // Asks the UI thread for the file and waits until it has let go of it. If the
+                // app is gone, there is nobody left holding the file either.
+                let release = || {
+                    if want_tx.send(()).is_ok() {
+                        ctx2.request_repaint();
+                        let _ = ack_rx.recv();
+                    }
+                };
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    work(&progress, &cancel2)
+                    work(&progress, &cancel2, &release)
                 }));
                 let r = r.unwrap_or_else(|_| {
                     Err(SaveError::Io {
@@ -137,7 +156,21 @@ impl SaveJob {
             after,
             snap,
             sidecar,
+            want_rx,
+            ack_tx,
+            handed_over: false,
         })
+    }
+
+    /// The engine waits for the document to be closed.
+    pub fn wants_file(&self) -> bool {
+        !self.handed_over && self.want_rx.try_recv().is_ok()
+    }
+
+    /// The document is closed: the engine may go on.
+    pub fn hand_over(&mut self) {
+        self.handed_over = true;
+        let _ = self.ack_tx.send(());
     }
 
     /// The result, once the thread is done.

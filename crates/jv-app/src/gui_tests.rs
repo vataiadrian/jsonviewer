@@ -1392,7 +1392,7 @@ fn the_save_progress_offers_cancel_only_while_the_engine_allows_it() {
         None,
         None,
         ctx,
-        move |progress, cancel| {
+        move |progress, cancel, _release| {
             for p in rx {
                 progress(p);
             }
@@ -1409,7 +1409,11 @@ fn the_save_progress_offers_cancel_only_while_the_engine_allows_it() {
         },
     )
     .unwrap();
-    h.state_mut().doc = None;
+    // As `run_save` leaves it: the document open and read-only (this test engine never asks
+    // for the file).
+    if let Some(d) = h.state_mut().doc.as_mut() {
+        d.edit.saving = true;
+    }
     h.state_mut().save = Some(job);
     let at = |a: &App, n: u64| {
         a.save
@@ -1495,4 +1499,54 @@ fn a_save_that_drops_the_undo_history_asks_first() {
     h.get_by_label("Save anyway").click();
     settle(&mut h, "saved", saved);
     assert_eq!(std::fs::read_to_string(&f).unwrap(), r#"{"a": 5, "b": 2}"#);
+}
+
+/// While a save prepares, the document stays on screen (read-only); it closes only when the
+/// engine asks for the file, and opens again afterwards.
+#[test]
+fn the_document_stays_visible_until_the_save_needs_the_file() {
+    use crate::save_ui::engine::{SaveOutcome, SaveRoute};
+    let f = fixture("visible.json", r#"{"a": 1}"#);
+    let mut h = harness(Some(f.clone()));
+    settle(&mut h, "index finished", indexed);
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let ctx = h.ctx.clone();
+    let job = SaveJob::spawn_with(
+        f.clone(),
+        8,
+        After::Nothing,
+        None,
+        None,
+        ctx,
+        move |_progress, _cancel, release| {
+            let _ = go_rx.recv();
+            release();
+            Ok(SaveOutcome {
+                new_len: 8,
+                route: SaveRoute::InPlace,
+                undo_stash: None,
+                undo_error: None,
+            })
+        },
+    )
+    .unwrap();
+    if let Some(d) = h.state_mut().doc.as_mut() {
+        d.edit.saving = true;
+    }
+    h.state_mut().save = Some(job);
+    h.run_steps(3);
+    assert!(
+        h.state().doc.is_some(),
+        "still visible while the save prepares"
+    );
+    assert!(h.state().edit_refusal().is_some(), "read-only meanwhile");
+    go_tx.send(()).unwrap();
+    settle(&mut h, "reopened after the save", |a| {
+        a.save.is_none() && a.doc.as_ref().is_some_and(|d| !d.edit.saving)
+    });
+    assert!(
+        status(h.state()).starts_with("Saved"),
+        "{}",
+        status(h.state())
+    );
 }
