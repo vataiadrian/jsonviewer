@@ -1031,6 +1031,10 @@ pub struct SidecarWriter {
     header: Option<(Header, usize)>,
     /// Records in the journal (goes into the header after each logged record).
     count: u64,
+    /// Created and never made durable yet: nothing of it survives a power loss, so ordering
+    /// flushes are pointless; the first durability point flushes the file and its directory
+    /// entry. Keeps the first keystroke free of fsyncs.
+    fresh: std::cell::Cell<bool>,
 }
 
 impl SidecarWriter {
@@ -1062,8 +1066,6 @@ impl SidecarWriter {
         };
         file.write_all(&header.encode(VERSION_PLAIN))?;
         file.write_all(&[0u8; SLOT])?;
-        file.sync_all()?;
-        sync_dir(path);
         Ok(Self {
             file,
             path: path.to_path_buf(),
@@ -1071,6 +1073,7 @@ impl SidecarWriter {
             version: VERSION_PLAIN,
             header: Some((header, 0)),
             count: 0,
+            fresh: std::cell::Cell::new(true),
         })
     }
 
@@ -1089,6 +1092,7 @@ impl SidecarWriter {
             version,
             header: current.map(|(h, _, slot)| (h, slot)),
             count,
+            fresh: std::cell::Cell::new(false),
         };
         // A cut tail (or an older sidecar without a count): the header states what is left.
         if w.header
@@ -1247,7 +1251,7 @@ impl SidecarWriter {
         w.intent(i);
         self.put(K_INTENT, &w.0)?;
         self.mark()?;
-        self.file.sync_data()?;
+        self.durable()?;
         Ok(at)
     }
 
@@ -1257,7 +1261,7 @@ impl SidecarWriter {
         w.shift(s);
         self.put(K_SHIFT, &w.0)?;
         self.mark()?;
-        self.file.sync_data()
+        self.durable()
     }
 
     /// One tail-shift step + flush (BEFORE writing the .json).
@@ -1266,14 +1270,14 @@ impl SidecarWriter {
         w.step(s);
         self.put(K_STEP, &w.0)?;
         self.mark()?;
-        self.file.sync_data()
+        self.durable()
     }
 
     /// Commit point of the reflink swap + flush (E3): from here on `.jvnew` is the document.
     pub fn log_replace(&mut self, new_len: u64) -> io::Result<()> {
         self.put(K_REPLACE, &new_len.to_le_bytes())?;
         self.mark()?;
-        self.file.sync_data()
+        self.durable()
     }
 
     /// Truncate the journal (removes a withdrawn intent).
@@ -1282,7 +1286,7 @@ impl SidecarWriter {
         self.count = count_records(&mut self.file, end)?;
         self.file.seek(SeekFrom::Start(end))?;
         self.mark()?;
-        self.file.sync_data()
+        self.durable()
     }
 
     /// New header into the OTHER slot (the old one stays intact until the new one is durable).
@@ -1306,7 +1310,10 @@ impl SidecarWriter {
         };
         self.file.seek(SeekFrom::Start((slot * SLOT) as u64))?;
         self.file.write_all(&header.encode(self.version))?;
-        self.file.sync_data()?;
+        // Ordering point: the old slot stays valid until this one is on disk.
+        if !self.fresh.get() {
+            self.file.sync_data()?;
+        }
         self.file.seek(SeekFrom::Start(end))?;
         self.header = Some((header, slot));
         Ok(())
@@ -1344,7 +1351,20 @@ impl SidecarWriter {
 
     /// Durability point (`FlushFileBuffers` / `fsync`).
     pub fn sync(&self) -> io::Result<()> {
-        self.file.sync_data()
+        self.durable()
+    }
+
+    /// Everything written so far survives a power loss; the first time also the file's
+    /// metadata and directory entry.
+    fn durable(&self) -> io::Result<()> {
+        if self.fresh.get() {
+            self.file.sync_all()?;
+            sync_dir(&self.path);
+            self.fresh.set(false);
+            Ok(())
+        } else {
+            self.file.sync_data()
+        }
     }
 
     /// Delete the sidecar (all edits undone / discarded).

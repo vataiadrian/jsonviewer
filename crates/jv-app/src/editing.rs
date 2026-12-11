@@ -88,6 +88,10 @@ pub struct EditState {
     /// The user chose to load a sidecar whose base file differs in its mtime only and cannot be
     /// verified further ([`SidecarConflict::unverified`]). Consumed by the next load.
     trust_date: bool,
+    /// The base file's content CRC, computed on another thread when a session starts (reading
+    /// up to [`sidecar::CONTENT_HASH_MAX`] bytes would stall the first keystroke); written into
+    /// the header when it arrives.
+    content_crc: Option<std::sync::mpsc::Receiver<Option<u32>>>,
 }
 
 /// Summary of an in-place commit (E2).
@@ -158,6 +162,8 @@ impl Lock for GuardLock<'_> {
 
 impl Drop for EditState {
     fn drop(&mut self) {
+        // The content CRC lets a later open accept the file after a mere touch: wait for it.
+        self.take_content_crc(true);
         // On close the journal must be durable (also against power loss).
         if let Some(w) = &self.writer {
             let _ = w.sync();
@@ -167,6 +173,34 @@ impl Drop for EditState {
 
 #[cfg_attr(not(test), allow(dead_code))]
 impl EditState {
+    /// The content CRC computed for a new session ([`OpenDoc::open_session`]), once it is
+    /// ready (`wait`: block until it is): into the sidecar header.
+    fn take_content_crc(&mut self, wait: bool) {
+        let Some(rx) = &self.content_crc else {
+            return;
+        };
+        let crc = if wait {
+            rx.recv().ok().flatten()
+        } else {
+            match rx.try_recv() {
+                Ok(c) => c,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+            }
+        };
+        self.content_crc = None;
+        let (Some(crc), Some(w), Some(h)) = (crc, &mut self.writer, &mut self.header) else {
+            return;
+        };
+        let mut next = h.clone();
+        next.content = Some(crc);
+        next.seq += 1;
+        // Without it only the exact fingerprint matches a later open; not worth an error.
+        if w.update_header(&next).is_ok() {
+            *h = next;
+        }
+    }
+
     pub fn active(&self) -> bool {
         self.writer.is_some()
     }
@@ -396,9 +430,7 @@ impl OpenDoc {
             flags: 0,
             format: self.cfg.format,
             base: fp,
-            content: File::open(&self.path)
-                .ok()
-                .and_then(|f| sidecar::content_crc(&f)),
+            content: None,
             records: None,
         };
         let w = sidecar::create_for(&self.path, &header).map_err(|e| {
@@ -413,6 +445,17 @@ impl OpenDoc {
         self.edit.writer = Some(w);
         self.edit.session = Some(session);
         self.edit.header = Some(header);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = self.path.clone();
+        let spawned = std::thread::Builder::new()
+            .name("jv-content-crc".into())
+            .spawn(move || {
+                let crc = File::open(&path)
+                    .ok()
+                    .and_then(|f| sidecar::content_crc(&f));
+                let _ = tx.send(crc);
+            });
+        self.edit.content_crc = spawned.is_ok().then_some(rx);
         self.acquire_guard();
         Ok(())
     }
@@ -424,6 +467,7 @@ impl OpenDoc {
         }
         self.edit.session = None;
         self.edit.header = None;
+        self.edit.content_crc = None;
         self.edit.guard = None;
         self.edit.guard_error = None;
     }
@@ -455,6 +499,7 @@ impl OpenDoc {
     /// After every edit: apply its row splices (in order), drop the offset-dependent caches,
     /// refresh the root child count.
     fn after_edit(&mut self, rows: &[RowSplice]) {
+        self.edit.take_content_crc(false);
         for r in rows {
             self.apply_rows(r);
         }
