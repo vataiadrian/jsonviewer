@@ -30,10 +30,10 @@ const SCROLLBAR_W: f32 = 12.0;
 const GUTTER_PAD: f32 = 10.0;
 const FOLD_W: f32 = 14.0;
 const BREADCRUMB_H: f32 = 22.0;
-/// Larger selections are not copied at all: all or nothing, like the tree's Copy value (a cut
-/// JSON fragment on the clipboard is a trap). Rendering takes about a microsecond a line on the
-/// UI thread, so the limit keeps a copy around a second at worst.
-pub(crate) const COPY_LIMIT: usize = 16 * 1024 * 1024;
+/// Larger selections are not copied at all: all or nothing, like the tree's Copy value (one
+/// limit for every copy, [`crate::doc::CLIPBOARD_LIMIT`]). Rendering takes about a microsecond
+/// a line on the UI thread, so the limit keeps a copy around a second at worst.
+pub(crate) const COPY_LIMIT: usize = crate::doc::CLIPBOARD_LIMIT as usize;
 
 /// A position in the visible document: line and character column of the rendered text
 /// (indentation included).
@@ -1768,7 +1768,11 @@ fn show(
                 ui.close();
             }
             if ui.button("Copy subtree (JSON)").clicked() {
-                actions.push(TreeAction::CopySubtree(path));
+                actions.push(TreeAction::CopySubtree(path.clone()));
+                ui.close();
+            }
+            if ui.button("Save subtree to file…").clicked() {
+                actions.push(TreeAction::SaveSubtree(path));
                 ui.close();
             }
         }

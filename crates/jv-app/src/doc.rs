@@ -82,8 +82,10 @@ pub struct OpenDoc {
 /// On open, wait at most this long for the first index delta.
 const FIRST_DELTA_WAIT_MS: u64 = 25;
 
-/// When copying above this size, offer saving to a file instead of the clipboard.
-pub const CLIPBOARD_LIMIT: u64 = 64 * 1024 * 1024;
+/// Copies to the clipboard (Copy value, Copy subtree, a text view selection) larger than this
+/// many source bytes are refused whole, with a message: one rule for every path. A cut JSON
+/// fragment on the clipboard is a trap, and rendering a selection runs on the UI thread.
+pub const CLIPBOARD_LIMIT: u64 = 16 * 1024 * 1024;
 
 impl OpenDoc {
     /// `mode`: mmap or pread (platform default: ARCHITECTURE.md §4). `notify`: called by the background indexer after
@@ -506,6 +508,18 @@ impl OpenDoc {
     /// Byte range of the subtree's raw JSON text.
     pub fn subtree_range(&self, info: &ChildInfo) -> (u64, u64) {
         (info.value, self.doc().value_end(info))
+    }
+
+    /// What Copy value / Copy subtree puts on the clipboard; `Err(source bytes)` when the value
+    /// is over [`CLIPBOARD_LIMIT`]. The size is checked first, from the index, before anything
+    /// is read.
+    pub fn clipboard_text(&self, info: &ChildInfo) -> Result<String, u64> {
+        let (a, b) = self.subtree_range(info);
+        let n = b.saturating_sub(a);
+        if n > CLIPBOARD_LIMIT {
+            return Err(n);
+        }
+        self.value_text(info, CLIPBOARD_LIMIT).ok_or(n)
     }
 
     /// Value as text: decoded for strings, raw JSON otherwise. `None` if larger than the limit.

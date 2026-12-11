@@ -70,6 +70,8 @@ pub enum TreeAction {
     CopyPath(Vec<u64>),
     CopyValue(Vec<u64>),
     CopySubtree(Vec<u64>),
+    /// Write the node's JSON to a file the user picks (any size).
+    SaveSubtree(Vec<u64>),
     ExpandAll(Vec<u64>),
     CollapseSubtree(Vec<u64>),
     /// Editor mode (E1): edit value / key.
@@ -360,6 +362,11 @@ impl OpenDoc {
             if ins_after && editing && self.rows.row_count() == 0 {
                 actions.push(TreeAction::InsertInto(Vec::new()));
             }
+            if copy {
+                actions.push(TreeAction::Notice(
+                    "Nothing copied: select a row first".into(),
+                ));
+            }
             return;
         };
         if edit {
@@ -565,6 +572,10 @@ impl OpenDoc {
             }
             if ui.button("Copy subtree (JSON)").clicked() {
                 actions.push(TreeAction::CopySubtree(path.clone()));
+                ui.close();
+            }
+            if ui.button("Save subtree to file…").clicked() {
+                actions.push(TreeAction::SaveSubtree(path.clone()));
                 ui.close();
             }
             ui.separator();
