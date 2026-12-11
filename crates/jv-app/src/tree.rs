@@ -412,6 +412,8 @@ impl OpenDoc {
             Rect::from_min_max(full.min, Pos2::new(full.max.x - SCROLLBAR_W, full.max.y));
         let sb_rect = Rect::from_min_max(Pos2::new(full.max.x - SCROLLBAR_W, full.min.y), full.max);
         let resp = ui.allocate_rect(list_rect, Sense::click());
+        crate::a11y::hold_focus(ui, resp.id, keyboard);
+        let a11y = crate::a11y::node(ui.ctx(), &resp, egui::accesskit::Role::Tree, "JSON tree");
         let sb = ui.interact(
             sb_rect,
             ui.scope_id().with("jv-scrollbar"),
@@ -449,6 +451,8 @@ impl OpenDoc {
         }
 
         let rows = self.visible(self.view.top_row, vis_rows);
+        let mut a11y_ui = a11y.then(|| crate::a11y::children(ui, &resp));
+        let mut active = None;
         let painter = ui.painter_at(list_rect);
         let font = FontId::monospace(13.0);
         let hover_pos = resp.hover_pos();
@@ -476,7 +480,25 @@ impl OpenDoc {
                     pal.dim,
                 );
             }
-            let galley = painter.layout_job(row_job(self, row, pal, &font));
+            let job = row_job(self, row, pal, &font);
+            if let Some(aui) = a11y_ui.as_mut() {
+                let id = resp.id.with(&row.path);
+                let selected = self.view.selected.as_ref() == Some(&row.path);
+                if selected {
+                    active = Some(id);
+                }
+                let label = job.text.clone();
+                crate::a11y::item(aui, id, r.intersect(list_rect), |n| {
+                    n.set_role(egui::accesskit::Role::TreeItem);
+                    n.set_label(label);
+                    n.set_level(row.path.len());
+                    n.set_selected(selected);
+                    if row.info.kind.is_container() {
+                        n.set_expanded(row.expanded);
+                    }
+                });
+            }
+            let galley = painter.layout_job(job);
             // Clip per row — a pile of stacked combining marks (Zalgo) must not bleed into
             // neighboring rows.
             painter.with_clip_rect(r.intersect(list_rect)).galley(
@@ -484,6 +506,9 @@ impl OpenDoc {
                 galley,
                 pal.text,
             );
+        }
+        if a11y {
+            crate::a11y::set_active(ui.ctx(), resp.id, active);
         }
         if rows.is_empty() {
             let msg = if self.indexing() {

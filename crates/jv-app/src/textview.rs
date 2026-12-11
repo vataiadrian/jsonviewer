@@ -1219,6 +1219,7 @@ fn show(
         Rect::from_min_max(body.min, text_rect.max),
         Sense::click_and_drag(),
     );
+    crate::a11y::hold_focus(ui, resp.id, keyboard);
     let sb = ui.interact(
         sb_rect,
         ui.scope_id().with("jv-text-sb"),
@@ -1620,6 +1621,39 @@ fn show(
         }
     });
 
+    if crate::a11y::node(
+        ui.ctx(),
+        &resp,
+        egui::accesskit::Role::MultilineTextInput,
+        "Text view",
+    ) {
+        let line_of = |p: TextPos| {
+            usize::try_from(p.line.checked_sub(cx.st.top)?)
+                .ok()
+                .and_then(|i| vis.get(i))
+                .map(|v| v.full + 1)
+        };
+        let desc = match line_of(cur) {
+            Some(n) => format!("Line {n} of {}", cx.doc.text_line_estimate(cx.l)),
+            None => String::new(),
+        };
+        ui.ctx().accesskit_node_builder(resp.id, |n| {
+            n.set_read_only();
+            n.set_description(desc);
+        });
+        let origin = Pos2::new(x0, text_rect.top() - cx.st.frac);
+        accessible_lines(
+            ui,
+            resp.id,
+            &vis,
+            cx.st.top,
+            cur,
+            cx.st.anchor,
+            origin,
+            &font,
+        );
+    }
+
     if cx.st.goto.is_some() {
         cx.goto_box(ui, text_rect, full_rows);
     }
@@ -1646,6 +1680,57 @@ fn show(
         sbp.rect_filled(thumb, CornerRadius::same(3), c.gamma_multiply(0.6));
     }
     actions
+}
+
+/// The lines on screen as AccessKit text runs, with the caret and the selection, so a screen
+/// reader can read the cursor's line, the selected text and move by character / word / line.
+/// A selection end above or below the screen is clamped to the first or last line on it.
+#[allow(clippy::too_many_arguments)]
+fn accessible_lines(
+    ui: &Ui,
+    id: egui::Id,
+    vis: &[VisLine],
+    top: u64,
+    cursor: TextPos,
+    anchor: Option<TextPos>,
+    origin: Pos2,
+    font: &FontId,
+) {
+    let mut text = String::new();
+    let mut starts = Vec::with_capacity(vis.len() + 1);
+    let mut n = 0;
+    for v in vis {
+        starts.push(n);
+        let t = v.text.text();
+        n += chars(&t) + 1;
+        text.push_str(&t);
+        text.push('\n');
+    }
+    let at = |p: TextPos| -> CCursor {
+        let i = p.line.saturating_sub(top);
+        match usize::try_from(i).ok().and_then(|i| starts.get(i)) {
+            _ if p.line < top => CCursor::new(0),
+            Some(&s) => CCursor::new(s + p.col),
+            None => CCursor::new(n.saturating_sub(1)),
+        }
+    };
+    let range = egui::text_selection::CCursorRange {
+        primary: at(cursor),
+        secondary: at(anchor.unwrap_or(cursor)),
+        h_pos: None,
+    };
+    let mut job = LayoutJob::simple(text, font.clone(), Color32::TRANSPARENT, f32::INFINITY);
+    for s in &mut job.sections {
+        s.format.line_height = Some(ROW_H);
+    }
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    egui::text_selection::accesskit_text::update_accesskit_for_text_widget(
+        ui.ctx(),
+        id,
+        Some(range),
+        egui::emath::TSTransform::from_translation(origin.to_vec2()),
+        &galley,
+    );
 }
 
 /// The minimap (`hovered` given) or the structure strip in the scrollbar (`strip` given).
@@ -1754,6 +1839,10 @@ mod tests {
         l: Layout,
         actions: Vec<TreeAction>,
         editing: bool,
+        /// Draw the tree instead of the text view.
+        tree: bool,
+        /// The last AccessKit update (with `ctx.enable_accesskit()`).
+        ak: Option<egui::accesskit::TreeUpdate>,
     }
 
     impl Harness {
@@ -1764,6 +1853,8 @@ mod tests {
                 l: Layout { inline: true },
                 actions: Vec::new(),
                 editing: false,
+                tree: false,
+                ak: None,
             };
             h.frame(vec![]);
             h.frame(vec![]);
@@ -1777,12 +1868,21 @@ mod tests {
                 ..Default::default()
             };
             let pal = crate::tree::palette(true);
-            let (doc, l, editing) = (&mut self.doc, self.l, self.editing);
+            let (doc, l, editing, tree) = (&mut self.doc, self.l, self.editing, self.tree);
             let mut acts = Vec::new();
             let mut out = self.ctx.run_ui(input, |ui| {
-                acts = doc.show_text(ui, &pal, true, editing, l);
+                acts = if tree {
+                    doc.show_tree(ui, &pal, true, editing)
+                } else {
+                    doc.show_text(ui, &pal, true, editing, l)
+                };
             });
             out.textures_delta.clear();
+            self.ak = out
+                .platform_output
+                .accesskit_update
+                .take()
+                .or(self.ak.take());
             self.actions.extend(acts);
         }
 
@@ -1899,6 +1999,68 @@ mod tests {
             repeat: false,
             modifiers,
         }
+    }
+
+    /// A screen reader sees the text view as a focused read-only text field whose text runs are
+    /// the lines on screen, with the selection; the tree as a focused tree whose active item is
+    /// the selected row.
+    #[test]
+    fn accessibility_tree() {
+        use egui::accesskit::Role;
+        let mut h = Harness::new(SAMPLE, "a11y.json");
+        h.ctx.enable_accesskit();
+        h.frame(vec![]);
+        h.frame(vec![key(Key::A, Modifiers::COMMAND)]);
+        let u = h.ak.take().expect("AccessKit update");
+        let (id, view) = u
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::MultilineTextInput)
+            .expect("text view node");
+        assert_eq!(view.label(), Some("Text view"));
+        assert!(view.is_read_only());
+        assert_eq!(u.focus, *id);
+        assert!(view.description().is_some_and(|d| d.starts_with("Line ")));
+        let runs: Vec<&str> = u
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::TextRun)
+            .filter_map(|(_, n)| n.value())
+            .collect();
+        let first = h.row_text(1);
+        assert!(
+            runs.iter().any(|r| r.trim_end() == first),
+            "{first:?} in {runs:?}"
+        );
+        // Ctrl+A: the selection runs from the first character to past the screen.
+        let sel = view.text_selection().expect("selection");
+        assert_eq!(sel.anchor.character_index, 0);
+        assert_ne!(sel.anchor.node, sel.focus.node);
+
+        h.tree = true;
+        h.frame(vec![]);
+        h.frame(vec![key(Key::ArrowDown, Modifiers::NONE)]);
+        h.frame(vec![]);
+        let u = h.ak.take().expect("AccessKit update");
+        let node = |id| u.nodes.iter().find(|(i, _)| *i == id).map(|(_, n)| n);
+        let (id, tree) = u
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::Tree)
+            .expect("tree node");
+        assert_eq!(u.focus, *id);
+        let items: Vec<_> = tree
+            .children()
+            .iter()
+            .filter_map(|c| node(*c))
+            .flat_map(|n| n.children().iter().filter_map(|c| node(*c)))
+            .filter(|n| n.role() == Role::TreeItem)
+            .collect();
+        assert!(items.len() > 2, "{} items", items.len());
+        let active = node(tree.active_descendant().expect("active row")).unwrap();
+        assert_eq!(active.role(), Role::TreeItem);
+        assert!(active.is_selected() == Some(true));
+        assert!(active.label().is_some_and(|l| !l.is_empty()));
     }
 
     #[test]
