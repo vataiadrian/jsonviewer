@@ -182,6 +182,17 @@ pub struct Header {
 /// Files up to this size get a whole-content CRC in the header (read once, at the first edit).
 pub const CONTENT_HASH_MAX: u64 = 512 << 20;
 
+/// The format version of a sidecar this build cannot read: `Some(v)` when `head` (its first
+/// bytes) starts like a sidecar but carries a version outside the supported range, so the
+/// message can say "older" or "newer" instead of "corrupt".
+pub fn foreign_version(head: &[u8]) -> Option<u16> {
+    if head.get(..8)? != MAGIC {
+        return None;
+    }
+    let v = u16::from_le_bytes(head.get(8..10)?.try_into().ok()?);
+    (!(VERSION_PLAIN..=VERSION).contains(&v)).then_some(v)
+}
+
 /// CRC32 of the whole file, if it is at most [`CONTENT_HASH_MAX`] bytes.
 pub fn content_crc(f: &File) -> Option<u32> {
     let len = f.metadata().ok()?.len();

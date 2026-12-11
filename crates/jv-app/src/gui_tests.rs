@@ -994,7 +994,7 @@ fn a_search_hit_is_selected_in_its_line() {
     // Every value on its own line.
     h.get_by_label("Short arrays on one line").click();
     h.run_steps(3);
-    let mut next = |h: &mut Harness<'_, App>| {
+    let next = |h: &mut Harness<'_, App>| {
         h.get_by_label("Next >").click();
         h.run_steps(4);
         text_selection(h)

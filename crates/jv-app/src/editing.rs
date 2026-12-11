@@ -886,7 +886,22 @@ fn no_header(path: &Path) -> String {
             sidecar::HEADER_LEN,
             if len == 1 { "is" } else { "are" },
         ),
-        _ => "the sidecar header is corrupt or in an unknown format".into(),
+        _ => {
+            let mut head = [0u8; 16];
+            let read = std::fs::File::open(path)
+                .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head));
+            match read.ok().and_then(|()| sidecar::foreign_version(&head)) {
+                Some(v) if v < sidecar::VERSION => format!(
+                    "the sidecar was written by an older build of the app (format v{v}), which \
+                     this version cannot read; its modifications cannot be applied"
+                ),
+                Some(v) => format!(
+                    "the sidecar was written by a newer version of the app (format v{v}); open \
+                     the file with that version to keep its modifications"
+                ),
+                None => "the sidecar header is corrupt or in an unknown format".into(),
+            }
+        }
     }
 }
 
@@ -2247,6 +2262,34 @@ mod e2_tests {
         drop(d);
         let e = export_cli(&p, std::ffi::OsStr::new("-")).unwrap_err();
         assert!(e.contains("corrupt"), "{e}");
+        let _ = std::fs::remove_file(&side);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// Pre-v0.4.0 retest: a sidecar from a build before v0.1.0 (format v1) was reported as
+    /// corrupt. It is named as an older format now (and a newer one as newer), still kept.
+    #[test]
+    fn a_sidecar_in_another_format_version_says_so() {
+        let (p, side) = pending_edit("oldfmt.json");
+        let bytes = std::fs::read(&side).unwrap();
+        for (v, word) in [(1u16, "older build"), (99, "newer version")] {
+            let mut b = bytes.clone();
+            // Both header slots: the version right after the magic.
+            for slot in [0, sidecar::HEADER_LEN as usize] {
+                b[slot + 8..slot + 10].copy_from_slice(&v.to_le_bytes());
+            }
+            std::fs::write(&side, &b).unwrap();
+            let d = open(&p, Mode::Pread);
+            let c = d.edit.conflict.clone().expect("conflict");
+            assert!(
+                c.reason.contains(word) && c.reason.contains(&format!("format v{v}")),
+                "{v}: {}",
+                c.reason
+            );
+            drop(d);
+            assert_eq!(std::fs::read(&side).unwrap(), b, "kept untouched");
+        }
+        let _ = std::fs::remove_file(bak_of(&side));
         let _ = std::fs::remove_file(&side);
         let _ = std::fs::remove_file(&p);
     }
