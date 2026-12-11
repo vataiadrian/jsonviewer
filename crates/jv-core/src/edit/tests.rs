@@ -2522,3 +2522,34 @@ fn text_edits_replay(background: bool) {
     assert_eq!(fresh.redo().map(|t| t.seq), map.redo().map(|t| t.seq));
     assert_eq!(fresh.pieces.pieces(), map.pieces.pieces());
 }
+
+/// A text insert bigger than one record (a huge paste) is split over several and replays whole;
+/// a journal cut inside the split drops the whole insert, never half of it.
+#[test]
+fn a_huge_text_insert_survives_the_sidecar() {
+    let base = br#"{"a": [1, 2, 3]}"#;
+    let path = tmp("text-huge.json", base);
+    let side = path.with_extension("jvedit");
+    let mut w = SidecarWriter::create(&side, &header_for(&path, Format::Json)).unwrap();
+    let mut map = EditMap::new(base.len());
+    let small = map.splice_text(1, 0, b" ", Group::New).unwrap();
+    w.log_text(&map.add, 1, 0, small.inserted, Group::New)
+        .unwrap();
+    let big: Vec<u8> = (0..70u32 << 20).map(|i| b'a' + (i % 26) as u8).collect();
+    let ch = map.splice_text(7, 0, &big, Group::New).unwrap();
+    w.log_text(&map.add, 7, 0, ch.inserted, Group::New).unwrap();
+    drop(w);
+    let l = sidecar::read(&side).unwrap().unwrap();
+    assert_eq!(l.records.len(), 4, "one small, two parts and the rest");
+    let mut fresh = EditMap::new(base.len());
+    assert_eq!(sidecar::replay(&mut fresh, &l.records), (4, None));
+    assert_eq!(fresh.pieces.pieces(), map.pieces.pieces());
+    assert_eq!(fresh.add, map.add);
+    // Cut after the first part: only the small edit replays.
+    let mut cut = EditMap::new(base.len());
+    let (n, err) = sidecar::replay(&mut cut, &l.records[..2]);
+    assert_eq!(n, 1);
+    assert!(err.is_some());
+    let _ = std::fs::remove_file(&side);
+    let _ = std::fs::remove_file(&path);
+}

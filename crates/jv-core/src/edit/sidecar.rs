@@ -22,7 +22,9 @@ pub const MAGIC: [u8; 8] = *b"JVEDIT\0\x1A";
 /// index, which would not survive the reindex after an in-place write. 3: may contain `K_BATCH`
 /// records. A sidecar is written as version 2 until its first batch, so a journal without
 /// batches stays readable by older builds; both versions are read.
-pub const VERSION: u16 = 4;
+pub const VERSION: u16 = 5;
+/// The first version with text edits (`K_TEXT`).
+const VERSION_TEXT: u16 = 4;
 /// The first version with batches.
 const VERSION_BATCH: u16 = 3;
 const VERSION_PLAIN: u16 = 2;
@@ -46,6 +48,9 @@ const K_SNAPSHOT: u8 = 5;
 const K_BATCH: u8 = 6;
 /// A text edit, replayed through `EditMap::splice_text` (version 4).
 const K_TEXT: u8 = 7;
+/// The leading bytes of a text edit too big for one record; the `K_TEXT` that follows carries
+/// the rest (version 5).
+const K_TEXT_PART: u8 = 8;
 const K_INTENT: u8 = 10;
 const K_SHIFT: u8 = 20;
 const K_STEP: u8 = 21;
@@ -879,6 +884,12 @@ pub enum Record {
         bytes: Vec<u8>,
         group: Group,
     },
+    /// Leading bytes of the next `Text` (`off`: where they go in the add buffer): an insert
+    /// too big for one record is split over several.
+    TextPart {
+        off: u64,
+        bytes: Vec<u8>,
+    },
     Undo(u64),
     Redo(u64),
     /// Pending state that remained after a commit (E2).
@@ -915,7 +926,9 @@ impl Record {
     /// The add-buffer bytes the record appends (`K_ADD`, `K_TEXT`).
     pub fn add_bytes(&self) -> Option<&[u8]> {
         match self {
-            Self::Add { bytes, .. } | Self::Text { bytes, .. } => Some(bytes),
+            Self::Add { bytes, .. } | Self::Text { bytes, .. } | Self::TextPart { bytes, .. } => {
+                Some(bytes)
+            }
             _ => None,
         }
     }
@@ -939,6 +952,10 @@ fn decode_record(kind: u8, p: &[u8]) -> Option<Record> {
                 1 => Group::Typing(r.u64()?),
                 _ => return None,
             },
+            bytes: r.bytes()?,
+        },
+        K_TEXT_PART => Record::TextPart {
+            off: r.u64()?,
             bytes: r.bytes()?,
         },
         K_UNDO => Record::Undo(r.u64()?),
@@ -1065,7 +1082,14 @@ fn count_records(file: &mut File, end: u64) -> io::Result<u64> {
 /// returns how many went through (the rest are to be dropped; the file is to be truncated
 /// there).
 pub fn replay(map: &mut EditMap, records: &[Record]) -> (usize, Option<String>) {
+    // The parts of a big text edit, until its `Text` record (one `n` covers them all: a cut
+    // inside the run drops the whole edit).
+    let mut staged: Vec<u8> = Vec::new();
+    let mut run_start = 0usize;
     for (n, r) in records.iter().enumerate() {
+        if !staged.is_empty() && !matches!(r, Record::TextPart { .. } | Record::Text { .. }) {
+            return (run_start, Some("a split text edit is incomplete".into()));
+        }
         let res = match r {
             Record::Add { off, bytes } => {
                 if *off == map.add.len() as u64 {
@@ -1079,6 +1103,20 @@ pub fn replay(map: &mut EditMap, records: &[Record]) -> (usize, Option<String>) 
                 }
             }
             Record::Txn(t) => map.replay((**t).clone()),
+            Record::TextPart { off, bytes } => {
+                if staged.is_empty() {
+                    run_start = n;
+                }
+                if *off == map.add.len() as u64 + staged.len() as u64 {
+                    staged.extend_from_slice(bytes);
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "add buffer offset mismatch ({off} ≠ {})",
+                        map.add.len() + staged.len()
+                    ))
+                }
+            }
             Record::Text {
                 off,
                 at,
@@ -1087,9 +1125,14 @@ pub fn replay(map: &mut EditMap, records: &[Record]) -> (usize, Option<String>) 
                 group,
             } => {
                 if *off == map.add.len() as u64 {
-                    map.splice_text(*at, *remove, bytes, *group)
-                        .map(|_| ())
-                        .map_err(|e| e.to_string())
+                    let r = if staged.is_empty() {
+                        map.splice_text(*at, *remove, bytes, *group)
+                    } else {
+                        let mut all = std::mem::take(&mut staged);
+                        all.extend_from_slice(bytes);
+                        map.splice_text(*at, *remove, &all, *group)
+                    };
+                    r.map(|_| ()).map_err(|e| e.to_string())
                 } else {
                     Err(format!(
                         "add buffer offset mismatch ({off} ≠ {})",
@@ -1122,8 +1165,11 @@ pub fn replay(map: &mut EditMap, records: &[Record]) -> (usize, Option<String>) 
             }
         };
         if let Err(e) = res {
-            return (n, Some(e));
+            return (if staged.is_empty() { n } else { run_start }, Some(e));
         }
+    }
+    if !staged.is_empty() {
+        return (run_start, Some("a split text edit is incomplete".into()));
     }
     (records.len(), None)
 }
@@ -1355,7 +1401,8 @@ impl SidecarWriter {
         inserted: u64,
         group: Group,
     ) -> io::Result<()> {
-        self.require(VERSION)?;
+        let big = inserted > ADD_CHUNK as u64;
+        self.require(if big { VERSION } else { VERSION_TEXT })?;
         let split = (add.len() as u64).saturating_sub(inserted);
         let from = usize::try_from(self.add_logged).unwrap_or(usize::MAX);
         let split_ix = usize::try_from(split).unwrap_or(usize::MAX);
@@ -1368,9 +1415,20 @@ impl SidecarWriter {
                 self.add_logged += chunk.len() as u64;
             }
         }
-        let bytes = add.get(split_ix..).unwrap_or(&[]);
+        let mut bytes = add.get(split_ix..).unwrap_or(&[]);
+        // A record holds at most 64 MiB: the leading bytes of a bigger insert go first.
+        let start = self.add_logged;
+        while bytes.len() > ADD_CHUNK {
+            let (head, rest) = bytes.split_at(ADD_CHUNK);
+            let mut w = W(Vec::with_capacity(head.len() + 16));
+            w.u64(self.add_logged);
+            w.bytes(head);
+            self.put(K_TEXT_PART, &w.0)?;
+            self.add_logged += head.len() as u64;
+            bytes = rest;
+        }
         let mut w = W(Vec::with_capacity(bytes.len() + 48));
-        w.u64(self.add_logged);
+        w.u64(start);
         w.u64(at);
         w.u64(remove);
         match group {
