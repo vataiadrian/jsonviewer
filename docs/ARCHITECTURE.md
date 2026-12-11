@@ -380,6 +380,26 @@ mode; a valid sidecar found on open enters it automatically.
 The full commit (reflink / tail shift) is button-only (**Commit to .json**): Ctrl+Shift+S was
 swallowed by a system-wide hotkey on the development machine.
 
+### 9.2.1 Discoverability: one action table
+
+`actions.rs` holds every user-facing action as one row: command, group, name, shortcuts, help, and
+whether the app-wide handler takes the keys (`global`) or a view / field handles them itself (tree
+arrows, Ctrl+G, Ctrl+Enter in the jq filter). Everything that shows or dispatches a shortcut reads
+this table, so they cannot drift:
+
+- **Command palette** (Ctrl/Cmd+Shift+P): fuzzy search over names, groups and keys; ↑ ↓ Enter Esc.
+  A command that cannot run now is greyed out with the reason (Enter flashes it). The palette and
+  the F1 sheet count as modal: the views get no keys while they are open.
+- **Shortcut sheet** (F1): every row by group. Ctrl+/ was rejected: it is Ctrl+Shift+6 on a
+  Hungarian keyboard; F2 is taken by editing.
+- **Toolbar tooltips** and the context menu labels take their shortcut text from the table
+  (`tip`, `shortcut`); the global key handler (`actions::pressed`) consumes the most specific
+  chord first (Ctrl+Shift+Z before Ctrl+Z, since egui ignores an extra Shift).
+- **Welcome screen** (no file open): Open plus four clickable tips (palette, F1, jq, search).
+
+Shortcuts are shown as "Ctrl+…" (Cmd on macOS); arrows keep their names because egui's arrow
+symbols are not in every font.
+
 ### 9.3 Status bar and notices
 
 - **Status bar:** file, size, format, mmap / pread, element count, index progress, errors (click
@@ -931,8 +951,11 @@ A bottom panel, **Query (jq)** in the toolbar or Ctrl/Cmd+J; Ctrl+Enter runs, Es
 - Stream adds a **Prefilter** field: empty means automatic (its hint shows the literal taken from
   `select(.field == "text")` or `select(.field == 123)`, or "none"); typed text is a manual
   prefilter. The record count says when the prefilter switched itself off (§16.5).
-- Templates per scope: filter by field, count by field with `reduce`, group and count, extract
-  fields (node); filter by field, filter and extract, regex match, extract fields (stream).
+- **Examples** per scope (13 node, 8 stream), each with a one-line explanation and its input
+  stated (selected node / one record); picking one fills the field. A unit test runs every example
+  through the engine on a typical input, so none teaches a filter jaq rejects. The **?** button
+  shows a short syntax guide and links the jaq manual (`actions::JQ_MANUAL`), which marks where jaq
+  and jq differ.
 - **Export…** (node) / **Transformed export…** (stream) asks for a file (default
   `<name>.jq.jsonl`, for a stream over an array `<name>.jq.json`; never the open document) and runs
   the filter with every output written there, without the 10,000 cap (formats in §16.6). The

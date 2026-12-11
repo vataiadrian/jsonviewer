@@ -1,3 +1,4 @@
+use crate::actions::{Cmd, tip};
 use crate::doc::{CLIPBOARD_LIMIT, OpenDoc};
 use crate::edit_ui::{DialogResult, EditDialog};
 use crate::finalize::{OfferChoice, ShiftJob, ShiftOffer};
@@ -160,6 +161,48 @@ pub enum NoticeKind {
 /// Whether an open failed only because another process holds the file (sharing or lock
 /// violation on Windows). Such a lock is often momentary: a killed process's handles and byte
 /// range locks are released by the system some time after it has ended.
+/// The empty window: what the app does and the few keys worth knowing first. Returns the
+/// command of a clicked button.
+fn welcome(ui: &mut egui::Ui, dim: egui::Color32) -> Option<Cmd> {
+    use crate::actions::shortcut;
+    let mut picked = None;
+    ui.vertical_centered(|ui| {
+        ui.add_space((ui.available_height() / 4.0 - 40.0).max(8.0));
+        ui.label(
+            RichText::new("Drop a JSON / NDJSON file here")
+                .size(18.0)
+                .color(dim),
+        );
+        ui.add_space(10.0);
+        if ui
+            .button(format!(
+                "Open a file… ({})",
+                shortcut(Cmd::Open).unwrap_or_default()
+            ))
+            .clicked()
+        {
+            picked = Some(Cmd::Open);
+        }
+        ui.add_space(18.0);
+        let tips = [
+            (Cmd::Palette, "every command, searchable by name"),
+            (Cmd::Shortcuts, "all keyboard shortcuts"),
+            (Cmd::Query, "jq filters, with examples to start from"),
+            (Cmd::Search, "find text in keys and values"),
+        ];
+        for (cmd, what) in tips {
+            let keys = shortcut(cmd).unwrap_or_default();
+            let b = ui.add(
+                egui::Button::new(RichText::new(format!("{keys}  {what}")).color(dim)).frame(false),
+            );
+            if b.clicked() {
+                picked = Some(cmd);
+            }
+        }
+    });
+    picked
+}
+
 pub fn is_locked_error(e: &CoreError) -> bool {
     #[cfg(windows)]
     const LOCKED: &[i32] = &[32, 33]; // ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
@@ -259,6 +302,10 @@ pub struct App {
     allow_close: bool,
     /// `JV_UI_MAP=<file>`: the screen as JSON for scripted GUI tests (off otherwise).
     ui_map: Option<crate::ui_map::UiMap>,
+    /// Command palette (Ctrl+Shift+P).
+    pub palette: crate::actions::Palette,
+    /// The keyboard shortcut sheet (F1).
+    pub shortcuts_open: bool,
 }
 
 impl App {
@@ -332,6 +379,8 @@ impl App {
             shift_job: None,
             allow_close: false,
             ui_map: crate::ui_map::UiMap::from_env(&cc.egui_ctx),
+            palette: crate::actions::Palette::default(),
+            shortcuts_open: false,
         };
         if let Some(f) = args.file {
             app.open(f);
@@ -650,6 +699,150 @@ impl App {
         if !self.query.open {
             self.query.has_focus = false;
         }
+    }
+
+    // ---------------- Commands (palette, shortcuts) ----------------
+
+    /// Whether the app-wide key handler takes `cmd`'s keys now; when it does not, they stay
+    /// for the focused field or view (Ctrl+Z in a dialog's text field, F3 typed in a field).
+    fn key_live(&self, cmd: Cmd, dialogs: bool) -> bool {
+        let fields = self.search.has_focus || self.query.has_focus;
+        let overlay = self.palette.open || self.shortcuts_open;
+        match cmd {
+            Cmd::Palette => !dialogs && !self.shortcuts_open,
+            Cmd::Shortcuts => !dialogs && !self.palette.open,
+            // The palette's text field keeps Ctrl+Z etc.
+            _ if overlay => false,
+            Cmd::Editing => !dialogs,
+            Cmd::Undo | Cmd::Redo | Cmd::Save => !dialogs && !fields,
+            Cmd::NextHit => self.search.open && !fields,
+            _ => true,
+        }
+    }
+
+    /// `Err(why)`: the command cannot run now (the palette greys it out with this reason).
+    fn cmd_available(&self, cmd: Cmd) -> Result<(), &'static str> {
+        let doc = self.doc.as_ref();
+        let need_doc = || doc.map(|_| ()).ok_or("Open a file first");
+        let selected = || {
+            need_doc()?;
+            doc.and_then(|d| d.view.selected.as_ref())
+                .map(|_| ())
+                .ok_or("Select a node first")
+        };
+        match cmd {
+            Cmd::Open | Cmd::TreeView | Cmd::TextView | Cmd::InlineArrays | Cmd::Theme => Ok(()),
+            Cmd::Palette | Cmd::Shortcuts | Cmd::JqManual => Ok(()),
+            Cmd::Reload => self
+                .last_path
+                .as_ref()
+                .map(|_| ())
+                .ok_or("No file to reload"),
+            Cmd::ExpandAll | Cmd::CollapseAll | Cmd::Search | Cmd::Query | Cmd::JqHelp => {
+                need_doc()
+            }
+            Cmd::GoToLine => need_doc(),
+            Cmd::CopyValue | Cmd::CopyPath | Cmd::CopySubtree => selected(),
+            Cmd::NextHit | Cmd::PrevHit => {
+                need_doc()?;
+                if self.search.hits.is_empty() {
+                    Err("No search hits (Ctrl+F)")
+                } else {
+                    Ok(())
+                }
+            }
+            Cmd::Editing => need_doc(),
+            Cmd::Undo => match doc {
+                Some(d) if self.editing && d.src.map.pending() > 0 => Ok(()),
+                Some(_) if self.editing => Err("Nothing to undo"),
+                _ => Err("Turn on editor mode first (Ctrl+E)"),
+            },
+            Cmd::Redo => match doc {
+                Some(d) if self.editing && d.src.map.can_redo() => Ok(()),
+                Some(_) if self.editing => Err("Nothing to redo"),
+                _ => Err("Turn on editor mode first (Ctrl+E)"),
+            },
+            Cmd::Save => need_doc(),
+        }
+    }
+
+    fn run_cmd(&mut self, ctx: &egui::Context, cmd: Cmd) {
+        match cmd {
+            Cmd::Open => {
+                if let Some(p) = Self::open_dialog().pick_file() {
+                    self.open(p);
+                }
+            }
+            Cmd::Reload => self.reload(),
+            Cmd::TreeView => self.text_view = false,
+            Cmd::TextView => self.text_view = true,
+            Cmd::InlineArrays => {
+                self.inline = !self.inline;
+                self.flash(if self.inline {
+                    "Short arrays on one line"
+                } else {
+                    "Every value on its own line"
+                });
+            }
+            Cmd::Theme => self.set_dark(ctx, !self.dark),
+            Cmd::ExpandAll => {
+                self.text_view = false;
+                if let Some(d) = &mut self.doc {
+                    let p = d.view.selected.clone().unwrap_or_else(|| vec![0]);
+                    let n = d.expand_all(&p, 10_000, 5);
+                    self.flash(format!("{} expanded", count(n as u64, "container")));
+                }
+            }
+            Cmd::CollapseAll => {
+                self.text_view = false;
+                if let Some(d) = &mut self.doc {
+                    d.collapse_all();
+                }
+            }
+            Cmd::CopyValue | Cmd::CopyPath | Cmd::CopySubtree => {
+                if let Some(p) = self.doc.as_ref().and_then(|d| d.view.selected.clone()) {
+                    let a = match cmd {
+                        Cmd::CopyPath => TreeAction::CopyPath(p),
+                        Cmd::CopySubtree => TreeAction::CopySubtree(p),
+                        _ => TreeAction::CopyValue(p),
+                    };
+                    self.handle_actions(ctx, vec![a]);
+                }
+            }
+            Cmd::GoToLine => {
+                self.text_view = true;
+                if let Some(d) = &mut self.doc {
+                    d.text.open_goto();
+                }
+            }
+            Cmd::Search => {
+                self.search.open = true;
+                self.search.focus = true;
+            }
+            Cmd::NextHit => self.next_hit(true),
+            Cmd::PrevHit => self.next_hit(false),
+            Cmd::Query => self.toggle_query(),
+            Cmd::JqHelp => {
+                self.query.open = true;
+                self.query.help = true;
+            }
+            Cmd::JqManual => ctx.open_url(egui::OpenUrl::new_tab(crate::actions::JQ_MANUAL)),
+            Cmd::Editing => self.toggle_editing(),
+            Cmd::Undo => self.undo(),
+            Cmd::Redo => self.redo(),
+            Cmd::Save => self.save_sidecar(),
+            Cmd::Palette => self.palette.toggle(),
+            Cmd::Shortcuts => self.shortcuts_open = !self.shortcuts_open,
+        }
+    }
+
+    fn set_dark(&mut self, ctx: &egui::Context, dark: bool) {
+        self.dark = dark;
+        ctx.set_theme(if dark {
+            ThemePreference::Dark
+        } else {
+            ThemePreference::Light
+        });
     }
 
     fn query_panel(&mut self, ui: &mut egui::Ui) {
@@ -1659,18 +1852,14 @@ impl App {
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            if ui.button("Open…").clicked()
-                && let Some(p) = Self::open_dialog().pick_file()
-            {
-                self.open(p);
+            if ui.button("Open…").on_hover_text(tip(Cmd::Open)).clicked() {
+                self.run_cmd(ui.ctx(), Cmd::Open);
             }
             // No emoji in the toolbar: a missing glyph on the FIRST frame loads a system emoji font
             // (system_fonts), which delayed the first rows by 3–6 ms (measured).
             if ui
                 .add_enabled(self.last_path.is_some(), egui::Button::new("Reload"))
-                .on_hover_text(
-                    "F5 — re-read the file; expanded branches, selection and position are kept",
-                )
+                .on_hover_text(tip(Cmd::Reload))
                 .clicked()
             {
                 self.reload();
@@ -1679,16 +1868,20 @@ impl App {
             let has_doc = self.doc.is_some();
             if ui
                 .selectable_label(!self.text_view, "Tree")
-                .on_hover_text("Ctrl+1 — expandable tree")
+                .on_hover_text(tip(Cmd::TreeView))
                 .clicked()
             {
                 self.text_view = false;
             }
             if ui
                 .selectable_label(self.text_view, "Text")
-                .on_hover_text(
-                    "Ctrl+2 — the document as text, like in an editor: fold with the arrows in the margin or Ctrl+Shift+[ / ], go to line with Ctrl+G, select with the mouse or Shift+arrows, copy with Ctrl+C",
-                )
+                .on_hover_text(format!(
+                    "{}. Fold with the arrows in the margin or {}, go to line with {}, select with the mouse or Shift+arrows, copy with {}",
+                    tip(Cmd::TextView),
+                    crate::actions::fold_keys(),
+                    crate::actions::shortcut(Cmd::GoToLine).unwrap_or_default(),
+                    crate::actions::shortcut(Cmd::CopyValue).unwrap_or_default(),
+                ))
                 .clicked()
             {
                 self.text_view = true;
@@ -1705,9 +1898,7 @@ impl App {
             if !self.text_view
                 && ui
                 .add_enabled(has_doc, egui::Button::new("Expand"))
-                .on_hover_text(
-                    "Under the selection (or the root), max 10,000 containers / 5 levels",
-                )
+                .on_hover_text(tip(Cmd::ExpandAll))
                 .clicked()
                 && let Some(d) = &mut self.doc
             {
@@ -1718,7 +1909,7 @@ impl App {
             if !self.text_view
                 && ui
                 .add_enabled(has_doc, egui::Button::new("Collapse"))
-                .on_hover_text("Collapse all")
+                .on_hover_text(tip(Cmd::CollapseAll))
                 .clicked()
                 && let Some(d) = &mut self.doc
             {
@@ -1726,7 +1917,7 @@ impl App {
             }
             if ui
                 .add_enabled(has_doc, egui::Button::new("Search"))
-                .on_hover_text("Ctrl/Cmd + F")
+                .on_hover_text(tip(Cmd::Search))
                 .clicked()
             {
                 self.search.open = true;
@@ -1737,7 +1928,7 @@ impl App {
                     has_doc,
                     egui::Button::selectable(self.query.open, "Query (jq)"),
                 )
-                .on_hover_text("Ctrl/Cmd + J — run a jq filter on the selected node")
+                .on_hover_text(tip(Cmd::Query))
                 .clicked()
             {
                 self.toggle_query();
@@ -1745,13 +1936,11 @@ impl App {
             ui.separator();
             if ui
                 .add_enabled(has_doc, egui::Button::selectable(self.editing, "Edit"))
-                .on_hover_text(
-                    "Ctrl+E — editor mode. Enter / F2: edit, Insert: new item after, \
-                     Shift+Insert: new item at the start of the container, Delete: delete, \
-                     Ctrl+Z / Ctrl+Y: undo / redo, Ctrl+S: write the sidecar to disk. \
-                     Modifications go into the <file>.jvedit sidecar, the .json stays untouched. \
-                     In viewer mode nothing is modified and the file is not locked.",
-                )
+                .on_hover_text(format!(
+                    "{}.\n{}\nIn viewer mode nothing is modified and the file is not locked.",
+                    tip(Cmd::Editing),
+                    crate::actions::group_keys(crate::actions::Group::Edit, Cmd::Editing),
+                ))
                 .clicked()
             {
                 self.toggle_editing();
@@ -1763,7 +1952,8 @@ impl App {
                 let undo = ui
                     .add_enabled(u, egui::Button::new("↶"))
                     .on_hover_text(format!(
-                        "Undo (Ctrl+Z){}",
+                        "Undo ({}){}",
+                        crate::actions::shortcut(Cmd::Undo).unwrap_or_default(),
                         d.src
                             .map
                             .last_label()
@@ -1775,7 +1965,10 @@ impl App {
                 }
                 let redo = ui
                     .add_enabled(r, egui::Button::new("↷"))
-                    .on_hover_text("Redo (Ctrl+Y)");
+                    .on_hover_text(format!(
+                        "Redo ({})",
+                        crate::actions::shortcut(Cmd::Redo).unwrap_or_default()
+                    ));
                 crate::a11y::name(&redo, "Redo");
                 if redo.clicked() {
                     self.redo();
@@ -1791,13 +1984,8 @@ impl App {
                 } else {
                     "Dark theme"
                 };
-                if ui.button(label).clicked() {
-                    self.dark = !self.dark;
-                    ui.ctx().set_theme(if self.dark {
-                        ThemePreference::Dark
-                    } else {
-                        ThemePreference::Light
-                    });
+                if ui.button(label).on_hover_text(tip(Cmd::Theme)).clicked() {
+                    self.set_dark(ui.ctx(), !self.dark);
                 }
                 if ui.available_width() < 80.0 {
                     return;
@@ -2116,7 +2304,11 @@ impl App {
                     }
                 }
             } else {
-                ui.label("Drop a JSON / NDJSON file here, or press the Open… button.");
+                ui.label(format!(
+                    "{}: keyboard shortcuts · {}: all commands",
+                    crate::actions::shortcut(Cmd::Shortcuts).unwrap_or_default(),
+                    crate::actions::shortcut(Cmd::Palette).unwrap_or_default(),
+                ));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if self.text_view
@@ -2177,55 +2369,32 @@ impl eframe::App for App {
         if let Some(p) = dropped {
             self.open(p);
         }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) && self.doc.is_some() {
-            self.search.open = true;
-            self.search.focus = true;
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Num1)) {
-            self.text_view = false;
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Num2)) {
-            self.text_view = true;
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::J)) && self.doc.is_some() {
-            self.toggle_query();
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::O))
-            && let Some(p) = Self::open_dialog().pick_file()
-        {
-            self.open(p);
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F5)) {
-            self.reload();
-        }
-        let modal = self.dialog.is_some()
+        let dialogs = self.dialog.is_some()
             || self.query.replacement.is_some()
             || self.query.mutation.is_some()
             || self.confirm_discard
             || self.shift_offer.is_some()
             || self.shift_job.is_some();
-        if !modal && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::E)) {
-            self.toggle_editing();
-        }
-        if !modal && !self.search.has_focus && !self.query.has_focus {
-            let (redo, undo, save) = ctx.input_mut(|i| {
-                (
-                    i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
-                        || i.consume_key(Modifiers::COMMAND, Key::Y),
-                    i.consume_key(Modifiers::COMMAND, Key::Z),
-                    i.consume_key(Modifiers::COMMAND, Key::S),
-                )
-            });
-            if self.editing && undo {
-                self.undo();
-            }
-            if self.editing && redo {
-                self.redo();
-            }
-            if save {
-                self.save_sidecar();
+        // App-wide shortcuts, from the action table (src/actions.rs).
+        for cmd in crate::actions::pressed(&ctx, |c| self.key_live(c, dialogs)) {
+            // A key of a command that cannot run now does nothing (the palette says why).
+            if self.cmd_available(cmd).is_ok() {
+                self.run_cmd(&ctx, cmd);
             }
         }
+        // The palette and the F1 sheet take their keys before the views do.
+        let mut pal_state = std::mem::take(&mut self.palette);
+        let picked = pal_state.show(&ctx, |c| self.cmd_available(c));
+        self.palette = pal_state;
+        match picked {
+            Some(Ok(cmd)) => self.run_cmd(&ctx, cmd),
+            Some(Err(why)) => self.flash(why),
+            None => {}
+        }
+        if self.shortcuts_open {
+            self.shortcuts_open = crate::actions::show_shortcuts(&ctx);
+        }
+        let modal = dialogs || self.palette.open || self.shortcuts_open;
         self.poll_export();
         self.poll_shift();
         // Change watching: the thread checks every 1.5 s while focused and wakes us only on change;
@@ -2233,13 +2402,6 @@ impl eframe::App for App {
         self.watch.set_focused(ctx.input(|i| i.focused));
         if let Some(st) = self.watch.take() {
             self.on_file_state(st);
-        }
-        if self.search.open
-            && !self.search.has_focus
-            && !self.query.has_focus
-            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F3))
-        {
-            self.next_hit(true);
         }
 
         let mut busy = false;
@@ -2325,6 +2487,7 @@ impl eframe::App for App {
         let keyboard = !self.search.has_focus && !self.query.has_focus && !modal;
         let editing = self.editing;
         let mut actions = Vec::new();
+        let mut welcome_cmd = None;
         egui::CentralPanel::default()
             // Without a fill, eframe's fixed dark clear color would show through even in the light
             // theme.
@@ -2383,19 +2546,19 @@ impl eframe::App for App {
                         actions = d.show_tree(ui, &pal, keyboard, editing);
                     }
                     None => {
-                        ui.centered_and_justified(|ui| {
-                            ui.label(
-                                RichText::new(
-                                    "Drop a JSON / NDJSON file here (Ctrl/Cmd + O: open)",
-                                )
-                                .size(16.0)
-                                .color(pal.dim),
-                            );
-                        });
+                        if let Some(cmd) = welcome(ui, pal.dim) {
+                            welcome_cmd = Some(cmd);
+                        }
                     }
                 }
             });
         self.handle_actions(&ctx, actions);
+        if let Some(cmd) = welcome_cmd {
+            match self.cmd_available(cmd) {
+                Ok(()) => self.run_cmd(&ctx, cmd),
+                Err(why) => self.flash(why),
+            }
+        }
         self.show_dialogs(&ctx);
         self.shift_windows(&ctx);
 

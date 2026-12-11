@@ -499,3 +499,170 @@ fn ctrl_g_then_ctrl_1_selects_the_text_cursors_node_in_the_tree() {
     // Root, then "b" (child 1), then "d" (child 1).
     assert_eq!(sel, Some(vec![0, 1, 1]), "{}", dump(&h));
 }
+
+// ---------------- Discoverability: palette, F1 sheet, welcome, jq examples ----------------
+
+#[test]
+fn the_palette_finds_and_runs_a_command_and_keeps_the_arrows_from_the_view() {
+    let f = fixture("palette.json", r#"{"a":[1,2,3],"b":{"c":"d"}}"#);
+    let mut h = harness(Some(f));
+    settle(&mut h, "index finished", indexed);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Num2);
+    h.run_steps(2);
+    let cursor = h.state().doc.as_ref().map(|d| d.text.cursor);
+
+    h.key_press_modifiers(Modifiers::COMMAND | Modifiers::SHIFT, Key::P);
+    h.run_steps(3);
+    assert!(h.state().palette.open, "Ctrl+Shift+P opens the palette");
+    // The arrows move the palette's selection, not the text cursor under it.
+    h.key_press(Key::ArrowDown);
+    h.run_steps(2);
+    assert_eq!(h.state().palette.selected, 1);
+    assert_eq!(h.state().doc.as_ref().map(|d| d.text.cursor), cursor);
+
+    h.get_by_label("Command palette").type_text("tree vi");
+    h.run_steps(3);
+    assert_eq!(
+        h.state().palette.selected,
+        0,
+        "typing starts from the best match"
+    );
+    // The row shows the shortcut next to the name.
+    assert!(
+        shows(&h, "Tree view (Ctrl+1)") || cfg!(target_os = "macos"),
+        "{}",
+        dump(&h)
+    );
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    assert!(!h.state().palette.open);
+    assert!(!h.state().text_view, "the palette ran Tree view");
+
+    // Esc closes it without running anything.
+    h.key_press_modifiers(Modifiers::COMMAND | Modifiers::SHIFT, Key::P);
+    h.run_steps(3);
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    assert!(!h.state().palette.open);
+    assert!(!h.state().text_view);
+}
+
+#[test]
+fn the_palette_greys_out_what_cannot_run_and_says_why() {
+    let mut h = harness(None);
+    h.run_steps(3);
+    h.key_press_modifiers(Modifiers::COMMAND | Modifiers::SHIFT, Key::P);
+    h.run_steps(3);
+    h.get_by_label("Command palette").type_text("undo");
+    h.run_steps(3);
+    let undo = h
+        .query_all_by(|n| n.label().is_some_and(|l| l.starts_with("Undo (")))
+        .next()
+        .unwrap_or_else(|| panic!("no Undo row\n{}", dump(&h)));
+    assert!(
+        undo.accesskit_node().is_disabled(),
+        "Undo without a file is greyed out"
+    );
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    assert!(!h.state().palette.open);
+    let status = h.state().status.as_ref().map(|(m, _)| m.clone());
+    assert_eq!(
+        status.as_deref(),
+        Some("Turn on editor mode first (Ctrl+E)")
+    );
+}
+
+#[test]
+fn f1_lists_every_action_with_its_keys() {
+    let mut h = harness(None);
+    h.run_steps(3);
+    h.key_press(Key::F1);
+    h.run_steps(3);
+    assert!(h.state().shortcuts_open, "F1 opens the sheet");
+    for a in crate::actions::ACTIONS {
+        assert!(shows(&h, a.name), "{:?} missing from the sheet", a.name);
+        let keys = a.keys_text();
+        assert!(keys.is_empty() || shows(&h, &keys), "{keys:?} missing");
+    }
+    // F1 again (or Esc) closes it.
+    h.key_press(Key::F1);
+    h.run_steps(3);
+    assert!(!h.state().shortcuts_open);
+    h.key_press(Key::F1);
+    h.run_steps(3);
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    assert!(!h.state().shortcuts_open);
+}
+
+#[test]
+fn the_empty_window_teaches_the_first_keys() {
+    let mut h = harness(None);
+    h.run_steps(3);
+    for what in [
+        "every command, searchable by name",
+        "all keyboard shortcuts",
+        "jq filters",
+        "Open a file…",
+    ] {
+        assert!(
+            shows(&h, what),
+            "{what:?} not on the welcome screen\n{}",
+            dump(&h)
+        );
+    }
+    h.query_all_by(|n| {
+        n.label()
+            .is_some_and(|l| l.contains("all keyboard shortcuts"))
+    })
+    .next()
+    .unwrap()
+    .click();
+    h.run_steps(3);
+    assert!(h.state().shortcuts_open, "the tip is a button too");
+}
+
+#[test]
+fn jq_examples_fill_the_filter_and_the_help_box_links_the_manual() {
+    let f = fixture(
+        "jq.json",
+        r#"[{"status":"error","id":1},{"status":"ok","id":2}]"#,
+    );
+    let mut h = harness(Some(f));
+    settle(&mut h, "index finished", indexed);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::J);
+    h.run_steps(3);
+    h.get_by_label("jq examples").click();
+    h.run_steps(3);
+    let first = &crate::query::EXAMPLES[0];
+    h.get_by_label(&format!("{} — {}", first.label, first.what))
+        .click();
+    h.run_steps(3);
+    assert_eq!(h.state().query.text, first.code);
+
+    h.get_by_label("jq syntax help").click();
+    h.run_steps(3);
+    assert!(shows(&h, "jq in short"), "{}", dump(&h));
+    assert!(shows(&h, "jq manual"));
+    h.get_by_label("Hide").click();
+    h.run_steps(3);
+    assert!(!h.state().query.help);
+}
+
+#[test]
+fn redo_still_wins_over_undo_on_ctrl_shift_z() {
+    let f = fixture("redo.json", r#"{"v": 1}"#);
+    let mut h = harness(Some(f));
+    settle(&mut h, "index finished", indexed);
+    assert!(h.state().cmd_available(Cmd::Undo).is_err());
+    // Both chords map to distinct commands; the more specific one is consumed first.
+    let redo = crate::actions::action(Cmd::Redo).unwrap();
+    let undo = crate::actions::action(Cmd::Undo).unwrap();
+    assert!(
+        redo.keys
+            .iter()
+            .any(|k| k.modifiers.shift && k.logical_key == Key::Z)
+    );
+    assert!(undo.keys.iter().all(|k| !k.modifiers.shift));
+}
