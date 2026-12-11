@@ -95,6 +95,23 @@ pub const STREAM_EXAMPLES: &[Example] = &[
 ];
 
 /// The short jq guide of the panel's "?" button: (syntax, meaning).
+/// A label kept whole in a wrapping row: it moves to the next row rather than breaking in two,
+/// and is cut short only when it is longer than a whole row.
+fn unbroken(ui: &mut egui::Ui, text: RichText) -> egui::Response {
+    let galley = egui::WidgetText::from(text.clone()).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::FontSelection::Default,
+    );
+    let mode = if galley.size().x <= ui.max_rect().width() {
+        egui::TextWrapMode::Extend
+    } else {
+        egui::TextWrapMode::Truncate
+    };
+    ui.add(egui::Label::new(text).wrap_mode(mode))
+}
+
 pub const SYNTAX: &[(&str, &str)] = &[
     (".", "the input itself"),
     (
@@ -1241,7 +1258,8 @@ impl QueryUi {
     /// The "?" box under the filter: the syntax in short and the manual's link.
     fn syntax_help(&mut self, ui: &mut egui::Ui) {
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.horizontal(|ui| {
+            // Wrapped: in a narrow window Hide goes to a second row instead of off the edge.
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("jq in short").strong());
                 ui.weak(match self.scope {
                     Scope::Node => "— the input is the selected node",
@@ -1258,16 +1276,26 @@ impl QueryUi {
                     self.help = false;
                 }
             });
-            egui::Grid::new("jv-jq-syntax")
-                .num_columns(2)
-                .spacing([16.0, 2.0])
-                .show(ui, |ui| {
-                    for (code, what) in SYNTAX {
-                        ui.label(RichText::new(*code).monospace());
-                        ui.weak(*what);
-                        ui.end_row();
-                    }
-                });
+            if ui.available_width() >= 520.0 {
+                egui::Grid::new("jv-jq-syntax")
+                    .num_columns(2)
+                    .spacing([16.0, 2.0])
+                    .show(ui, |ui| {
+                        for (code, what) in SYNTAX {
+                            ui.label(RichText::new(*code).monospace());
+                            ui.weak(*what);
+                            ui.end_row();
+                        }
+                    });
+            } else {
+                // Too narrow for two columns: the description under its code.
+                for (code, what) in SYNTAX {
+                    ui.label(RichText::new(*code).monospace());
+                    ui.indent(*code, |ui| {
+                        ui.add(egui::Label::new(RichText::new(*what).weak()).wrap());
+                    });
+                }
+            }
         });
     }
 
@@ -1320,13 +1348,15 @@ impl QueryUi {
                         Ok(t) => {
                             let text = format!("{} · {}", t.label, human_bytes(t.size));
                             if t.mode == Mode::Single && t.size > NODE_LIMIT {
-                                ui.colored_label(ui.visuals().warn_fg_color, text)
-                                    .on_hover_text(format!(
+                                let warn = ui.visuals().warn_fg_color;
+                                unbroken(ui, RichText::new(text).color(warn)).on_hover_text(
+                                    format!(
                                         "Larger than the {} limit of a node query",
                                         human_bytes(NODE_LIMIT)
-                                    ));
+                                    ),
+                                );
                             } else {
-                                ui.label(RichText::new(text).monospace());
+                                unbroken(ui, RichText::new(text).monospace());
                             }
                         }
                         Err(e) => {
