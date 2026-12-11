@@ -612,6 +612,8 @@ pub fn show_shortcuts(ctx: &egui::Context) -> bool {
         ));
         ui.separator();
         let height = (r.height() - 150.0).max(120.0);
+        // A solid bar: the default floating one is invisible until hovered.
+        ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
         let mut scroll = egui::ScrollArea::vertical()
             .id_salt("jv-shortcuts-scroll")
             // A long list whose end is off-screen: the bar shows there is more.
