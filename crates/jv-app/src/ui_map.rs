@@ -324,6 +324,62 @@ mod tests {
         assert_eq!(quote("a\"b\\c\nd\u{1}é"), "\"a\\\"b\\\\c\\nd\\u0001é\"");
     }
 
+    fn raw(t: f64, events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            time: Some(t),
+            events,
+            ..Default::default()
+        }
+    }
+
+    fn gone(r: &egui::RawInput) -> bool {
+        r.events
+            .iter()
+            .any(|e| matches!(e, egui::Event::PointerGone))
+    }
+
+    #[test]
+    fn pointer_gone_waits_for_the_button_and_the_wheel() {
+        let mut m = UiMap::to_file(&egui::Context::default(), PathBuf::from("unused"));
+        let press = |pressed| egui::Event::PointerButton {
+            pos: egui::pos2(1.0, 1.0),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        // A click: press, release and the leave in one frame, the leave stays.
+        let mut r = raw(
+            0.0,
+            vec![press(true), press(false), egui::Event::PointerGone],
+        );
+        m.filter_input(&mut r);
+        assert!(gone(&r));
+        // A drag: no leave while the button is down, the held one after the release.
+        let mut r = raw(1.0, vec![press(true), egui::Event::PointerGone]);
+        m.filter_input(&mut r);
+        assert!(!gone(&r));
+        let mut r = raw(1.1, vec![press(false)]);
+        m.filter_input(&mut r);
+        assert!(gone(&r));
+        // A wheel notch: the leave comes half a second later.
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -1.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+            source: egui::MouseWheelSource::Wheel,
+        };
+        let mut r = raw(2.0, vec![wheel, egui::Event::PointerGone]);
+        m.filter_input(&mut r);
+        assert!(!gone(&r));
+        let mut r = raw(2.2, vec![]);
+        m.filter_input(&mut r);
+        assert!(!gone(&r));
+        let mut r = raw(2.6, vec![]);
+        m.filter_input(&mut r);
+        assert!(gone(&r));
+    }
+
     #[test]
     fn reading_key_reads_the_rect() {
         assert_eq!(
