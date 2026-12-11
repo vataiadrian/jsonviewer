@@ -558,5 +558,6 @@ impl<'a, S: ByteSource + ?Sized> Doc<'a, S> {
     }
 }
 pub mod lines;
+pub mod raw;
 #[cfg(test)]
 mod tests;

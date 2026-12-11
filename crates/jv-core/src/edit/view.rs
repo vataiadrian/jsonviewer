@@ -333,6 +333,7 @@ impl IndexView<'_> {
         let Some(m) = self.map else {
             let mut s = self.skel.clone();
             s.line_table.clear();
+            s.long_lines.clear();
             s.errors.clear();
             return s;
         };

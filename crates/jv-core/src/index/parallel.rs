@@ -291,7 +291,7 @@ impl Builder {
                 }
             }
         }
-        self.add_lines(lines);
+        self.add_lines(base, lines);
         self.skel.indexed_until = base + bytes.len() as u64;
     }
 

@@ -8,8 +8,8 @@ mod skeleton;
 pub use builder::{Builder, LineCounts};
 pub use parallel::{Stage2Chunk, local_stage2};
 pub use skeleton::{
-    BigContainer, Checkpoint, ContainerKind, ContainerUpdate, INLINE_MAX_SPAN, LineCkpt, LineMark,
-    OPEN_END, PrettyLines, Skeleton, SkeletonDelta,
+    BigContainer, Checkpoint, ContainerKind, ContainerUpdate, INLINE_MAX_SPAN, LONG_LINE, LineCkpt,
+    LineMark, LongLine, OPEN_END, PrettyLines, Skeleton, SkeletonDelta,
 };
 
 use crate::config::{Format, IndexConfig};
@@ -69,7 +69,7 @@ pub fn index_reference(bytes: &[u8], cfg: &IndexConfig) -> Skeleton {
     }
     let mut lines = LineCounts::default();
     LineCounts::compute(bytes, 0, cfg.line_stride, &mut lines);
-    b.add_lines(&lines);
+    b.add_lines(0, &lines);
     b.finish(toks.exit);
     b.into_skeleton()
 }

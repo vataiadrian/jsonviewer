@@ -30,6 +30,19 @@ pub struct LineMark {
     pub newlines_before: u64,
 }
 
+/// Lines longer than this (bytes, without the newline) are listed in [`Skeleton::long_lines`]:
+/// the raw text view wraps them into rows instead of laying out one huge row.
+pub const LONG_LINE: u64 = 64 * 1024;
+
+/// A line longer than [`LONG_LINE`]: `start` is its first byte, `len` excludes its newline,
+/// `line` is its 0-based number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LongLine {
+    pub start: u64,
+    pub len: u64,
+    pub line: u64,
+}
+
 /// Largest raw span (bytes, brackets included) of a leaf container that the text view may show
 /// on one line (`[1.5, 2.0, 3.25]`). A leaf container has only one-line children (scalars and
 /// empty containers). The rule is
@@ -110,6 +123,8 @@ pub struct Skeleton {
     /// Markers in ascending offset order (one per `line_stride` during indexing).
     pub line_table: Vec<LineMark>,
     pub line_stride: u64,
+    /// Lines longer than [`LONG_LINE`], in offset order (the last line once complete).
+    pub long_lines: Vec<LongLine>,
     pub errors: Vec<ParseError>,
     pub error_count: u64,
     pub indexed_until: u64,
@@ -124,6 +139,7 @@ impl Skeleton {
             containers: Vec::new(),
             line_table: Vec::new(),
             line_stride,
+            long_lines: Vec::new(),
             errors: Vec::new(),
             error_count: 0,
             indexed_until: 0,
@@ -190,6 +206,7 @@ impl Skeleton {
         self.errors.extend(delta.new_errors);
         self.error_count = delta.error_count;
         self.line_table.extend(delta.new_lines);
+        self.long_lines.extend(delta.new_long_lines);
         self.indexed_until = delta.indexed_until;
         self.complete = delta.complete;
     }
@@ -203,6 +220,7 @@ pub struct SkeletonDelta {
     pub new_errors: Vec<ParseError>,
     pub error_count: u64,
     pub new_lines: Vec<LineMark>,
+    pub new_long_lines: Vec<LongLine>,
     pub indexed_until: u64,
     pub complete: bool,
 }
