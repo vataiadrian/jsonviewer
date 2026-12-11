@@ -893,7 +893,7 @@ fn no_header(path: &Path) -> String {
             match read.ok().and_then(|()| sidecar::foreign_version(&head)) {
                 Some(v) if v < sidecar::VERSION => format!(
                     "the sidecar was written by an older build of the app (format v{v}), which \
-                     this version cannot read; its modifications cannot be applied"
+                     this version cannot read"
                 ),
                 Some(v) => format!(
                     "the sidecar was written by a newer version of the app (format v{v}); open \
