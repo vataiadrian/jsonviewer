@@ -117,12 +117,15 @@ fn main() -> eframe::Result {
         || "jsonviewer".to_owned(),
         |n| format!("{} — jsonviewer", n.to_string_lossy()),
     );
+    // A scripted GUI test (JV_UI_MAP) must not take the focus from what the person is doing.
+    let scripted = std::env::var_os("JV_UI_MAP").is_some();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(title)
             .with_inner_size([1100.0, 760.0])
             .with_min_inner_size([480.0, 320.0])
-            .with_drag_and_drop(true),
+            .with_drag_and_drop(true)
+            .with_active(!scripted),
         persist_window: !measuring,
         ..Default::default()
     };
