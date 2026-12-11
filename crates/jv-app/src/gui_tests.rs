@@ -1893,3 +1893,44 @@ fn big_format_document_and_save() {
     );
     let _ = std::fs::remove_file(&f);
 }
+
+/// Typing into the search field of the editable text view (and its Enter) goes into the field
+/// only.
+#[test]
+fn typing_in_the_search_field_does_not_edit_the_text_view() {
+    let f = fixture("search-raw.json", "{\n  \"status\": \"ok\"\n}\n");
+    let mut h = harness(Some(f));
+    settle(&mut h, "index finished", indexed);
+    h.state_mut().text_view = true;
+    h.state_mut().formatted = Some(false);
+    h.run_steps(3);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::F);
+    h.run_steps(3);
+    // As a window delivers them: the key, then its text, then the release.
+    for (c, k) in "error"
+        .chars()
+        .zip([Key::E, Key::R, Key::R, Key::O, Key::R])
+    {
+        let key = |pressed| egui::Event::Key {
+            key: k,
+            physical_key: Some(k),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        h.event(key(true));
+        h.event(egui::Event::Text(c.to_string()));
+        h.step();
+        h.event(key(false));
+        h.step();
+    }
+    h.run_steps(3);
+    // Enter runs the search; the field lets go of the focus on that frame, the key is still its.
+    h.key_press(Key::Enter);
+    settle(&mut h, "search finished", |a| {
+        a.search.query.is_some() && a.search.done
+    });
+    let d = h.state().doc.as_ref().unwrap();
+    assert!(!d.src.map.is_dirty(), "the keys went into the document");
+    assert_eq!(h.state().search.text, "error");
+}

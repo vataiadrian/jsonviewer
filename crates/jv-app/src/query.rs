@@ -1541,7 +1541,8 @@ impl QueryUi {
             editor.request_focus();
             self.focus = false;
         }
-        let mut focused = editor.has_focus();
+        // A field that let go of the focus this frame still owns this frame's keys.
+        let mut focused = editor.has_focus() || editor.lost_focus();
         if self.scope == Scope::Stream {
             ui.horizontal(|ui| {
                 ui.label("Prefilter");
@@ -1561,7 +1562,7 @@ impl QueryUi {
                          the form select(.field == \"text\"). A wrong prefilter drops results.",
                     );
                 crate::a11y::name(&field, "Prefilter");
-                focused |= field.has_focus();
+                focused |= field.has_focus() || field.lost_focus();
             });
         }
         if self.help {

@@ -2568,7 +2568,12 @@ impl App {
                         self.search.focus = false;
                     }
                     let fields = [Some(&resp), value_resp.as_ref()];
-                    self.search.has_focus = fields.iter().flatten().any(|r| r.has_focus());
+                    // A field that let go of the focus this frame (Enter, Tab) still owns this
+                    // frame's keys: the text view must not see that Enter as a new line.
+                    self.search.has_focus = fields
+                        .iter()
+                        .flatten()
+                        .any(|r| r.has_focus() || r.lost_focus());
                     let entered = fields.iter().flatten().any(|r| r.lost_focus())
                         && ui.input(|i| i.key_pressed(Key::Enter));
                     if entered {
