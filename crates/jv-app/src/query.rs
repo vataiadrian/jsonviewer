@@ -784,6 +784,7 @@ impl QueryUi {
             prefilter: prefilter.map(|(p, _)| p),
             sink,
             index: None,
+            spill: d.src.spill_path().map(std::path::Path::to_path_buf),
             pieces,
             add,
         };

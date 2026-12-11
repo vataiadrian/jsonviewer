@@ -350,7 +350,13 @@ fn read(
         Mode::Single | Mode::Document => return Err("not a stream job".into()),
     };
     let file = std::fs::File::open(&job.base).map_err(|e| format!("cannot read the input: {e}"))?;
-    let mut r = PieceReader::from_parts(file, job.pieces.clone(), job.add.clone());
+    let mut r = PieceReader::from_parts(file, job.pieces.clone(), job.add.clone()).with_spill(
+        job.spill
+            .as_ref()
+            .map(std::fs::File::open)
+            .transpose()
+            .map_err(|e| format!("cannot read the spill file: {e}"))?,
+    );
     let mut ship = |b: Batch| -> bool {
         tokens.recv().is_ok() && !stop.load(Ordering::Relaxed) && batches.send(b).is_ok()
     };

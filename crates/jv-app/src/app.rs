@@ -274,6 +274,9 @@ pub struct App {
     pub text_view: bool,
     /// Text view: short leaf containers on one line (persisted, on by default).
     pub inline: bool,
+    /// The raw, editable text view instead of the formatted one. Temporary (`JV_RAW_VIEW=1`)
+    /// until the Formatted toggle replaces it.
+    pub raw_view: bool,
     /// User setting: pread mode instead of mmap (persisted; default per platform, see
     /// [`PREAD_DEFAULT`]). `--no-mmap` / `--mmap` override it for one run.
     pub prefer_pread: bool,
@@ -348,6 +351,7 @@ impl App {
                 .storage
                 .and_then(|s| eframe::get_value::<bool>(s, TEXT_VIEW_KEY))
                 .unwrap_or(true),
+            raw_view: crate::rawview::raw_view_requested(),
             inline: cc
                 .storage
                 .and_then(|s| eframe::get_value::<bool>(s, INLINE_KEY))
@@ -2413,7 +2417,11 @@ impl App {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if self.text_view
                     && let Some(d) = &self.doc
-                    && let Some(pos) = &d.text.status
+                    && let Some(pos) = if self.raw_view {
+                        &d.raw.status
+                    } else {
+                        &d.text.status
+                    }
                 {
                     // Like an editor's status bar: position, indentation, encoding, line ends.
                     if width > 640.0 {
@@ -2632,7 +2640,13 @@ impl eframe::App for App {
                     Some(d) if self.text_view => {
                         self.was_text = true;
                         let layout = jv_core::nav::lines::Layout { inline: self.inline };
-                        actions = d.show_text(ui, &pal, keyboard, editing, layout);
+                        // Until the Formatted toggle lands (UI thread): JV_RAW_VIEW=1 shows the
+                        // raw, editable text view instead of the formatted one.
+                        actions = if self.raw_view {
+                            d.show_raw(ui, &pal, keyboard)
+                        } else {
+                            d.show_text(ui, &pal, keyboard, editing, layout)
+                        };
                     }
                     Some(d) => {
                         // Back from the text view: the tree opens at the text cursor's node.
@@ -2676,6 +2690,9 @@ impl eframe::App for App {
             m.end(&ctx);
         }
         self.last_frame_cpu = frame_start.elapsed();
+        if let Some(d) = &mut self.doc {
+            crate::rawview::log_frame(d, self.last_frame_cpu);
+        }
     }
 
     /// Scripted tests (JV_UI_MAP): see [`crate::ui_map::UiMap::filter_input`].

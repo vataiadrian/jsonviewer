@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 4e373e4ecf90873af620c174385d12e8541dd4738bb94915401dc698eefd02f6 # shrinks to base = [], acts = [Splice(0, 0, [97], None), Splice(0, 1, [], None), Write(true)]
+cc b0bee2474e32edf9eadc402fc9762b11172165c0f36d885962e2884098984b16 # shrinks to base = [48], acts = [Splice(0, 1, [], None), Write(true)]
+cc fd71c779acc6b83d3f76edcdff76970288ed0fe91217c8a78c30f4fd61d76144 # shrinks to base = [], acts = [Spill(0, 0, [97]), Spill(0, 0, [])]

@@ -6,7 +6,7 @@
 //! from byte 8192: `[u32 len][u8 kind][payload][u32 crc32(kind ‖ payload)]`.
 
 use super::inplace::{Block, Intent};
-use super::map::{EditMap, RowSplice, Snapshot, Splice, Txn};
+use super::map::{EditMap, Group, RowSplice, Snapshot, Splice, Txn};
 use super::patch::{ChildDelta, ContainerId, ExtraCheckpoint, OverlayContainer};
 use super::pieces::{Anchor, Buf, Piece};
 use super::shift::{ShiftPlan, Step};
@@ -22,7 +22,11 @@ pub const MAGIC: [u8; 8] = *b"JVEDIT\0\x1A";
 /// index, which would not survive the reindex after an in-place write. 3: may contain `K_BATCH`
 /// records. A sidecar is written as version 2 until its first batch, so a journal without
 /// batches stays readable by older builds; both versions are read.
-pub const VERSION: u16 = 3;
+pub const VERSION: u16 = 5;
+/// The first version with text edits (`K_TEXT`).
+const VERSION_TEXT: u16 = 4;
+/// The first version with batches.
+const VERSION_BATCH: u16 = 3;
 const VERSION_PLAIN: u16 = 2;
 pub(crate) const SLOT: usize = 4096;
 /// Bytes a sidecar needs before even one header slot can be read: a shorter one was cut short.
@@ -42,6 +46,13 @@ const K_REDO: u8 = 4;
 const K_SNAPSHOT: u8 = 5;
 /// A transaction of several splices (a batch; version 3).
 const K_BATCH: u8 = 6;
+/// A text edit, replayed through `EditMap::splice_text` (version 4).
+const K_TEXT: u8 = 7;
+/// The leading bytes of a text edit too big for one record; the `K_TEXT` that follows carries
+/// the rest (version 5).
+const K_TEXT_PART: u8 = 8;
+/// A text edit whose bytes are in the spill file (version 5): path, span and CRC.
+const K_SPILL: u8 = 9;
 const K_INTENT: u8 = 10;
 const K_SHIFT: u8 = 20;
 const K_STEP: u8 = 21;
@@ -111,6 +122,122 @@ fn read_at(f: &File, buf: &mut [u8], off: u64) -> io::Result<usize> {
     #[cfg(windows)]
     {
         std::os::windows::fs::FileExt::seek_read(f, buf, off)
+    }
+}
+
+fn write_all_at(f: &File, mut buf: &[u8], mut off: u64) -> io::Result<()> {
+    while !buf.is_empty() {
+        #[cfg(unix)]
+        let n = std::os::unix::fs::FileExt::write_at(f, buf, off)?;
+        #[cfg(windows)]
+        let n = std::os::windows::fs::FileExt::seek_write(f, buf, off)?;
+        if n == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        buf = buf.get(n..).unwrap_or(&[]);
+        off += n as u64;
+    }
+    Ok(())
+}
+
+/// Writes queued and not done yet, the first error, and its wake-up.
+type Queue = (
+    std::sync::Mutex<(usize, Option<io::Error>)>,
+    std::sync::Condvar,
+);
+
+/// A writer thread for [`SidecarWriter::background`]: positioned writes in order, off the
+/// caller's thread. The first failure stops it; the error comes back from the next call.
+struct Background {
+    tx: Option<std::sync::mpsc::Sender<(u64, Vec<u8>)>>,
+    /// Writes queued and not done yet, and the first error.
+    state: std::sync::Arc<Queue>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Background {
+    fn start(file: File) -> io::Result<Self> {
+        let (tx, rx) = std::sync::mpsc::channel::<(u64, Vec<u8>)>();
+        let state = std::sync::Arc::new((
+            std::sync::Mutex::new((0usize, None::<io::Error>)),
+            std::sync::Condvar::new(),
+        ));
+        let st = state.clone();
+        let thread = std::thread::Builder::new()
+            .name("jv-sidecar".into())
+            .spawn(move || {
+                for (off, bytes) in rx {
+                    let failed = st.0.lock().map(|g| g.1.is_some()).unwrap_or(true);
+                    let r = if failed {
+                        Ok(())
+                    } else {
+                        write_all_at(&file, &bytes, off)
+                    };
+                    if let Ok(mut g) = st.0.lock() {
+                        g.0 = g.0.saturating_sub(1);
+                        if let Err(e) = r
+                            && g.1.is_none()
+                        {
+                            g.1 = Some(e);
+                        }
+                        st.1.notify_all();
+                    }
+                }
+            })?;
+        Ok(Self {
+            tx: Some(tx),
+            state,
+            thread: Some(thread),
+        })
+    }
+
+    fn send(&self, off: u64, bytes: Vec<u8>) -> io::Result<()> {
+        let mut g = self
+            .state
+            .0
+            .lock()
+            .map_err(|_| io::Error::other("sidecar writer"))?;
+        if let Some(e) = &g.1 {
+            return Err(io::Error::new(e.kind(), e.to_string()));
+        }
+        let tx = self
+            .tx
+            .as_ref()
+            .ok_or_else(|| io::Error::other("sidecar writer"))?;
+        tx.send((off, bytes))
+            .map_err(|_| io::Error::other("the sidecar writer thread is gone"))?;
+        g.0 += 1;
+        Ok(())
+    }
+
+    /// Waits until every queued write is done.
+    fn drain(&self) -> io::Result<()> {
+        let mut g = self
+            .state
+            .0
+            .lock()
+            .map_err(|_| io::Error::other("sidecar writer"))?;
+        while g.0 > 0 {
+            g = self
+                .state
+                .1
+                .wait(g)
+                .map_err(|_| io::Error::other("sidecar writer"))?;
+        }
+        match &g.1 {
+            Some(e) => Err(io::Error::new(e.kind(), e.to_string())),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for Background {
+    fn drop(&mut self) {
+        // Closing the channel ends the thread after the queued writes.
+        self.tx = None;
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
     }
 }
 
@@ -367,6 +494,10 @@ impl W {
                 self.u8(1);
                 self.u64(o);
             }
+            Anchor::Spill(o) => {
+                self.u8(3);
+                self.u64(o);
+            }
             Anchor::End => {
                 self.u8(2);
                 self.u64(0);
@@ -374,7 +505,11 @@ impl W {
         }
     }
     fn piece(&mut self, p: &Piece) {
-        self.u8(u8::from(p.buf == Buf::Add));
+        self.u8(match p.buf {
+            Buf::Orig => 0,
+            Buf::Add => 1,
+            Buf::Spill => 2,
+        });
         self.u64(p.start);
         self.u64(p.len);
     }
@@ -580,11 +715,16 @@ impl R<'_> {
             0 => Some(Anchor::Orig(v)),
             1 => Some(Anchor::Add(v)),
             2 => Some(Anchor::End),
+            3 => Some(Anchor::Spill(v)),
             _ => None,
         }
     }
     fn piece(&mut self) -> Option<Piece> {
-        let buf = if self.u8()? == 1 { Buf::Add } else { Buf::Orig };
+        let buf = match self.u8()? {
+            1 => Buf::Add,
+            2 => Buf::Spill,
+            _ => Buf::Orig,
+        };
         Some(Piece {
             buf,
             start: self.u64()?,
@@ -750,6 +890,31 @@ pub enum Record {
         bytes: Vec<u8>,
     },
     Txn(Box<Txn>),
+    /// A text edit: `bytes` were appended to the add buffer at `off` and replaced logical
+    /// `[at, at + remove)`.
+    Text {
+        off: u64,
+        at: u64,
+        remove: u64,
+        bytes: Vec<u8>,
+        group: Group,
+    },
+    /// Leading bytes of the next `Text` (`off`: where they go in the add buffer): an insert
+    /// too big for one record is split over several.
+    TextPart {
+        off: u64,
+        bytes: Vec<u8>,
+    },
+    /// A text edit with spilled bytes: logical `[at, at + remove)` became spill-file
+    /// `[start, start + len)` (CRC `crc`) of the file at `path`.
+    Spill {
+        path: PathBuf,
+        at: u64,
+        remove: u64,
+        start: u64,
+        len: u64,
+        crc: u32,
+    },
     Undo(u64),
     Redo(u64),
     /// Pending state that remained after a commit (E2).
@@ -782,6 +947,18 @@ fn encode_record(kind: u8, payload: &[u8]) -> Vec<u8> {
     out
 }
 
+impl Record {
+    /// The add-buffer bytes the record appends (`K_ADD`, `K_TEXT`).
+    pub fn add_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Add { bytes, .. } | Self::Text { bytes, .. } | Self::TextPart { bytes, .. } => {
+                Some(bytes)
+            }
+            _ => None,
+        }
+    }
+}
+
 fn decode_record(kind: u8, p: &[u8]) -> Option<Record> {
     let mut r = R { b: p, i: 0 };
     let rec = match kind {
@@ -791,6 +968,29 @@ fn decode_record(kind: u8, p: &[u8]) -> Option<Record> {
         },
         K_TXN => Record::Txn(Box::new(r.txn(false)?)),
         K_BATCH => Record::Txn(Box::new(r.txn(true)?)),
+        K_TEXT => Record::Text {
+            off: r.u64()?,
+            at: r.u64()?,
+            remove: r.u64()?,
+            group: match r.u8()? {
+                0 => Group::New,
+                1 => Group::Typing(r.u64()?),
+                _ => return None,
+            },
+            bytes: r.bytes()?,
+        },
+        K_TEXT_PART => Record::TextPart {
+            off: r.u64()?,
+            bytes: r.bytes()?,
+        },
+        K_SPILL => Record::Spill {
+            path: PathBuf::from(String::from_utf8(r.bytes()?).ok()?),
+            at: r.u64()?,
+            remove: r.u64()?,
+            start: r.u64()?,
+            len: r.u64()?,
+            crc: u32::try_from(r.u64()?).ok()?,
+        },
         K_UNDO => Record::Undo(r.u64()?),
         K_REDO => Record::Redo(r.u64()?),
         K_SNAPSHOT => Record::Snapshot(Box::new(r.snapshot()?)),
@@ -886,9 +1086,12 @@ pub fn read(path: &Path) -> io::Result<Option<Loaded>> {
 /// with only add-buffer bytes, or nothing at all, is not "everything undone": it lost its
 /// records.
 pub fn has_history(records: &[Record]) -> bool {
-    records
-        .iter()
-        .any(|r| matches!(r, Record::Txn(_) | Record::Snapshot(_)))
+    records.iter().any(|r| {
+        matches!(
+            r,
+            Record::Txn(_) | Record::Text { .. } | Record::Spill { .. } | Record::Snapshot(_)
+        )
+    })
 }
 
 /// Number of whole records in `file` between the header slots and `end`.
@@ -912,7 +1115,14 @@ fn count_records(file: &mut File, end: u64) -> io::Result<u64> {
 /// returns how many went through (the rest are to be dropped; the file is to be truncated
 /// there).
 pub fn replay(map: &mut EditMap, records: &[Record]) -> (usize, Option<String>) {
+    // The parts of a big text edit, until its `Text` record (one `n` covers them all: a cut
+    // inside the run drops the whole edit).
+    let mut staged: Vec<u8> = Vec::new();
+    let mut run_start = 0usize;
     for (n, r) in records.iter().enumerate() {
+        if !staged.is_empty() && !matches!(r, Record::TextPart { .. } | Record::Text { .. }) {
+            return (run_start, Some("a split text edit is incomplete".into()));
+        }
         let res = match r {
             Record::Add { off, bytes } => {
                 if *off == map.add.len() as u64 {
@@ -926,6 +1136,63 @@ pub fn replay(map: &mut EditMap, records: &[Record]) -> (usize, Option<String>) 
                 }
             }
             Record::Txn(t) => map.replay((**t).clone()),
+            Record::TextPart { off, bytes } => {
+                if staged.is_empty() {
+                    run_start = n;
+                }
+                if *off == map.add.len() as u64 + staged.len() as u64 {
+                    staged.extend_from_slice(bytes);
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "add buffer offset mismatch ({off} ≠ {})",
+                        map.add.len() + staged.len()
+                    ))
+                }
+            }
+            Record::Text {
+                off,
+                at,
+                remove,
+                bytes,
+                group,
+            } => {
+                if *off == map.add.len() as u64 {
+                    let r = if staged.is_empty() {
+                        map.splice_text(*at, *remove, bytes, *group)
+                    } else {
+                        let mut all = std::mem::take(&mut staged);
+                        all.extend_from_slice(bytes);
+                        map.splice_text(*at, *remove, &all, *group)
+                    };
+                    r.map(|_| ()).map_err(|e| e.to_string())
+                } else {
+                    Err(format!(
+                        "add buffer offset mismatch ({off} ≠ {})",
+                        map.add.len()
+                    ))
+                }
+            }
+            Record::Spill {
+                path,
+                at,
+                remove,
+                start,
+                len,
+                crc,
+            } => (|| {
+                map.attach_spill(path)
+                    .map_err(|e| format!("the spill file cannot be opened: {e}"))?;
+                let f = map.spill.as_ref().ok_or("no spill file")?;
+                // A short or changed spill file: the record is torn, not wrong bytes.
+                match f.crc_of(*start, *len) {
+                    Ok(c) if c == *crc => {}
+                    _ => return Err("the spill file does not hold the edit's bytes".to_owned()),
+                }
+                map.splice_spill(*at, *remove, &EditMap::spill_span(*start, *len, *crc))
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            })(),
             Record::Undo(seq) => match map.applied().last() {
                 Some(t) if t.seq == *seq => {
                     map.undo();
@@ -951,8 +1218,11 @@ pub fn replay(map: &mut EditMap, records: &[Record]) -> (usize, Option<String>) 
             }
         };
         if let Err(e) = res {
-            return (n, Some(e));
+            return (if staged.is_empty() { n } else { run_start }, Some(e));
         }
+    }
+    if !staged.is_empty() {
+        return (run_start, Some("a split text edit is incomplete".into()));
     }
     (records.len(), None)
 }
@@ -976,6 +1246,14 @@ pub struct SidecarWriter {
     header: Option<(Header, usize)>,
     /// Records in the journal (goes into the header after each logged record).
     count: u64,
+    /// Created and never made durable yet: nothing of it survives a power loss, so ordering
+    /// flushes are pointless; the first durability point flushes the file and its directory
+    /// entry. Keeps the first keystroke free of fsyncs.
+    fresh: std::cell::Cell<bool>,
+    /// End of the journal (where the next record goes).
+    end: u64,
+    /// Records and header marks are written by this thread ([`Self::background`]).
+    bg: Option<Background>,
 }
 
 impl SidecarWriter {
@@ -1007,8 +1285,6 @@ impl SidecarWriter {
         };
         file.write_all(&header.encode(VERSION_PLAIN))?;
         file.write_all(&[0u8; SLOT])?;
-        file.sync_all()?;
-        sync_dir(path);
         Ok(Self {
             file,
             path: path.to_path_buf(),
@@ -1016,6 +1292,9 @@ impl SidecarWriter {
             version: VERSION_PLAIN,
             header: Some((header, 0)),
             count: 0,
+            fresh: std::cell::Cell::new(true),
+            end: RECORDS_AT,
+            bg: None,
         })
     }
 
@@ -1034,6 +1313,9 @@ impl SidecarWriter {
             version,
             header: current.map(|(h, _, slot)| (h, slot)),
             count,
+            fresh: std::cell::Cell::new(false),
+            end: valid_end,
+            bg: None,
         };
         // A cut tail (or an older sidecar without a count): the header states what is left.
         if w.header
@@ -1044,6 +1326,35 @@ impl SidecarWriter {
             w.file.sync_data()?;
         }
         Ok(w)
+    }
+
+    /// From now on records and header marks are written on a thread of their own: a logging
+    /// call only queues them, so a slow disk (or a virus scanner) never stalls the caller. The
+    /// durability points and every call that reads the file wait for the queue first; a write
+    /// error comes back from the next call.
+    pub fn background(&mut self) -> io::Result<()> {
+        if self.bg.is_none() {
+            self.bg = Some(Background::start(self.file.try_clone()?)?);
+        }
+        Ok(())
+    }
+
+    /// Positioned write, queued in background mode.
+    fn write_at(&mut self, off: u64, bytes: Vec<u8>) -> io::Result<()> {
+        match &self.bg {
+            Some(bg) => bg.send(off, bytes),
+            None => write_all_at(&self.file, &bytes, off),
+        }
+    }
+
+    /// Waits for the queued writes (before the file is read by its path).
+    pub fn settle(&self) -> io::Result<()> {
+        self.drain()
+    }
+
+    /// The queued writes are done (nothing queued without [`Self::background`]).
+    fn drain(&self) -> io::Result<()> {
+        self.bg.as_ref().map_or(Ok(()), Background::drain)
     }
 
     /// Writes the record count into the header (the other slot, so the previous header stays
@@ -1058,12 +1369,9 @@ impl SidecarWriter {
             ..h.clone()
         };
         let other = 1 - *slot;
-        let end = self.file.stream_position()?;
-        self.file.seek(SeekFrom::Start((other * SLOT) as u64))?;
-        self.file.write_all(&next.encode(self.version))?;
-        self.file.seek(SeekFrom::Start(end))?;
+        let bytes = next.encode(self.version);
         self.header = Some((next, other));
-        Ok(())
+        self.write_at((other * SLOT) as u64, bytes)
     }
 
     /// The valid header of the file and its version (the position is left at the slots' end).
@@ -1074,15 +1382,15 @@ impl SidecarWriter {
         Ok(Header::best(&slots))
     }
 
-    /// Version 3 in the header before the first `K_BATCH` record (new slot, flushed): an older
-    /// build then refuses the journal instead of cutting it at the unknown record.
-    fn allow_batches(&mut self) -> io::Result<()> {
-        if self.version >= VERSION {
+    /// Raise the header version before the first record that needs it (`K_BATCH`: 3, `K_TEXT`:
+    /// 4; new slot, flushed): an older build then refuses the journal instead of cutting it at the
+    /// unknown record.
+    fn require(&mut self, version: u16) -> io::Result<()> {
+        if self.version >= version {
             return Ok(());
         }
-        let end = self.file.stream_position()?;
+        self.drain()?;
         let header = Self::header_of(&mut self.file)?;
-        self.file.seek(SeekFrom::Start(end))?;
         let Some((mut h, _, _)) = header else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1090,7 +1398,7 @@ impl SidecarWriter {
             ));
         };
         h.seq += 1;
-        self.version = VERSION;
+        self.version = version;
         self.update_header(&h)
     }
 
@@ -1099,7 +1407,10 @@ impl SidecarWriter {
     }
 
     fn put(&mut self, kind: u8, payload: &[u8]) -> io::Result<()> {
-        self.file.write_all(&encode_record(kind, payload))?;
+        let rec = encode_record(kind, payload);
+        let len = rec.len() as u64;
+        self.write_at(self.end, rec)?;
+        self.end += len;
         self.count += 1;
         Ok(())
     }
@@ -1108,8 +1419,18 @@ impl SidecarWriter {
     /// transaction (`K_TXN`, or `K_BATCH` for several splices). Survives a process crash (OS
     /// cache); [`Self::sync`] (Ctrl+S) protects against power loss.
     pub fn log_txn(&mut self, add: &[u8], t: &Txn) -> io::Result<()> {
+        if t.splices
+            .iter()
+            .flat_map(|s| s.removed.iter().chain(&s.inserted))
+            .any(|p| p.buf == Buf::Spill)
+        {
+            // The record cannot name the spill file: that step stays out of crash recovery.
+            return Err(io::Error::other(
+                "a transaction with spilled bytes is journaled with log_spill only",
+            ));
+        }
         if t.is_batch() {
-            self.allow_batches()?;
+            self.require(VERSION_BATCH)?;
         }
         let from = usize::try_from(self.add_logged).unwrap_or(usize::MAX);
         if let Some(new) = add.get(from..) {
@@ -1132,6 +1453,84 @@ impl SidecarWriter {
         self.mark()
     }
 
+    /// A text edit just made with [`EditMap::splice_text`]: its `inserted` bytes are the end of
+    /// `add`. Earlier unjournaled add bytes go first (`K_ADD`), then a `K_TEXT` record that
+    /// carries the new bytes itself.
+    pub fn log_text(
+        &mut self,
+        add: &[u8],
+        at: u64,
+        remove: u64,
+        inserted: u64,
+        group: Group,
+    ) -> io::Result<()> {
+        let big = inserted > ADD_CHUNK as u64;
+        self.require(if big { VERSION } else { VERSION_TEXT })?;
+        let split = (add.len() as u64).saturating_sub(inserted);
+        let from = usize::try_from(self.add_logged).unwrap_or(usize::MAX);
+        let split_ix = usize::try_from(split).unwrap_or(usize::MAX);
+        if let Some(new) = add.get(from..split_ix) {
+            for chunk in new.chunks(ADD_CHUNK) {
+                let mut w = W(Vec::with_capacity(chunk.len() + 16));
+                w.u64(self.add_logged);
+                w.bytes(chunk);
+                self.put(K_ADD, &w.0)?;
+                self.add_logged += chunk.len() as u64;
+            }
+        }
+        let mut bytes = add.get(split_ix..).unwrap_or(&[]);
+        // A record holds at most 64 MiB: the leading bytes of a bigger insert go first.
+        let start = self.add_logged;
+        while bytes.len() > ADD_CHUNK {
+            let (head, rest) = bytes.split_at(ADD_CHUNK);
+            let mut w = W(Vec::with_capacity(head.len() + 16));
+            w.u64(self.add_logged);
+            w.bytes(head);
+            self.put(K_TEXT_PART, &w.0)?;
+            self.add_logged += head.len() as u64;
+            bytes = rest;
+        }
+        let mut w = W(Vec::with_capacity(bytes.len() + 48));
+        w.u64(start);
+        w.u64(at);
+        w.u64(remove);
+        match group {
+            Group::New => w.u8(0),
+            Group::Typing(g) => {
+                w.u8(1);
+                w.u64(g);
+            }
+        }
+        w.bytes(bytes);
+        self.put(K_TEXT, &w.0)?;
+        self.add_logged += bytes.len() as u64;
+        self.mark()
+    }
+
+    /// A text edit made with [`EditMap::splice_spill`]: only the reference goes into the
+    /// journal (the bytes are in the spill file, written before this record).
+    pub fn log_spill(
+        &mut self,
+        path: &Path,
+        at: u64,
+        remove: u64,
+        span: &super::map::SpillSpan,
+    ) -> io::Result<()> {
+        self.require(VERSION)?;
+        let p = path
+            .to_str()
+            .ok_or_else(|| io::Error::other("the spill path is not valid UTF-8"))?;
+        let mut w = W(Vec::with_capacity(p.len() + 48));
+        w.bytes(p.as_bytes());
+        w.u64(at);
+        w.u64(remove);
+        w.u64(span.start);
+        w.u64(span.len);
+        w.u64(u64::from(span.crc));
+        self.put(K_SPILL, &w.0)?;
+        self.mark()
+    }
+
     pub fn log_undo(&mut self, seq: u64) -> io::Result<()> {
         self.put(K_UNDO, &seq.to_le_bytes())?;
         self.mark()
@@ -1144,12 +1543,12 @@ impl SidecarWriter {
 
     /// In-place write intent + flush. Returns the record's START (truncate here on abort).
     pub fn log_intent(&mut self, i: &Intent) -> io::Result<u64> {
-        let at = self.file.stream_position()?;
+        let at = self.end;
         let mut w = W(Vec::new());
         w.intent(i);
         self.put(K_INTENT, &w.0)?;
         self.mark()?;
-        self.file.sync_data()?;
+        self.durable()?;
         Ok(at)
     }
 
@@ -1159,7 +1558,7 @@ impl SidecarWriter {
         w.shift(s);
         self.put(K_SHIFT, &w.0)?;
         self.mark()?;
-        self.file.sync_data()
+        self.durable()
     }
 
     /// One tail-shift step + flush (BEFORE writing the .json).
@@ -1168,32 +1567,35 @@ impl SidecarWriter {
         w.step(s);
         self.put(K_STEP, &w.0)?;
         self.mark()?;
-        self.file.sync_data()
+        self.durable()
     }
 
     /// Commit point of the reflink swap + flush (E3): from here on `.jvnew` is the document.
     pub fn log_replace(&mut self, new_len: u64) -> io::Result<()> {
         self.put(K_REPLACE, &new_len.to_le_bytes())?;
         self.mark()?;
-        self.file.sync_data()
+        self.durable()
     }
 
     /// Truncate the journal (removes a withdrawn intent).
     pub fn truncate_to(&mut self, end: u64) -> io::Result<()> {
+        self.drain()?;
         self.file.set_len(end)?;
         self.count = count_records(&mut self.file, end)?;
-        self.file.seek(SeekFrom::Start(end))?;
+        self.end = end;
         self.mark()?;
-        self.file.sync_data()
+        self.durable()
     }
 
     /// New header into the OTHER slot (the old one stays intact until the new one is durable).
     pub fn update_header(&mut self, header: &Header) -> io::Result<()> {
-        let end = self.file.stream_position()?;
         // The slot NOT holding the current header (`create` writes slot A whatever the seq).
         let current = match &self.header {
             Some((h, slot)) => Some((h.seq, *slot)),
-            None => Self::header_of(&mut self.file)?.map(|(h, _, slot)| (h.seq, slot)),
+            None => {
+                self.drain()?;
+                Self::header_of(&mut self.file)?.map(|(h, _, slot)| (h.seq, slot))
+            }
         };
         let slot = match current {
             Some((_, 0)) => 1,
@@ -1206,11 +1608,13 @@ impl SidecarWriter {
             records: Some(self.count),
             ..header.clone()
         };
-        self.file.seek(SeekFrom::Start((slot * SLOT) as u64))?;
-        self.file.write_all(&header.encode(self.version))?;
-        self.file.sync_data()?;
-        self.file.seek(SeekFrom::Start(end))?;
+        self.write_at((slot * SLOT) as u64, header.encode(self.version))?;
         self.header = Some((header, slot));
+        // Ordering point: the old slot stays valid until this one is on disk.
+        if !self.fresh.get() {
+            self.drain()?;
+            self.file.sync_data()?;
+        }
         Ok(())
     }
 
@@ -1234,8 +1638,9 @@ impl SidecarWriter {
         s.snapshot(snap);
         w.put(K_SNAPSHOT, &s.0)?;
         w.mark()?;
+        w.drain()?;
         w.file.sync_all()?;
-        let end = w.file.stream_position()?;
+        let end = w.end;
         drop(w);
         std::fs::rename(&tmp, path)?;
         sync_dir(path);
@@ -1246,13 +1651,27 @@ impl SidecarWriter {
 
     /// Durability point (`FlushFileBuffers` / `fsync`).
     pub fn sync(&self) -> io::Result<()> {
-        self.file.sync_data()
+        self.durable()
+    }
+
+    /// Everything written so far survives a power loss; the first time also the file's
+    /// metadata and directory entry.
+    fn durable(&self) -> io::Result<()> {
+        self.drain()?;
+        if self.fresh.get() {
+            self.file.sync_all()?;
+            sync_dir(&self.path);
+            self.fresh.set(false);
+            Ok(())
+        } else {
+            self.file.sync_data()
+        }
     }
 
     /// Delete the sidecar (all edits undone / discarded).
     pub fn delete(self) -> io::Result<()> {
         let path = self.path.clone();
-        drop(self.file);
+        drop(self);
         std::fs::remove_file(&path)?;
         sync_dir(&path);
         Ok(())

@@ -163,6 +163,11 @@ impl ShiftPlan {
                     read_exact_at(f, &mut buf, from)?;
                     out.extend_from_slice(&buf);
                 }
+                Buf::Spill => {
+                    return Err(io::Error::other(
+                        "a tail shift cannot write spilled bytes; save instead",
+                    ));
+                }
             }
             pos = end;
         }
@@ -355,7 +360,7 @@ pub fn pending_at(side: &Path) -> Option<Resume> {
     };
     let mut add = Vec::new();
     for r in l.records.get(..at).unwrap_or(&[]) {
-        if let Record::Add { bytes, .. } = r {
+        if let Some(bytes) = r.add_bytes() {
             add.extend_from_slice(bytes);
         }
     }
