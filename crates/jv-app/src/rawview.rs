@@ -494,7 +494,9 @@ impl OpenDoc {
         }
 
         // Keyboard and text input.
-        let focused = resp.has_focus();
+        // Like the formatted view: the keys are ours whenever no text field has them (a toolbar
+        // button keeping the focus after a click must not take typing away).
+        let focused = keyboard;
         let inputs: Vec<In> = if focused {
             ui.input_mut(|i| {
                 let mut out = Vec::new();
