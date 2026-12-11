@@ -519,9 +519,14 @@ fn palette_row(ui: &mut egui::Ui, a: &Action, selected: bool, enabled: bool) -> 
 pub fn show_shortcuts(ctx: &egui::Context) -> bool {
     let id = egui::Id::unique("jv-shortcuts");
     let mut close = false;
-    let resp = egui::Modal::new(id).show(ctx, |ui| {
-        let r = ctx.content_rect();
-        ui.set_width((r.width() - 80.0).clamp(300.0, 760.0));
+    let r = ctx.content_rect();
+    // Anchored at the top with a fixed width: centred, a first frame of unknown size put the
+    // sheet half off-screen.
+    let area = egui::Modal::default_area(id).anchor(Align2::CENTER_TOP, [0.0, 24.0]);
+    let resp = egui::Modal::new(id).area(area).show(ctx, |ui| {
+        let width = (r.width() - 48.0).clamp(300.0, 900.0);
+        ui.set_width(width);
+        ui.set_max_width(width);
         ui.horizontal(|ui| {
             ui.heading("Keyboard shortcuts");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -538,28 +543,38 @@ pub fn show_shortcuts(ctx: &egui::Context) -> bool {
             shortcut(Cmd::Palette).unwrap_or_default()
         ));
         ui.separator();
+        let height = (r.height() - 150.0).max(120.0);
         egui::ScrollArea::vertical()
-            .max_height(r.height() - 160.0)
+            .max_height(height)
+            .min_scrolled_height(height)
+            .auto_shrink([false, true])
             .show(ui, |ui| {
+                // Fixed key and name columns, so every group lines up; the help wraps.
+                let key_w = (width * 0.26).min(220.0);
+                let name_w = (width * 0.27).min(240.0);
                 for g in Group::ALL {
+                    ui.add_space(4.0);
                     ui.label(RichText::new(g.title()).strong());
-                    egui::Grid::new(("jv-keys", g.title()))
-                        .num_columns(3)
-                        .spacing([16.0, 4.0])
-                        .striped(true)
-                        .show(ui, |ui| {
-                            for a in ACTIONS.iter().filter(|a| a.group == g) {
-                                let keys = a.keys_text();
-                                ui.label(
-                                    RichText::new(if keys.is_empty() { "—" } else { &keys })
-                                        .monospace(),
+                    for a in ACTIONS.iter().filter(|a| a.group == g) {
+                        let keys = a.keys_text();
+                        ui.horizontal_top(|ui| {
+                            ui.allocate_ui(egui::vec2(key_w, 0.0), |ui| {
+                                ui.set_min_width(key_w);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(if keys.is_empty() { "—" } else { &keys })
+                                            .monospace(),
+                                    )
+                                    .wrap(),
                                 );
-                                ui.label(a.name);
-                                ui.weak(a.help);
-                                ui.end_row();
-                            }
+                            });
+                            ui.allocate_ui(egui::vec2(name_w, 0.0), |ui| {
+                                ui.set_min_width(name_w);
+                                ui.add(egui::Label::new(a.name).wrap());
+                            });
+                            ui.add(egui::Label::new(RichText::new(a.help).weak()).wrap());
                         });
-                    ui.add_space(6.0);
+                    }
                 }
             });
     });
