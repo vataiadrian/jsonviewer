@@ -2467,10 +2467,30 @@ fn insert_many_equals_inserts() {
 
 #[test]
 fn text_edits_replay_from_the_sidecar() {
+    text_edits_replay(false);
+}
+
+/// The same with the journal written on its own thread: same records, same replay.
+#[test]
+fn text_edits_replay_from_a_background_sidecar() {
+    text_edits_replay(true);
+}
+
+fn text_edits_replay(background: bool) {
     let base = br#"{"a": [1, 2, 3]}"#;
-    let path = tmp("text.json", base);
+    let path = tmp(
+        if background {
+            "text-bg.json"
+        } else {
+            "text.json"
+        },
+        base,
+    );
     let side = path.with_extension("jvedit");
     let mut w = SidecarWriter::create(&side, &header_for(&path, Format::Json)).unwrap();
+    if background {
+        w.background().unwrap();
+    }
     let mut map = EditMap::new(base.len());
     // A tree-free mix: a typing run (folded), an unrelated insert, a delete, undo and redo.
     let edit = |map: &mut EditMap, w: &mut SidecarWriter, at, rem, b: &[u8], g| {

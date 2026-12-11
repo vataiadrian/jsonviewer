@@ -118,6 +118,122 @@ fn read_at(f: &File, buf: &mut [u8], off: u64) -> io::Result<usize> {
     }
 }
 
+fn write_all_at(f: &File, mut buf: &[u8], mut off: u64) -> io::Result<()> {
+    while !buf.is_empty() {
+        #[cfg(unix)]
+        let n = std::os::unix::fs::FileExt::write_at(f, buf, off)?;
+        #[cfg(windows)]
+        let n = std::os::windows::fs::FileExt::seek_write(f, buf, off)?;
+        if n == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        buf = buf.get(n..).unwrap_or(&[]);
+        off += n as u64;
+    }
+    Ok(())
+}
+
+/// Writes queued and not done yet, the first error, and its wake-up.
+type Queue = (
+    std::sync::Mutex<(usize, Option<io::Error>)>,
+    std::sync::Condvar,
+);
+
+/// A writer thread for [`SidecarWriter::background`]: positioned writes in order, off the
+/// caller's thread. The first failure stops it; the error comes back from the next call.
+struct Background {
+    tx: Option<std::sync::mpsc::Sender<(u64, Vec<u8>)>>,
+    /// Writes queued and not done yet, and the first error.
+    state: std::sync::Arc<Queue>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Background {
+    fn start(file: File) -> io::Result<Self> {
+        let (tx, rx) = std::sync::mpsc::channel::<(u64, Vec<u8>)>();
+        let state = std::sync::Arc::new((
+            std::sync::Mutex::new((0usize, None::<io::Error>)),
+            std::sync::Condvar::new(),
+        ));
+        let st = state.clone();
+        let thread = std::thread::Builder::new()
+            .name("jv-sidecar".into())
+            .spawn(move || {
+                for (off, bytes) in rx {
+                    let failed = st.0.lock().map(|g| g.1.is_some()).unwrap_or(true);
+                    let r = if failed {
+                        Ok(())
+                    } else {
+                        write_all_at(&file, &bytes, off)
+                    };
+                    if let Ok(mut g) = st.0.lock() {
+                        g.0 = g.0.saturating_sub(1);
+                        if let Err(e) = r
+                            && g.1.is_none()
+                        {
+                            g.1 = Some(e);
+                        }
+                        st.1.notify_all();
+                    }
+                }
+            })?;
+        Ok(Self {
+            tx: Some(tx),
+            state,
+            thread: Some(thread),
+        })
+    }
+
+    fn send(&self, off: u64, bytes: Vec<u8>) -> io::Result<()> {
+        let mut g = self
+            .state
+            .0
+            .lock()
+            .map_err(|_| io::Error::other("sidecar writer"))?;
+        if let Some(e) = &g.1 {
+            return Err(io::Error::new(e.kind(), e.to_string()));
+        }
+        let tx = self
+            .tx
+            .as_ref()
+            .ok_or_else(|| io::Error::other("sidecar writer"))?;
+        tx.send((off, bytes))
+            .map_err(|_| io::Error::other("the sidecar writer thread is gone"))?;
+        g.0 += 1;
+        Ok(())
+    }
+
+    /// Waits until every queued write is done.
+    fn drain(&self) -> io::Result<()> {
+        let mut g = self
+            .state
+            .0
+            .lock()
+            .map_err(|_| io::Error::other("sidecar writer"))?;
+        while g.0 > 0 {
+            g = self
+                .state
+                .1
+                .wait(g)
+                .map_err(|_| io::Error::other("sidecar writer"))?;
+        }
+        match &g.1 {
+            Some(e) => Err(io::Error::new(e.kind(), e.to_string())),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for Background {
+    fn drop(&mut self) {
+        // Closing the channel ends the thread after the queued writes.
+        self.tx = None;
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 impl Fingerprint {
     /// Metadata only (size, mtime, volume/file id), without content samples: for locating the
     /// sidecar's fallback location without slowing down the open path.
@@ -1035,6 +1151,10 @@ pub struct SidecarWriter {
     /// flushes are pointless; the first durability point flushes the file and its directory
     /// entry. Keeps the first keystroke free of fsyncs.
     fresh: std::cell::Cell<bool>,
+    /// End of the journal (where the next record goes).
+    end: u64,
+    /// Records and header marks are written by this thread ([`Self::background`]).
+    bg: Option<Background>,
 }
 
 impl SidecarWriter {
@@ -1074,6 +1194,8 @@ impl SidecarWriter {
             header: Some((header, 0)),
             count: 0,
             fresh: std::cell::Cell::new(true),
+            end: RECORDS_AT,
+            bg: None,
         })
     }
 
@@ -1093,6 +1215,8 @@ impl SidecarWriter {
             header: current.map(|(h, _, slot)| (h, slot)),
             count,
             fresh: std::cell::Cell::new(false),
+            end: valid_end,
+            bg: None,
         };
         // A cut tail (or an older sidecar without a count): the header states what is left.
         if w.header
@@ -1103,6 +1227,35 @@ impl SidecarWriter {
             w.file.sync_data()?;
         }
         Ok(w)
+    }
+
+    /// From now on records and header marks are written on a thread of their own: a logging
+    /// call only queues them, so a slow disk (or a virus scanner) never stalls the caller. The
+    /// durability points and every call that reads the file wait for the queue first; a write
+    /// error comes back from the next call.
+    pub fn background(&mut self) -> io::Result<()> {
+        if self.bg.is_none() {
+            self.bg = Some(Background::start(self.file.try_clone()?)?);
+        }
+        Ok(())
+    }
+
+    /// Positioned write, queued in background mode.
+    fn write_at(&mut self, off: u64, bytes: Vec<u8>) -> io::Result<()> {
+        match &self.bg {
+            Some(bg) => bg.send(off, bytes),
+            None => write_all_at(&self.file, &bytes, off),
+        }
+    }
+
+    /// Waits for the queued writes (before the file is read by its path).
+    pub fn settle(&self) -> io::Result<()> {
+        self.drain()
+    }
+
+    /// The queued writes are done (nothing queued without [`Self::background`]).
+    fn drain(&self) -> io::Result<()> {
+        self.bg.as_ref().map_or(Ok(()), Background::drain)
     }
 
     /// Writes the record count into the header (the other slot, so the previous header stays
@@ -1117,12 +1270,9 @@ impl SidecarWriter {
             ..h.clone()
         };
         let other = 1 - *slot;
-        let end = self.file.stream_position()?;
-        self.file.seek(SeekFrom::Start((other * SLOT) as u64))?;
-        self.file.write_all(&next.encode(self.version))?;
-        self.file.seek(SeekFrom::Start(end))?;
+        let bytes = next.encode(self.version);
         self.header = Some((next, other));
-        Ok(())
+        self.write_at((other * SLOT) as u64, bytes)
     }
 
     /// The valid header of the file and its version (the position is left at the slots' end).
@@ -1140,9 +1290,8 @@ impl SidecarWriter {
         if self.version >= version {
             return Ok(());
         }
-        let end = self.file.stream_position()?;
+        self.drain()?;
         let header = Self::header_of(&mut self.file)?;
-        self.file.seek(SeekFrom::Start(end))?;
         let Some((mut h, _, _)) = header else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1159,7 +1308,10 @@ impl SidecarWriter {
     }
 
     fn put(&mut self, kind: u8, payload: &[u8]) -> io::Result<()> {
-        self.file.write_all(&encode_record(kind, payload))?;
+        let rec = encode_record(kind, payload);
+        let len = rec.len() as u64;
+        self.write_at(self.end, rec)?;
+        self.end += len;
         self.count += 1;
         Ok(())
     }
@@ -1246,7 +1398,7 @@ impl SidecarWriter {
 
     /// In-place write intent + flush. Returns the record's START (truncate here on abort).
     pub fn log_intent(&mut self, i: &Intent) -> io::Result<u64> {
-        let at = self.file.stream_position()?;
+        let at = self.end;
         let mut w = W(Vec::new());
         w.intent(i);
         self.put(K_INTENT, &w.0)?;
@@ -1282,20 +1434,23 @@ impl SidecarWriter {
 
     /// Truncate the journal (removes a withdrawn intent).
     pub fn truncate_to(&mut self, end: u64) -> io::Result<()> {
+        self.drain()?;
         self.file.set_len(end)?;
         self.count = count_records(&mut self.file, end)?;
-        self.file.seek(SeekFrom::Start(end))?;
+        self.end = end;
         self.mark()?;
         self.durable()
     }
 
     /// New header into the OTHER slot (the old one stays intact until the new one is durable).
     pub fn update_header(&mut self, header: &Header) -> io::Result<()> {
-        let end = self.file.stream_position()?;
         // The slot NOT holding the current header (`create` writes slot A whatever the seq).
         let current = match &self.header {
             Some((h, slot)) => Some((h.seq, *slot)),
-            None => Self::header_of(&mut self.file)?.map(|(h, _, slot)| (h.seq, slot)),
+            None => {
+                self.drain()?;
+                Self::header_of(&mut self.file)?.map(|(h, _, slot)| (h.seq, slot))
+            }
         };
         let slot = match current {
             Some((_, 0)) => 1,
@@ -1308,14 +1463,13 @@ impl SidecarWriter {
             records: Some(self.count),
             ..header.clone()
         };
-        self.file.seek(SeekFrom::Start((slot * SLOT) as u64))?;
-        self.file.write_all(&header.encode(self.version))?;
+        self.write_at((slot * SLOT) as u64, header.encode(self.version))?;
+        self.header = Some((header, slot));
         // Ordering point: the old slot stays valid until this one is on disk.
         if !self.fresh.get() {
+            self.drain()?;
             self.file.sync_data()?;
         }
-        self.file.seek(SeekFrom::Start(end))?;
-        self.header = Some((header, slot));
         Ok(())
     }
 
@@ -1339,8 +1493,9 @@ impl SidecarWriter {
         s.snapshot(snap);
         w.put(K_SNAPSHOT, &s.0)?;
         w.mark()?;
+        w.drain()?;
         w.file.sync_all()?;
-        let end = w.file.stream_position()?;
+        let end = w.end;
         drop(w);
         std::fs::rename(&tmp, path)?;
         sync_dir(path);
@@ -1357,6 +1512,7 @@ impl SidecarWriter {
     /// Everything written so far survives a power loss; the first time also the file's
     /// metadata and directory entry.
     fn durable(&self) -> io::Result<()> {
+        self.drain()?;
         if self.fresh.get() {
             self.file.sync_all()?;
             sync_dir(&self.path);
@@ -1370,7 +1526,7 @@ impl SidecarWriter {
     /// Delete the sidecar (all edits undone / discarded).
     pub fn delete(self) -> io::Result<()> {
         let path = self.path.clone();
-        drop(self.file);
+        drop(self);
         std::fs::remove_file(&path)?;
         sync_dir(&path);
         Ok(())

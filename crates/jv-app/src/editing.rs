@@ -395,6 +395,8 @@ impl OpenDoc {
                     }
                 }
                 self.edit.header = Some(header);
+                // Logging must never wait for the disk on the UI thread.
+                let _ = w.background();
                 self.edit.writer = Some(w);
             }
             Err(e) => {
@@ -442,6 +444,9 @@ impl OpenDoc {
                 format!("the sidecar cannot be created: {e}")
             }
         })?;
+        let mut w = w;
+        // Logging must never wait for the disk on the UI thread.
+        let _ = w.background();
         self.edit.writer = Some(w);
         self.edit.session = Some(session);
         self.edit.header = Some(header);
@@ -831,7 +836,10 @@ impl OpenDoc {
             .edit
             .writer
             .as_ref()
-            .and_then(|w| sidecar::read(w.path()).ok().flatten())
+            .and_then(|w| {
+                w.settle().ok()?;
+                sidecar::read(w.path()).ok().flatten()
+            })
             .map(|l| l.header);
         if !rep.pending_left {
             self.edit.session = None;
