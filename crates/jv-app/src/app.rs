@@ -243,6 +243,21 @@ pub fn describe_open_error(e: &CoreError) -> String {
     e.to_string()
 }
 
+/// The one message for a copy over the clipboard limit (a node, or a text selection).
+fn not_copied(n: u64, node: bool) -> String {
+    format!(
+        "Not copied: the {} is about {}, the clipboard limit is {}{}",
+        if node { "value" } else { "selection" },
+        human_bytes(n),
+        human_bytes(CLIPBOARD_LIMIT),
+        if node {
+            " (right-click: Save subtree to file…)"
+        } else {
+            ""
+        }
+    )
+}
+
 pub struct App {
     pub t0: Instant,
     ctx: egui::Context,
@@ -1016,15 +1031,18 @@ impl App {
                 }
                 TreeAction::CopyValue(p) | TreeAction::CopySubtree(p) => {
                     let Some(info) = d.info_at(&p) else { continue };
-                    match d.value_text(&info, CLIPBOARD_LIMIT) {
-                        Some(t) => {
+                    // Never a dialog from Ctrl+C: over the limit it says so (a Save dialog used to
+                    // open here, and froze the window wherever the dialog did not show).
+                    match d.clipboard_text(&info) {
+                        Ok(t) => {
                             let n = t.len() as u64;
                             ctx.copy_text(t);
                             self.flash(format!("Copied to clipboard ({})", human_bytes(n)));
                         }
-                        None => self.save_subtree(&p),
+                        Err(n) => self.flash(not_copied(n, true)),
                     }
                 }
+                TreeAction::SaveSubtree(p) => self.save_subtree(&p),
                 TreeAction::ExpandAll(p) => {
                     let n = d.expand_all(&p, 10_000, 5);
                     self.flash(format!(
@@ -1043,11 +1061,7 @@ impl App {
                             ctx.copy_text(t);
                             self.flash(format!("Copied to clipboard ({})", human_bytes(n)));
                         }
-                        Some(Err(n)) => self.flash(format!(
-                            "Not copied: the selection is about {}, the clipboard limit is {}",
-                            human_bytes(n),
-                            human_bytes(crate::textview::COPY_LIMIT as u64)
-                        )),
+                        Some(Err(n)) => self.flash(not_copied(n, false)),
                         None => {}
                     }
                 }

@@ -358,7 +358,7 @@ user expanded, not the file.
   via `LayoutJob`; persisted dark / light theme.
 - Fonts: egui defaults + eframe `system_fonts`, loaded only for missing glyphs (Hebrew, Arabic, CJK,
   emoji). Toolbar labels contain no emoji: a missing glyph on the first frame costs 3–6 ms.
-- Copy JSON Path / value / subtree (context menu, Ctrl+C); above 64 MiB "Save to file". Drag & drop
+- Copy JSON Path / value / subtree (context menu, Ctrl+C); above 16 MiB (the same limit as a text view selection) a "Not copied" message, never a dialog; "Save subtree to file…" in the context menu writes any size. Drag & drop
   opens a file.
 
 ### 9.2 Viewer vs editor mode and keyboard

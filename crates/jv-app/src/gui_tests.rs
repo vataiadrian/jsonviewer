@@ -1014,3 +1014,104 @@ fn a_search_hit_is_selected_in_its_line() {
         status(h.state())
     );
 }
+
+// ---------------- v0.4.0 confirmation retest: Ctrl+C on a big node ----------------
+
+/// `{"users": [ ... ], "small": {...}}` with `users` a little over `mib` MiB of JSON.
+fn big_users(name: &str, mib: usize) -> PathBuf {
+    let rec = r#"{"id":1234567,"name":"Example User","email":"user@example.com","tags":["a","b"]}"#;
+    let n = mib * 1024 * 1024 / (rec.len() + 1) + 1;
+    let mut body = String::with_capacity(n * (rec.len() + 1) + 64);
+    body.push_str("{\"users\":[");
+    for i in 0..n {
+        if i > 0 {
+            body.push(',');
+        }
+        body.push_str(rec);
+    }
+    body.push_str("],\"small\":{\"a\":1}}");
+    fixture(name, &body)
+}
+
+/// What the last frames put on the clipboard.
+fn copied(h: &Harness<'_, App>) -> Vec<String> {
+    h.output()
+        .platform_output
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            egui::OutputCommand::CopyText(t) => Some(t.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn ctrl_c_on_a_node_over_the_limit_says_so_in_the_tree_and_the_text_view() {
+    let f = big_users("big-copy.json", 17);
+    let mut h = harness(Some(f));
+    settle(&mut h, "index finished", indexed);
+    // The exact repro: tree view, the "users" row selected, Ctrl+C.
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Num1);
+    h.run_steps(3);
+    h.state_mut().doc.as_mut().unwrap().view.selected = Some(vec![0, 0]);
+    h.run_steps(2);
+    h.event(egui::Event::Copy);
+    h.run_steps(1);
+    assert!(copied(&h).is_empty(), "nothing copied");
+    let msg = status(h.state());
+    assert!(
+        msg.starts_with("Not copied: the value is about 17.") && msg.contains("16.0 MiB"),
+        "{msg}"
+    );
+    // The window keeps working (it used to wait on a Save dialog).
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Num2);
+    h.run_steps(3);
+    assert!(h.state().text_view);
+    // Text view right after opening: the cursor on the root.
+    let f = big_users("big-copy-text.json", 17);
+    let mut h = harness(Some(f));
+    settle(&mut h, "index finished", indexed);
+    assert!(h.state().text_view);
+    h.event(egui::Event::Copy);
+    h.run_steps(1);
+    assert!(copied(&h).is_empty());
+    assert!(
+        status(h.state()).starts_with("Not copied"),
+        "{}",
+        status(h.state())
+    );
+}
+
+#[test]
+fn one_limit_for_every_copy_a_12_mib_node_copies_a_17_mib_selection_does_not() {
+    let f = big_users("mid-copy.json", 12);
+    let mut h = harness(Some(f));
+    settle(&mut h, "index finished", indexed);
+    h.state_mut().doc.as_mut().unwrap().view.selected = Some(vec![0, 0]);
+    h.run_steps(2);
+    h.event(egui::Event::Copy);
+    h.run_steps(1);
+    let c = copied(&h);
+    assert_eq!(c.len(), 1);
+    assert!(c[0].len() > 12 << 20, "{}", c[0].len());
+    assert!(
+        status(h.state()).starts_with("Copied"),
+        "{}",
+        status(h.state())
+    );
+    // The whole 12 MiB document selected is under the limit too; a 17 MiB one is not.
+    let f = big_users("sel-copy.json", 17);
+    let mut h = harness(Some(f));
+    settle(&mut h, "index finished", indexed);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.run_steps(1);
+    h.event(egui::Event::Copy);
+    h.run_steps(1);
+    assert!(copied(&h).is_empty());
+    let msg = status(h.state());
+    assert!(
+        msg.starts_with("Not copied: the selection is about 17.") && msg.contains("16.0 MiB"),
+        "{msg}"
+    );
+}
