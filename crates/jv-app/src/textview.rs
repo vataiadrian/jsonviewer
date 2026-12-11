@@ -93,7 +93,7 @@ pub struct TextState {
     /// Layout of the last frame: switching it keeps the top line and the cursor on their nodes.
     layout: Option<Layout>,
     /// Where the text was drawn last frame (tests aim the pointer with it).
-    text_rect: Option<Rect>,
+    pub text_rect: Option<Rect>,
     /// Status bar text (`Ln …, Col …`), refreshed every frame the view is drawn.
     pub status: Option<String>,
     /// Line ends of the file (`LF` / `CRLF`, from its first line break; `None`: none seen).

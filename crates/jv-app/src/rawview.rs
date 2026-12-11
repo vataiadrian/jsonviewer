@@ -526,6 +526,10 @@ impl OpenDoc {
             Sense::click_and_drag(),
         );
         crate::a11y::hold_focus(ui, resp.id, keyboard);
+        // The text cursor says this text takes typing (the formatted view keeps the arrow).
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+        }
         // Tab indents here, like in an editor; it does not move the focus on.
         ui.memory_mut(|m| {
             m.set_focus_lock_filter(

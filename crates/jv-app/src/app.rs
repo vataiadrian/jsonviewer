@@ -2729,6 +2729,7 @@ impl App {
         }
         if close || (self.search.has_focus && ui.input(|i| i.key_pressed(Key::Escape))) {
             self.search.open = false;
+            self.search.has_focus = false;
             self.search.handle = None;
         }
     }
@@ -2955,6 +2956,7 @@ impl App {
         let mem = self.sample_memory(false);
         let peak = self.peak_ws;
         let mut jump_error: Option<u64> = None;
+        let mut to_real = false;
         // The right side first (editor position, diagnostics), the file's information in what is
         // left: in a narrow window the left side is cut, nothing overlaps.
         let width = ui.available_width();
@@ -2977,6 +2979,17 @@ impl App {
                         ui.label("Spaces: 2").on_hover_text("Indentation of the text view");
                     }
                     ui.label(RichText::new(pos).strong());
+                    if self.formatted_on()
+                        && ui
+                            .small_button("Read-only")
+                            .on_hover_text(
+                                "The formatted view is read-only. Click to edit the file's \
+                                 real bytes (turns Formatted off)",
+                            )
+                            .clicked()
+                    {
+                        to_real = true;
+                    }
                     ui.separator();
                 }
                 // The diagnostics give way to the file's own information.
@@ -3005,6 +3018,9 @@ impl App {
             && let Err(e) = d.jump_to_offset(off)
         {
             self.flash(e);
+        }
+        if to_real {
+            self.set_formatted(false);
         }
     }
 }
@@ -3136,6 +3152,10 @@ impl eframe::App for App {
                 self.search_bar(ui);
                 ui.add_space(2.0);
             });
+        }
+        // A closed bar has no field with the focus: the keys belong to the view again.
+        if !self.search.open || self.doc.is_none() {
+            self.search.has_focus = false;
         }
         let announce = self
             .status

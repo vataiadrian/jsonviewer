@@ -2326,6 +2326,42 @@ fn typing_in_the_search_field_does_not_edit_the_text_view() {
     let d = h.state().doc.as_ref().unwrap();
     assert!(!d.src.map.is_dirty(), "the keys went into the document");
     assert_eq!(h.state().search.text, "error");
+    // Preview 2: Esc closed the bar but its field kept "the focus", so the text view took no
+    // more keys.
+    h.key_press_modifiers(egui::Modifiers::COMMAND, Key::F);
+    h.run_steps(3);
+    assert!(h.state().search.has_focus);
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    assert!(!h.state().search.open);
+    assert!(!h.state().search.has_focus);
+    h.event(egui::Event::Text("x".into()));
+    h.run_steps(3);
+    let d = h.state().doc.as_ref().unwrap();
+    assert!(
+        d.src.map.is_dirty(),
+        "typing after Esc edits the text again"
+    );
+}
+
+/// The formatted view keeps its caret (clicks, arrows, selection); the status bar's
+/// "Read-only" switches to the editable bytes.
+#[test]
+fn the_read_only_button_switches_to_the_editable_text() {
+    let f = fixture("click-formatted.json", r#"{"a":[1,2,3],"b":{"c":"d"}}"#);
+    let mut h = harness(Some(f));
+    settle(&mut h, "index finished", indexed);
+    assert!(h.state().formatted_on());
+    h.key_press(Key::ArrowDown);
+    h.run_steps(3);
+    assert!(!h.state().formatted_hint, "moving the caret is no typing");
+    h.get_by_label("Read-only").click();
+    h.run_steps(3);
+    assert_eq!(h.state().formatted, Some(false));
+    assert!(
+        !shows(&h, "Read-only"),
+        "the editable view is not read-only"
+    );
 }
 
 /// The editable (raw) view shows the search hits on its scrollbar too, at their rows.
