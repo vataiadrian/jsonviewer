@@ -37,9 +37,17 @@ struct ExportJob {
     started: Instant,
 }
 
-/// Format Document builds its result in memory, up to this size. It goes into the add buffer
-/// and into the sidecar as one text record, whose recovery limit is 64 MiB.
-pub const FORMAT_LIMIT: u64 = 32 * 1024 * 1024;
+/// Format Document formats a document up to this size in memory (the result goes into the add
+/// buffer); a bigger one streams into the spill file beside it, so any size works.
+pub const FORMAT_IN_MEMORY: u64 = 8 * 1024 * 1024;
+/// Largest in-memory result (pretty-printing a minified document can triple it).
+const FORMAT_MEMORY_LIMIT: u64 = 64 * 1024 * 1024;
+
+/// Where Format Document's result is.
+enum Formatted {
+    Memory(Vec<u8>),
+    Spill(jv_core::edit::map::SpillSpan),
+}
 
 /// State of a background Format Document.
 struct FormatJob {
@@ -48,7 +56,7 @@ struct FormatJob {
     total: u64,
     done: Arc<AtomicU64>,
     cancel: Arc<AtomicBool>,
-    rx: std::sync::mpsc::Receiver<Result<(Vec<u8>, FormatStats), FormatError>>,
+    rx: std::sync::mpsc::Receiver<Result<(Option<Formatted>, FormatStats), FormatError>>,
     started: Instant,
 }
 
@@ -1766,6 +1774,18 @@ impl App {
             crlf: crlf_document(d),
             ..FormatOptions::default()
         };
+        // Big documents: the result streams into the spill file.
+        let spill = if total > FORMAT_IN_MEMORY {
+            match d.spill_appender() {
+                Ok(a) => Some(a),
+                Err(e) => {
+                    self.flash(format!("Cannot format: {e}"));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let done = Arc::new(AtomicU64::new(0));
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1775,22 +1795,46 @@ impl App {
             .spawn(move || {
                 let mut last = Instant::now();
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let mut out = Vec::new();
-                    let stats = jv_core::edit::format::format(
-                        reader,
-                        &mut out,
-                        opts,
-                        FORMAT_LIMIT,
-                        &cancel2,
-                        |n| {
-                            done2.store(n, Ordering::Relaxed);
-                            if last.elapsed() > Duration::from_millis(100) {
-                                last = Instant::now();
-                                ctx.request_repaint();
-                            }
-                        },
-                    )?;
-                    Ok((out, stats))
+                    let mut progress = |n| {
+                        done2.store(n, Ordering::Relaxed);
+                        if last.elapsed() > Duration::from_millis(100) {
+                            last = Instant::now();
+                            ctx.request_repaint();
+                        }
+                    };
+                    match spill {
+                        None => {
+                            let mut out = Vec::new();
+                            let stats = jv_core::edit::format::format(
+                                reader,
+                                &mut out,
+                                opts,
+                                FORMAT_MEMORY_LIMIT,
+                                &cancel2,
+                                &mut progress,
+                            )?;
+                            let res = (!stats.unchanged).then_some(Formatted::Memory(out));
+                            Ok((res, stats))
+                        }
+                        Some(a) => {
+                            // An error or a cancel drops the appender: it cuts its bytes off
+                            // the spill file again.
+                            let mut w = std::io::BufWriter::with_capacity(8 << 20, a);
+                            let stats = jv_core::edit::format::format(
+                                reader,
+                                &mut w,
+                                opts,
+                                u64::MAX,
+                                &cancel2,
+                                &mut progress,
+                            )?;
+                            let a = w
+                                .into_inner()
+                                .map_err(|e| FormatError::Io(e.into_error()))?;
+                            let res = (!stats.unchanged).then(|| Formatted::Spill(a.finish()));
+                            Ok((res, stats))
+                        }
+                    }
                 }));
                 let r = r.unwrap_or_else(|_| {
                     Err(FormatError::Io(std::io::Error::other(
@@ -1829,10 +1873,16 @@ impl App {
         };
         d.edit.formatting = false;
         let msg = match r {
-            Ok((_, stats)) if stats.unchanged => "Already formatted — nothing changed".to_owned(),
-            Ok((bytes, stats)) => {
+            Ok((None, _)) => "Already formatted — nothing changed".to_owned(),
+            Ok((Some(res), stats)) => {
                 let len = d.src.len();
-                match d.commit_text(0, len, &bytes, jv_core::edit::map::Group::New) {
+                let done = match &res {
+                    Formatted::Memory(b) => {
+                        d.commit_text(0, len, b, jv_core::edit::map::Group::New)
+                    }
+                    Formatted::Spill(span) => d.commit_spill(0, len, span),
+                };
+                match done {
                     Ok(_) => {
                         // The result is the document's own text now: show it as it is.
                         self.formatted = Some(false);
@@ -1852,11 +1902,6 @@ impl App {
                 }
             }
             Err(FormatError::Cancelled) => "Format Document aborted — nothing changed".to_owned(),
-            Err(FormatError::TooLarge(n)) => format!(
-                "Not formatted: the result would be over {} — Format Document does not \
-                 handle documents this large yet",
-                human_bytes(n)
-            ),
             Err(e) => format!("Not formatted: {e}"),
         };
         self.flash(msg);

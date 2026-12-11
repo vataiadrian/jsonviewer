@@ -632,8 +632,6 @@ impl OpenDoc {
 
     /// An appender for big generated text (Format Document on a multi-GB file): the bytes go
     /// to `<file>.jvspill` beside the document, on any thread; then [`Self::commit_spill`].
-    // Format Document (its own thread) is the caller; the tests drive it meanwhile.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn spill_appender(&mut self) -> Result<jv_core::edit::map::SpillAppender, String> {
         if let Some(b) = self.edit_blocker() {
             return Err(b.into());
@@ -649,7 +647,6 @@ impl OpenDoc {
 
     /// Replaces logical `[at, at + remove)` with the spilled bytes `span` (one undo step) and
     /// journals a reference to them.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn commit_spill(
         &mut self,
         at: u64,

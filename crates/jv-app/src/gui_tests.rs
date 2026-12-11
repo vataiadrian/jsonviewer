@@ -1558,7 +1558,9 @@ fn format_done(a: &App) -> bool {
 fn press_format(h: &mut Harness<'_, App>) {
     h.state_mut().status = None;
     h.key_press_modifiers(Modifiers::SHIFT | Modifiers::ALT, Key::F);
-    settle(h, "Format Document finished", |a| format_done(a) && a.status.is_some());
+    settle(h, "Format Document finished", |a| {
+        format_done(a) && a.status.is_some()
+    });
 }
 
 /// Shift+Alt+F pretty-prints a minified file as one edit: the file stays as it was until
@@ -1646,4 +1648,248 @@ fn format_document_keeps_crlf_and_refuses_invalid_json() {
     );
     let d = h.state().doc.as_ref().unwrap();
     assert!(!d.src.map.is_dirty());
+}
+
+/// Minified JSON of about `bytes` bytes: an array of small objects.
+fn minified(bytes: u64, out: &mut impl std::io::Write) {
+    out.write_all(b"[").unwrap();
+    let mut n = 1u64;
+    let mut i = 0u64;
+    while n < bytes {
+        let item = format!(
+            r#"{}{{"id":{i},"name":"user {i}","tags":["a","b"],"v":{}}}"#,
+            if i > 0 { "," } else { "" },
+            i * 7
+        );
+        out.write_all(item.as_bytes()).unwrap();
+        n += item.len() as u64;
+        i += 1;
+    }
+    out.write_all(b"]").unwrap();
+}
+
+fn spill_of(p: &std::path::Path) -> PathBuf {
+    PathBuf::from(format!("{}.jvspill", p.display()))
+}
+
+/// A document over the in-memory limit is formatted into the spill file beside it: one undo
+/// step, saved byte-exact by Ctrl+S, and the spill file goes away when the document closes.
+#[test]
+fn format_document_of_a_big_file_goes_through_the_spill() {
+    let mut body = Vec::new();
+    minified(FORMAT_IN_MEMORY + (1 << 20), &mut body);
+    let pretty = jv_core::edit::format::format_bytes(&body, FormatOptions::default()).unwrap();
+    let f = fixture("format-big.json", std::str::from_utf8(&body).unwrap());
+    let spill = spill_of(&f);
+    let _ = std::fs::remove_file(&spill);
+    let mut h = harness(Some(f.clone()));
+    settle(&mut h, "index finished", indexed);
+
+    press_format(&mut h);
+    assert!(
+        status(h.state()).starts_with("Formatted"),
+        "{}",
+        status(h.state())
+    );
+    assert!(spill.exists(), "the result is in the spill file");
+    let d = h.state().doc.as_ref().unwrap();
+    assert!(d.src.read_range(0, d.src.len()) == pretty.as_slice());
+    assert_eq!(
+        std::fs::read(&f).unwrap(),
+        body,
+        "not written before Ctrl+S"
+    );
+
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    settle(&mut h, "undone", |a| {
+        a.doc.as_ref().is_some_and(|d| !d.src.map.is_dirty())
+    });
+    let d = h.state().doc.as_ref().unwrap();
+    assert!(
+        d.src.read_range(0, d.src.len()) == body.as_slice(),
+        "one Ctrl+Z"
+    );
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Y);
+    settle(&mut h, "redone", |a| {
+        a.doc.as_ref().is_some_and(|d| d.src.map.is_dirty())
+    });
+
+    h.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    settle(&mut h, "save finished", saved);
+    assert!(std::fs::read(&f).unwrap() == pretty, "byte-exact");
+    // Undo across the save still reaches the spilled bytes' original.
+    settle(&mut h, "reindexed", indexed);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    settle(&mut h, "undone past the save", |a| {
+        a.doc.as_ref().is_some_and(|d| d.src.map.is_dirty())
+    });
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Y);
+    settle(&mut h, "redone after the save", |a| {
+        a.doc.as_ref().is_some_and(|d| !d.src.map.is_dirty())
+    });
+    let d = h.state().doc.as_ref().unwrap();
+    assert!(d.src.read_range(0, d.src.len()) == pretty.as_slice());
+    // Undo past the save and redo again opened a sidecar (it may refer to the spill file): the
+    // spill file stays exactly as long as a sidecar is there.
+    drop(h);
+    let sidecar = PathBuf::from(format!("{}.jvedit", f.display()));
+    assert_eq!(spill.exists(), sidecar.exists());
+    let _ = std::fs::remove_file(&sidecar);
+    let _ = std::fs::remove_file(&spill);
+    let _ = std::fs::remove_file(&f);
+}
+
+/// A crash during Format Document leaves bytes in the spill file that no edit refers to; the
+/// next run formats after them. An aborted run cuts its own bytes off again and changes
+/// nothing.
+#[test]
+fn format_document_after_a_crash_and_after_an_abort() {
+    let mut body = Vec::new();
+    minified(FORMAT_IN_MEMORY + (2 << 20), &mut body);
+    let pretty = jv_core::edit::format::format_bytes(&body, FormatOptions::default()).unwrap();
+    let f = fixture("format-crash.json", std::str::from_utf8(&body).unwrap());
+    let spill = spill_of(&f);
+    // What a killed format run leaves behind: half a result, nothing refers to it.
+    std::fs::write(&spill, &pretty[..100_000]).unwrap();
+    let mut h = harness(Some(f.clone()));
+    settle(&mut h, "index finished", indexed);
+    assert!(!h.state().doc.as_ref().unwrap().src.map.is_dirty());
+
+    // Abort right away: the thread sees the flag before its first read.
+    h.state_mut().start_format();
+    h.state()
+        .format_job
+        .as_ref()
+        .unwrap()
+        .cancel
+        .store(true, Ordering::Relaxed);
+    settle(&mut h, "aborted", |a| format_done(a) && a.status.is_some());
+    assert!(
+        status(h.state()).contains("aborted"),
+        "{}",
+        status(h.state())
+    );
+    assert!(!h.state().doc.as_ref().unwrap().src.map.is_dirty());
+    let block = jv_core::edit::map::SPILL_BLOCK;
+    assert!(
+        std::fs::metadata(&spill).unwrap().len() <= 100_000u64.next_multiple_of(block),
+        "the aborted run's bytes were cut off"
+    );
+
+    press_format(&mut h);
+    assert!(
+        status(h.state()).starts_with("Formatted"),
+        "{}",
+        status(h.state())
+    );
+    let d = h.state().doc.as_ref().unwrap();
+    assert!(d.src.read_range(0, d.src.len()) == pretty.as_slice());
+    h.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    settle(&mut h, "save finished", saved);
+    assert!(std::fs::read(&f).unwrap() == pretty, "byte-exact");
+    drop(h);
+    assert!(
+        !spill.exists(),
+        "saved and closed: nothing refers to the spill file"
+    );
+    let _ = std::fs::remove_file(&f);
+}
+
+/// `JV_BIG_GB=3 JV_SAVE_TEST_DIR=<dir> cargo test --release -- --ignored big_format`: formats a
+/// multi-GB minified file through the spill, saves it, and checks the file against a second,
+/// independent formatting of the same input (by hash).
+#[test]
+#[ignore = "multi-GB; set JV_BIG_GB and JV_SAVE_TEST_DIR"]
+fn big_format_document_and_save() {
+    use std::io::Write;
+    let gb: f64 = std::env::var("JV_BIG_GB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1.0);
+    let dir = PathBuf::from(
+        std::env::var("JV_SAVE_TEST_DIR")
+            .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned()),
+    );
+    let f = dir.join("jv-big-format.json");
+    let bytes = (gb * (1u64 << 30) as f64) as u64;
+    let t = Instant::now();
+    {
+        let mut w = std::io::BufWriter::with_capacity(8 << 20, std::fs::File::create(&f).unwrap());
+        minified(bytes, &mut w);
+        w.flush().unwrap();
+    }
+    let len = std::fs::metadata(&f).unwrap().len();
+    eprintln!(
+        "generated {} in {:.1} s",
+        human_bytes(len),
+        t.elapsed().as_secs_f64()
+    );
+    // The expected result: formatted once more, independently, into a hash.
+    struct Crc(std::hash::DefaultHasher, u64);
+    impl Write for Crc {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            std::hash::Hasher::write(&mut self.0, b);
+            self.1 += b.len() as u64;
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut want = Crc(std::hash::DefaultHasher::new(), 0);
+    let t = Instant::now();
+    jv_core::edit::format::format(
+        std::io::BufReader::with_capacity(8 << 20, std::fs::File::open(&f).unwrap()),
+        &mut want,
+        FormatOptions::default(),
+        u64::MAX,
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .unwrap();
+    eprintln!("reference format: {:.1} s", t.elapsed().as_secs_f64());
+
+    let wait = |h: &mut Harness<'_, App>, what: &str, done: &dyn Fn(&App) -> bool| {
+        let t = Instant::now();
+        while !done(h.state()) {
+            assert!(t.elapsed() < Duration::from_secs(3600), "timed out: {what}");
+            h.step();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        eprintln!("{what}: {:.1} s", t.elapsed().as_secs_f64());
+    };
+    let mut h = harness(Some(f.clone()));
+    wait(&mut h, "opened and indexed", &indexed);
+    h.state_mut().status = None;
+    h.key_press_modifiers(Modifiers::SHIFT | Modifiers::ALT, Key::F);
+    wait(&mut h, "Format Document", &|a| {
+        format_done(a) && a.status.is_some()
+    });
+    assert!(
+        status(h.state()).starts_with("Formatted"),
+        "{}",
+        status(h.state())
+    );
+    h.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    wait(&mut h, "save", &saved);
+    eprintln!("{}", status(h.state()));
+    drop(h);
+
+    let mut got = Crc(std::hash::DefaultHasher::new(), 0);
+    std::io::copy(
+        &mut std::io::BufReader::with_capacity(8 << 20, std::fs::File::open(&f).unwrap()),
+        &mut got,
+    )
+    .unwrap();
+    assert_eq!(got.1, want.1, "length");
+    assert_eq!(
+        std::hash::Hasher::finish(&got.0),
+        std::hash::Hasher::finish(&want.0),
+        "content"
+    );
+    assert!(
+        !spill_of(&f).exists(),
+        "the spill file went with the document"
+    );
+    let _ = std::fs::remove_file(&f);
 }
