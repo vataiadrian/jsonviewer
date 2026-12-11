@@ -1940,7 +1940,7 @@ fn show(
 /// The search hits as ticks on the scrollbar track `rect`.
 fn hit_ticks(cx: &mut Ctx<'_, '_>, ui: &Ui, rect: Rect, total: u64) {
     let hits = cx.hits;
-    if hits.all.is_empty() && cx.st.hit_marks.is_empty() {
+    if hits.hidden || (hits.all.is_empty() && cx.st.hit_marks.is_empty()) {
         return;
     }
     let map = &cx.doc.src.map;
