@@ -321,14 +321,14 @@ impl OpenDoc {
         )
     }
 
-    /// An undo / redo made elsewhere: put the caret on what it changed.
-    fn raw_follow_external(&mut self) {
+    /// An undo / redo made elsewhere: put the caret on what it changed. `true`: it moved.
+    fn raw_follow_external(&mut self) -> bool {
         let now = self.raw_seen();
         let Some(was) = self.raw.seen.replace(now) else {
-            return;
+            return false;
         };
         if was.0 == now.0 {
-            return;
+            return false;
         }
         self.raw.run = None;
         self.raw.goal = None;
@@ -359,6 +359,7 @@ impl OpenDoc {
                 self.raw.anchor = self.raw.anchor.map(|a| a.min(len));
             }
         }
+        pick.is_some()
     }
 
     /// Draws the raw text view and handles its input.
@@ -403,7 +404,7 @@ impl OpenDoc {
             );
             return actions;
         }
-        self.raw_follow_external();
+        let followed = self.raw_follow_external();
         let len = self.src.len();
         self.raw.caret = self.raw.caret.min(len);
 
@@ -539,7 +540,7 @@ impl OpenDoc {
         } else {
             Vec::new()
         };
-        let mut moved = false;
+        let mut moved = followed;
         for input in inputs {
             moved |= self.raw_input(input, full_rows, &mut actions, ui.ctx());
             self.raw_prepare(ncols);
@@ -669,7 +670,11 @@ impl OpenDoc {
                 }
                 s
             }
-            None => String::new(),
+            // Off screen (scrolled away): the line from the index, no column.
+            None => self
+                .raw_text()
+                .line_of(caret)
+                .map_or_else(String::new, |l| format!("Ln {}", l + 1)),
         });
         actions
     }
