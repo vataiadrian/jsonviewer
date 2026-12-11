@@ -3214,15 +3214,12 @@ impl eframe::App for App {
                         actions = if formatted {
                             d.text.minimap.off = self.minimap_off;
                             let hits = crate::search_marks::Hits {
-                                // A closed search bar shows no ticks (its hits stay for F3 /
-                                // reopening).
-                                all: if self.search.stale || !self.search.open {
-                                    &[]
-                                } else {
-                                    &self.search.hits
-                                },
+                                all: if self.search.stale { &[] } else { &self.search.hits },
                                 current: self.search.current,
                                 search: self.search.started,
+                                // A closed search bar shows no ticks (its hits stay for F3 /
+                                // reopening).
+                                hidden: !self.search.open,
                             };
                             let a = d.show_text(ui, &pal, keyboard, editing, layout, hits);
                             self.minimap_off = d.text.minimap.off;

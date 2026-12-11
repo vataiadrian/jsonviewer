@@ -1482,7 +1482,7 @@ fn breadcrumb_segments_that_do_not_fit_are_still_links() {
     );
 }
 
-/// Closing the search bar hides the scrollbar ticks (the hits stay: reopening shows them).
+/// Closing the search bar hides the scrollbar ticks; reopening shows them at once.
 #[test]
 fn closing_the_search_hides_its_ticks() {
     let f = fixture("tickclose.json", r#"[{"k": "x"}, {"k": "y"}, {"k": "x"}]"#);
@@ -1503,10 +1503,13 @@ fn closing_the_search_hides_its_ticks() {
     h.get_by_label("Close").click();
     h.run_steps(3);
     assert!(!h.state().search.open);
-    assert_eq!(ticks(h.state()), 0, "no ticks with the bar closed");
     assert_eq!(h.state().search.hits.len(), 2, "the hits stay");
+    // The found lines are kept: reopening shows every tick in its first frame, no lookups.
+    assert_eq!(ticks(h.state()), 2);
     h.key_press_modifiers(Modifiers::COMMAND, Key::F);
-    settle(&mut h, "ticks again", |a| ticks(a) == 2);
+    h.step();
+    assert!(h.state().search.open);
+    assert_eq!(ticks(h.state()), 2);
 }
 
 /// A search whose file changed (reload) runs again by itself, without moving the cursor, and

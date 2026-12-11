@@ -26,6 +26,9 @@ pub struct Hits<'a> {
     pub all: &'a [u64],
     pub current: Option<usize>,
     pub search: Option<Instant>,
+    /// The search bar is closed: no ticks, but the found lines are kept, so reopening it shows
+    /// them at once.
+    pub hidden: bool,
 }
 
 /// What the found lines depend on besides the hits: the search, the edits, the folds and the
@@ -211,6 +214,7 @@ mod tests {
             all,
             current: None,
             search,
+            hidden: false,
         }
     }
 
