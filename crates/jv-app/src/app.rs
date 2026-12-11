@@ -2690,6 +2690,9 @@ impl eframe::App for App {
             m.end(&ctx);
         }
         self.last_frame_cpu = frame_start.elapsed();
+        if let Some(d) = &mut self.doc {
+            crate::rawview::log_frame(d, self.last_frame_cpu);
+        }
     }
 
     /// Scripted tests (JV_UI_MAP): see [`crate::ui_map::UiMap::filter_input`].

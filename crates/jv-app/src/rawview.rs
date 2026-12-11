@@ -52,6 +52,8 @@ pub struct RawState {
     pub text_rect: Option<Rect>,
     /// Status bar text (`Ln …, Col …`).
     pub status: Option<String>,
+    /// This frame's work, when it handled input: (inputs, edit, line index, paint) in µs.
+    timing: Option<(usize, u128, u128, u128)>,
 }
 
 impl RawState {
@@ -393,7 +395,10 @@ impl OpenDoc {
         );
         let ncols = ((text_rect.width() / cw).floor() as u64).max(16);
         let full_rows = ((text_rect.height() / ROW_H).floor() as u64).max(1);
-        if !self.raw_prepare(ncols) {
+        let t_prep = std::time::Instant::now();
+        let ready = self.raw_prepare(ncols);
+        let mut prep_us = t_prep.elapsed().as_micros();
+        if !ready {
             self.raw.status = None;
             ui.painter().text(
                 full.center(),
@@ -541,15 +546,22 @@ impl OpenDoc {
             Vec::new()
         };
         let mut moved = followed;
+        let n_inputs = inputs.len();
+        let mut edit_us = 0u128;
         for input in inputs {
+            let t = std::time::Instant::now();
             moved |= self.raw_input(input, full_rows, &mut actions, ui.ctx());
+            edit_us += t.elapsed().as_micros();
+            let t = std::time::Instant::now();
             self.raw_prepare(ncols);
+            prep_us += t.elapsed().as_micros();
         }
         if moved {
             self.raw_reveal(full_rows, text_rect.width(), cw);
         }
 
         // Paint.
+        let t_paint = std::time::Instant::now();
         let painter = ui.painter_at(full);
         let vis = rows_on_screen(self);
         let caret = self.raw.caret;
@@ -661,6 +673,9 @@ impl OpenDoc {
                 3.0,
                 pal.dim.gamma_multiply(0.5),
             );
+        }
+        if n_inputs > 0 || moved {
+            self.raw.timing = Some((n_inputs, edit_us, prep_us, t_paint.elapsed().as_micros()));
         }
         self.raw.status = Some(match caret_col {
             Some((line, col)) => {
@@ -884,6 +899,26 @@ impl OpenDoc {
 pub(crate) fn raw_view_requested() -> bool {
     static RAW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *RAW.get_or_init(|| std::env::var_os("JV_RAW_VIEW").is_some_and(|v| v == "1"))
+}
+
+/// `JV_FRAME_LOG=<file>`: one line per frame in which the raw view handled input, with the
+/// frame's CPU time and the view's share of it (µs): `frame inputs edit index paint`.
+pub(crate) fn log_frame(d: &mut OpenDoc, frame: std::time::Duration) {
+    use std::io::Write as _;
+    static LOG: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> =
+        std::sync::OnceLock::new();
+    let Some(t) = d.raw.timing.take() else {
+        return;
+    };
+    let log = LOG.get_or_init(|| {
+        let p = std::env::var_os("JV_FRAME_LOG")?;
+        std::fs::File::create(p).ok().map(std::sync::Mutex::new)
+    });
+    if let Some(f) = log
+        && let Ok(mut f) = f.lock()
+    {
+        let _ = writeln!(f, "{} {} {} {} {}", frame.as_micros(), t.0, t.1, t.2, t.3);
+    }
 }
 
 #[cfg(test)]
