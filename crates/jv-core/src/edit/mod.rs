@@ -10,6 +10,7 @@ pub mod patch;
 pub mod pieces;
 pub mod reader;
 pub mod reflink;
+pub mod save;
 pub mod shift;
 pub mod sidecar;
 pub mod target;
