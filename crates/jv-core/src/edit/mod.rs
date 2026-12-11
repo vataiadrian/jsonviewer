@@ -2,6 +2,7 @@
 //! `Source`, strict draft validation, value-level operations, durable sidecar journal.
 //! See `docs/ARCHITECTURE.md` §10–11.
 
+pub mod format;
 pub mod guard;
 pub mod inplace;
 pub mod map;
