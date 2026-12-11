@@ -155,7 +155,7 @@ fn doc_path() -> &'static Path {
 }
 
 fn run_sim(d: &Sim, input: &SaveInput, plan: &SavePlan) -> Result<SaveOutcome, SaveError> {
-    execute_on(d, input, plan, &|_| {}, &AtomicBool::new(false))
+    execute_on(d, input, plan, &|_| {}, &AtomicBool::new(false), &|| {})
 }
 
 /// Only the document is left (journal, scratch and stash files gone).
@@ -381,7 +381,8 @@ fn cancel_before_the_file_is_touched() {
     for r in ROUTES {
         let d = Sim::with(&[(doc_path(), &doc.base)]);
         let cancel = AtomicBool::new(true);
-        let e = execute_on(&d, &input, &forced(&input, r, 64), &|_| {}, &cancel).unwrap_err();
+        let e =
+            execute_on(&d, &input, &forced(&input, r, 64), &|_| {}, &cancel, &|| {}).unwrap_err();
         assert!(matches!(e, SaveError::Cancelled), "{r:?}: {e}");
         assert_eq!(d.read(doc_path()).unwrap(), doc.base);
         only_doc(&d);
@@ -401,6 +402,7 @@ fn progress_reports_cancellable_then_not() {
         &plan,
         &|p| seen.lock().unwrap().push(p),
         &AtomicBool::new(false),
+        &|| {},
     )
     .unwrap();
     let seen = seen.into_inner().unwrap();
@@ -411,6 +413,54 @@ fn progress_reports_cancellable_then_not() {
     // Once not cancellable, never cancellable again.
     let first_off = seen.iter().position(|p| !p.cancellable).unwrap();
     assert!(seen[first_off..].iter().all(|p| !p.cancellable));
+}
+
+/// `release` comes once, while the file still holds its old bytes and nobody holds it open
+/// for writing, and after the cancellable part (for the copy routes: after the replacement
+/// is complete).
+#[test]
+fn release_comes_once_before_the_file_is_touched() {
+    let doc = sample_doc(8);
+    let input = doc.input(doc_path());
+    for r in ROUTES {
+        let d = Sim::with(&[(doc_path(), &doc.base)]);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let cancellable_then = std::sync::Mutex::new(Vec::new());
+        let release = || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(d.read(doc_path()).unwrap(), doc.base, "{r:?}");
+        };
+        execute_on(
+            &d,
+            &input,
+            &forced(&input, r, 64),
+            &|p| {
+                cancellable_then
+                    .lock()
+                    .unwrap()
+                    .push((p.cancellable, calls.load(Ordering::Relaxed)))
+            },
+            &AtomicBool::new(false),
+            &release,
+        )
+        .unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "{r:?}");
+        assert_eq!(d.read(doc_path()).unwrap(), doc.bytes());
+    }
+    // Cancelled before: never called.
+    let d = Sim::with(&[(doc_path(), &doc.base)]);
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let _ = execute_on(
+        &d,
+        &input,
+        &forced(&input, SaveRoute::TailRewrite { from: 0 }, 64),
+        &|_| {},
+        &AtomicBool::new(true),
+        &|| {
+            calls.fetch_add(1, Ordering::Relaxed);
+        },
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
 }
 
 #[test]

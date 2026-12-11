@@ -502,7 +502,22 @@ pub fn execute(
     progress: &dyn Fn(Progress),
     cancel: &AtomicBool,
 ) -> Result<SaveOutcome, SaveError> {
-    execute_on(&Real, input, plan, progress, cancel)
+    execute_with_release(input, plan, progress, cancel, &|| {})
+}
+
+/// Like [`execute`], for a caller that keeps the document open (read-only) while the save
+/// prepares: `release` is called once, on the save's thread, right before the file is first
+/// opened for writing (in place) or replaced (copy routes), and returns once the caller has
+/// closed its handles and mappings of the file. Until then the save only reads the file. Not
+/// called when the save fails or is cancelled before that point.
+pub fn execute_with_release(
+    input: &SaveInput,
+    plan: &SavePlan,
+    progress: &dyn Fn(Progress),
+    cancel: &AtomicBool,
+    release: &dyn Fn(),
+) -> Result<SaveOutcome, SaveError> {
+    execute_on(&Real, input, plan, progress, cancel, release)
 }
 
 /// Finishes or drops an interrupted save of `path`. Call it before the file is opened.
@@ -521,6 +536,7 @@ struct Ctx<'a> {
     done: AtomicU64,
     total: u64,
     cancellable: AtomicBool,
+    release: &'a dyn Fn(),
 }
 
 impl Ctx<'_> {
@@ -613,6 +629,7 @@ fn execute_on<D: Disk>(
     plan: &SavePlan,
     progress: &dyn Fn(Progress),
     cancel: &AtomicBool,
+    release: &dyn Fn(),
 ) -> Result<SaveOutcome, SaveError> {
     let lay = layout(input);
     let ctx = Ctx {
@@ -626,6 +643,7 @@ fn execute_on<D: Disk>(
                 plan.undo_bytes
             },
         cancellable: AtomicBool::new(true),
+        release,
     };
     ctx.tick(0);
     {
@@ -757,14 +775,13 @@ fn in_place<D: Disk>(
         ));
     }
     let (seq, steps) = sequence(lay, chunk);
-    let file = d
-        .open(&input.path, Mode::Exclusive)
+    let (prefix_len, prefix_crc) = d
+        .open(&input.path, Mode::Read)
+        .and_then(|f| prefix_crc(d, &f, lay.from))
         .map_err(|e| SaveError::io(e, true))?;
-    let (prefix_len, prefix_crc) =
-        prefix_crc(d, &file, lay.from).map_err(|e| SaveError::io(e, true))?;
     let jp = journal_path(&input.path);
     let head = Head::in_place(lay.old_len, lay.new_len, chunk, prefix_len, prefix_crc);
-    let started = (|| -> Result<Journal<D>, SaveError> {
+    let started = (|| -> Result<(Journal<D>, D::H), SaveError> {
         let mut j = Journal::create(d, &jp, head, &seq, &steps, &input.add, &|n| {
             ctx.tick(n);
             ctx.check().is_ok()
@@ -774,11 +791,22 @@ fn in_place<D: Disk>(
             _ => SaveError::io(e, true),
         })?;
         ctx.check()?;
+        (ctx.release)();
+        let file = d
+            .open(&input.path, Mode::Exclusive)
+            .map_err(|e| SaveError::io(e, true))?;
+        let found = d.len(&file).map_err(|e| SaveError::io(e, true))?;
+        if found != lay.old_len {
+            return Err(SaveError::Changed {
+                expected: lay.old_len,
+                found,
+            });
+        }
         j.append(Rec::Begin, 0)
             .map_err(|e| SaveError::io(e, true))?;
-        Ok(j)
+        Ok((j, file))
     })();
-    let mut j = match started {
+    let (mut j, file) = match started {
         Ok(j) => j,
         Err(e) => {
             let _ = d.remove(&jp);
@@ -946,6 +974,7 @@ fn copy_save<D: Disk>(
     };
     ctx.commit();
     drop(j);
+    (ctx.release)();
     match d
         .replace(&tmp, &input.path)
         .and_then(|()| d.sync_dir(&input.path))
@@ -1056,6 +1085,7 @@ fn run_recovered<D: Disk>(
         done: AtomicU64::new(0),
         total: 0,
         cancellable: AtomicBool::new(false),
+        release: &|| {},
     };
     let ops = jw.ops.clone();
     run_steps(d, file, jw, &ops, steps, &add, k0, redo, &ctx)
