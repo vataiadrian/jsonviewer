@@ -1753,7 +1753,7 @@ impl App {
                 && let Some(d) = &self.doc
             {
                 let (u, r) = (d.src.map.pending() > 0, d.src.map.can_redo());
-                if ui
+                let undo = ui
                     .add_enabled(u, egui::Button::new("↶"))
                     .on_hover_text(format!(
                         "Undo (Ctrl+Z){}",
@@ -1761,16 +1761,16 @@ impl App {
                             .map
                             .last_label()
                             .map_or(String::new(), |l| format!(": {l}"))
-                    ))
-                    .clicked()
-                {
+                    ));
+                crate::a11y::name(&undo, "Undo");
+                if undo.clicked() {
                     self.undo();
                 }
-                if ui
+                let redo = ui
                     .add_enabled(r, egui::Button::new("↷"))
-                    .on_hover_text("Redo (Ctrl+Y)")
-                    .clicked()
-                {
+                    .on_hover_text("Redo (Ctrl+Y)");
+                crate::a11y::name(&redo, "Redo");
+                if redo.clicked() {
                     self.redo();
                 }
             }
@@ -1845,14 +1845,18 @@ impl App {
                             .desired_width(if pair { room / 2.0 } else { room })
                             .hint_text(hint),
                     );
+                    crate::a11y::name(&resp, if pair { "Search key" } else { "Search" });
                     let value_resp = pair.then(|| {
                         ui.label("=");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.search.value_text)
-                                .desired_width(room / 2.0)
-                                .hint_text("value contains…"),
-                        )
-                        .on_hover_text("Empty: any value")
+                        let v = ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.search.value_text)
+                                    .desired_width(room / 2.0)
+                                    .hint_text("value contains…"),
+                            )
+                            .on_hover_text("Empty: any value");
+                        crate::a11y::name(&v, "Search value");
+                        v
                     });
                     if self.search.focus {
                         resp.request_focus();
@@ -1875,8 +1879,10 @@ impl App {
                             _ => self.search.focus = true,
                         }
                     }
-                    ui.toggle_value(&mut self.search.case_insensitive, "Aa")
+                    let aa = ui
+                        .toggle_value(&mut self.search.case_insensitive, "Aa")
                         .on_hover_text("ASCII case-insensitive");
+                    crate::a11y::name(&aa, "Case-insensitive");
                     if ui.button("Find").clicked() {
                         start = true;
                     }
@@ -2284,6 +2290,12 @@ impl eframe::App for App {
                 ui.add_space(2.0);
             });
         }
+        let announce = self
+            .status
+            .as_ref()
+            .filter(|(_, at)| at.elapsed() < Duration::from_secs(4))
+            .map_or("", |(m, _)| m.as_str());
+        crate::a11y::announce(ui.ctx(), announce);
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.add_space(2.0);
             self.status_bar(ui);

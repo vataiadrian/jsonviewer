@@ -197,12 +197,13 @@ impl EditDialog {
             .show(ctx, |ui| {
                 if has_key {
                     ui.horizontal(|ui| {
-                        ui.label("Key:");
+                        let l = ui.label("Key:");
                         ui.add(
                             egui::TextEdit::singleline(&mut self.key)
                                 .desired_width(f32::INFINITY)
                                 .hint_text("plain text — JSON escaping is automatic"),
-                        );
+                        )
+                        .labelled_by(l.id);
                     });
                 }
                 ui.label(if self.ndjson_line {
@@ -219,12 +220,14 @@ impl EditDialog {
                 let resp = egui::ScrollArea::vertical()
                     .max_height(ui.available_height() - 64.0)
                     .show(ui, |ui| {
-                        ui.add(
+                        let r = ui.add(
                             egui::TextEdit::multiline(&mut self.value)
                                 .code_editor()
                                 .desired_rows(8)
                                 .desired_width(f32::INFINITY),
-                        )
+                        );
+                        crate::a11y::name(&r, "Value (JSON)");
+                        r
                     })
                     .inner;
                 if self.focus {

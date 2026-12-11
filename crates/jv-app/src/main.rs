@@ -10,6 +10,7 @@
     )
 )]
 
+mod a11y;
 mod app;
 mod doc;
 mod edit_ui;

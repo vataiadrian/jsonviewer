@@ -1384,6 +1384,7 @@ impl QueryUi {
                     }
                 }),
         );
+        crate::a11y::name(&editor, "jq filter");
         if self.focus {
             editor.request_focus();
             self.focus = false;
@@ -1407,6 +1408,7 @@ impl QueryUi {
                          are skipped without running the filter. Empty: taken from a filter of \
                          the form select(.field == \"text\"). A wrong prefilter drops results.",
                     );
+                crate::a11y::name(&field, "Prefilter");
                 focused |= field.has_focus();
             });
         }

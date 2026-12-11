@@ -650,6 +650,24 @@ impl Ctx<'_, '_> {
             Modifiers::NONE
         };
         let cm = Modifiers::COMMAND | m;
+        // Word moves: Ctrl+arrows, Option+arrows on macOS (checked before the plain arrows).
+        let wm = if cfg!(target_os = "macos") {
+            Modifiers::ALT | m
+        } else {
+            Modifiers::CTRL | m
+        };
+        let (word_left, word_right, esc) = ui.input_mut(|i| {
+            (
+                i.consume_key(wm, Key::ArrowLeft),
+                i.consume_key(wm, Key::ArrowRight),
+                // Esc clears a selection; without one it is left to the rest of the app.
+                self.st.selection().is_some() && i.consume_key(Modifiers::NONE, Key::Escape),
+            )
+        });
+        if esc {
+            self.st.anchor = None;
+            return true;
+        }
         let (down, up, pgdn, pgup, home, end, left, right, doc_home, doc_end) = ui.input_mut(|i| {
             (
                 i.consume_key(m, Key::ArrowDown),
@@ -760,7 +778,31 @@ impl Ctx<'_, '_> {
         } else if doc_home {
             Some(TextPos::default())
         } else if doc_end {
-            Some(at(last, 0))
+            Some(at(last, self.line_len(vis, last)))
+        } else if word_left || word_right {
+            let t: Vec<char> = self
+                .st
+                .line_at(self.doc, vis, c.line, self.l)
+                .map_or_else(Vec::new, |(_, t)| t.chars().collect());
+            Some(if word_left {
+                match word_left_of(&t, c.col.min(t.len())) {
+                    Some(col) => at(c.line, col),
+                    None if c.line > 0 => at(c.line - 1, self.line_len(vis, c.line - 1)),
+                    None => c,
+                }
+            } else {
+                match word_right_of(&t, c.col) {
+                    Some(col) => at(c.line, col),
+                    None if c.line < last => at(c.line + 1, 0),
+                    None => c,
+                }
+            })
+        } else if !shift
+            && (left || right)
+            && let Some((a, b)) = self.st.selection()
+        {
+            // An arrow without Shift collapses the selection to its edge, as in editors.
+            Some(if left { a } else { b })
         } else if home {
             // First to the indentation, then to column 0.
             let indent = self
@@ -1219,6 +1261,7 @@ fn show(
         Rect::from_min_max(body.min, text_rect.max),
         Sense::click_and_drag(),
     );
+    crate::a11y::hold_focus(ui, resp.id, keyboard);
     let sb = ui.interact(
         sb_rect,
         ui.scope_id().with("jv-text-sb"),
@@ -1381,7 +1424,29 @@ fn show(
             moved = true;
         }
     }
-    if resp.double_clicked()
+    if resp.triple_clicked()
+        && let Some(p) = resp.interact_pointer_pos()
+        && p.x >= text_rect.left()
+    {
+        // Triple click: the whole line, up to the start of the next one (as in editors).
+        let tp = pos_at(p, cx.st.top, cx.st.frac, &gl);
+        cx.st.anchor = Some(TextPos {
+            line: tp.line,
+            col: 0,
+        });
+        cx.st.cursor = if tp.line < total.saturating_sub(1) {
+            TextPos {
+                line: tp.line + 1,
+                col: 0,
+            }
+        } else {
+            TextPos {
+                line: tp.line,
+                col: cx.line_len(&vis, tp.line),
+            }
+        };
+        moved = true;
+    } else if resp.double_clicked()
         && let Some(p) = resp.interact_pointer_pos()
         && p.x >= text_rect.left()
     {
@@ -1620,6 +1685,39 @@ fn show(
         }
     });
 
+    if crate::a11y::node(
+        ui.ctx(),
+        &resp,
+        egui::accesskit::Role::MultilineTextInput,
+        "Text view",
+    ) {
+        let line_of = |p: TextPos| {
+            usize::try_from(p.line.checked_sub(cx.st.top)?)
+                .ok()
+                .and_then(|i| vis.get(i))
+                .map(|v| v.full + 1)
+        };
+        let desc = match line_of(cur) {
+            Some(n) => format!("Line {n} of {}", cx.doc.text_line_estimate(cx.l)),
+            None => String::new(),
+        };
+        ui.ctx().accesskit_node_builder(resp.id, |n| {
+            n.set_read_only();
+            n.set_description(desc);
+        });
+        let origin = Pos2::new(x0, text_rect.top() - cx.st.frac);
+        accessible_lines(
+            ui,
+            resp.id,
+            &vis,
+            cx.st.top,
+            cur,
+            cx.st.anchor,
+            origin,
+            &font,
+        );
+    }
+
     if cx.st.goto.is_some() {
         cx.goto_box(ui, text_rect, full_rows);
     }
@@ -1646,6 +1744,99 @@ fn show(
         sbp.rect_filled(thumb, CornerRadius::same(3), c.gamma_multiply(0.6));
     }
     actions
+}
+
+/// Character class for word moves: word characters, whitespace, everything else.
+fn word_class(c: char) -> u8 {
+    if c.is_alphanumeric() || c == '_' {
+        0
+    } else if c.is_whitespace() {
+        1
+    } else {
+        2
+    }
+}
+
+/// Ctrl+Left: the start of the word before `col` (whitespace skipped); `None` at column 0.
+fn word_left_of(t: &[char], col: usize) -> Option<usize> {
+    let head = t.get(..col).filter(|h| !h.is_empty())?;
+    let ws = head
+        .iter()
+        .rev()
+        .take_while(|c| word_class(**c) == 1)
+        .count();
+    let rest = head.get(..head.len() - ws).unwrap_or_default();
+    let word = rest.last().map_or(0, |&l| {
+        let k = word_class(l);
+        rest.iter()
+            .rev()
+            .take_while(|c| word_class(**c) == k)
+            .count()
+    });
+    Some(rest.len() - word)
+}
+
+/// Ctrl+Right: the end of the word after `col` (whitespace skipped); `None` at the line's end.
+fn word_right_of(t: &[char], col: usize) -> Option<usize> {
+    let tail = t.get(col..).filter(|t| !t.is_empty())?;
+    let ws = tail.iter().take_while(|c| word_class(**c) == 1).count();
+    let rest = tail.get(ws..).unwrap_or_default();
+    let word = rest.first().map_or(0, |&f| {
+        let k = word_class(f);
+        rest.iter().take_while(|c| word_class(**c) == k).count()
+    });
+    Some(col + ws + word)
+}
+
+/// The lines on screen as AccessKit text runs, with the caret and the selection, so a screen
+/// reader can read the cursor's line, the selected text and move by character / word / line.
+/// A selection end above or below the screen is clamped to the first or last line on it.
+#[allow(clippy::too_many_arguments)]
+fn accessible_lines(
+    ui: &Ui,
+    id: egui::Id,
+    vis: &[VisLine],
+    top: u64,
+    cursor: TextPos,
+    anchor: Option<TextPos>,
+    origin: Pos2,
+    font: &FontId,
+) {
+    let mut text = String::new();
+    let mut starts = Vec::with_capacity(vis.len() + 1);
+    let mut n = 0;
+    for v in vis {
+        starts.push(n);
+        let t = v.text.text();
+        n += chars(&t) + 1;
+        text.push_str(&t);
+        text.push('\n');
+    }
+    let at = |p: TextPos| -> CCursor {
+        let i = p.line.saturating_sub(top);
+        match usize::try_from(i).ok().and_then(|i| starts.get(i)) {
+            _ if p.line < top => CCursor::new(0),
+            Some(&s) => CCursor::new(s + p.col),
+            None => CCursor::new(n.saturating_sub(1)),
+        }
+    };
+    let range = egui::text_selection::CCursorRange {
+        primary: at(cursor),
+        secondary: at(anchor.unwrap_or(cursor)),
+        h_pos: None,
+    };
+    let mut job = LayoutJob::simple(text, font.clone(), Color32::TRANSPARENT, f32::INFINITY);
+    for s in &mut job.sections {
+        s.format.line_height = Some(ROW_H);
+    }
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    egui::text_selection::accesskit_text::update_accesskit_for_text_widget(
+        ui.ctx(),
+        id,
+        Some(range),
+        egui::emath::TSTransform::from_translation(origin.to_vec2()),
+        &galley,
+    );
 }
 
 /// The minimap (`hovered` given) or the structure strip in the scrollbar (`strip` given).
@@ -1754,6 +1945,10 @@ mod tests {
         l: Layout,
         actions: Vec<TreeAction>,
         editing: bool,
+        /// Draw the tree instead of the text view.
+        tree: bool,
+        /// The last AccessKit update (with `ctx.enable_accesskit()`).
+        ak: Option<egui::accesskit::TreeUpdate>,
     }
 
     impl Harness {
@@ -1764,6 +1959,8 @@ mod tests {
                 l: Layout { inline: true },
                 actions: Vec::new(),
                 editing: false,
+                tree: false,
+                ak: None,
             };
             h.frame(vec![]);
             h.frame(vec![]);
@@ -1777,12 +1974,21 @@ mod tests {
                 ..Default::default()
             };
             let pal = crate::tree::palette(true);
-            let (doc, l, editing) = (&mut self.doc, self.l, self.editing);
+            let (doc, l, editing, tree) = (&mut self.doc, self.l, self.editing, self.tree);
             let mut acts = Vec::new();
             let mut out = self.ctx.run_ui(input, |ui| {
-                acts = doc.show_text(ui, &pal, true, editing, l);
+                acts = if tree {
+                    doc.show_tree(ui, &pal, true, editing)
+                } else {
+                    doc.show_text(ui, &pal, true, editing, l)
+                };
             });
             out.textures_delta.clear();
+            self.ak = out
+                .platform_output
+                .accesskit_update
+                .take()
+                .or(self.ak.take());
             self.actions.extend(acts);
         }
 
@@ -1899,6 +2105,123 @@ mod tests {
             repeat: false,
             modifiers,
         }
+    }
+
+    /// A screen reader sees the text view as a focused read-only text field whose text runs are
+    /// the lines on screen, with the selection; the tree as a focused tree whose active item is
+    /// the selected row.
+    #[test]
+    fn accessibility_tree() {
+        use egui::accesskit::Role;
+        let mut h = Harness::new(SAMPLE, "a11y.json");
+        h.ctx.enable_accesskit();
+        h.frame(vec![]);
+        h.frame(vec![key(Key::A, Modifiers::COMMAND)]);
+        let u = h.ak.take().expect("AccessKit update");
+        let (id, view) = u
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::MultilineTextInput)
+            .expect("text view node");
+        assert_eq!(view.label(), Some("Text view"));
+        assert!(view.is_read_only());
+        assert_eq!(u.focus, *id);
+        assert!(view.description().is_some_and(|d| d.starts_with("Line ")));
+        let runs: Vec<&str> = u
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::TextRun)
+            .filter_map(|(_, n)| n.value())
+            .collect();
+        let first = h.row_text(1);
+        assert!(
+            runs.iter().any(|r| r.trim_end() == first),
+            "{first:?} in {runs:?}"
+        );
+        // Ctrl+A: the selection runs from the first character to past the screen.
+        let sel = view.text_selection().expect("selection");
+        assert_eq!(sel.anchor.character_index, 0);
+        assert_ne!(sel.anchor.node, sel.focus.node);
+
+        h.tree = true;
+        h.frame(vec![]);
+        h.frame(vec![key(Key::ArrowDown, Modifiers::NONE)]);
+        h.frame(vec![]);
+        let u = h.ak.take().expect("AccessKit update");
+        let node = |id| u.nodes.iter().find(|(i, _)| *i == id).map(|(_, n)| n);
+        let (id, tree) = u
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::Tree)
+            .expect("tree node");
+        assert_eq!(u.focus, *id);
+        let items: Vec<_> = tree
+            .children()
+            .iter()
+            .filter_map(|c| node(*c))
+            .flat_map(|n| n.children().iter().filter_map(|c| node(*c)))
+            .filter(|n| n.role() == Role::TreeItem)
+            .collect();
+        assert!(items.len() > 2, "{} items", items.len());
+        let active = node(tree.active_descendant().expect("active row")).unwrap();
+        assert_eq!(active.role(), Role::TreeItem);
+        assert!(active.is_selected() == Some(true));
+        assert!(active.label().is_some_and(|l| !l.is_empty()));
+    }
+
+    #[test]
+    fn word_moves() {
+        let t: Vec<char> = r#"  "key_1": [true, -12.5e3],"#.chars().collect();
+        let mut stops = vec![t.len()];
+        while let Some(c) = word_left_of(&t, *stops.last().unwrap()) {
+            stops.push(c);
+        }
+        assert_eq!(stops, [27, 25, 22, 21, 19, 18, 16, 12, 11, 8, 3, 2, 0]);
+        let mut stops = vec![0];
+        while let Some(c) = word_right_of(&t, *stops.last().unwrap()) {
+            stops.push(c);
+        }
+        assert_eq!(stops, [0, 3, 8, 10, 12, 16, 17, 19, 21, 22, 25, 27]);
+        assert_eq!(word_left_of(&t, 0), None);
+        assert_eq!(word_right_of(&t, t.len()), None);
+        assert_eq!(word_right_of(&['é', 'ő', ' ', 'x'], 0), Some(2));
+    }
+
+    /// Editor parity: arrows collapse a selection, Esc clears it, Ctrl+End goes to the very end,
+    /// Ctrl+Right moves by word, triple click takes the line.
+    #[test]
+    fn selection_keys_like_an_editor() {
+        let mut h = Harness::new(SAMPLE, "selkeys.json");
+        let line1 = h.row_text(1);
+        h.click(h.at(1, 0.0));
+        h.frame(vec![key(Key::ArrowRight, Modifiers::CTRL)]);
+        let after_word = h.doc.text.cursor;
+        assert_eq!(after_word.line, 1);
+        assert_eq!(
+            word_right_of(&line1.chars().collect::<Vec<_>>(), 0),
+            Some(after_word.col)
+        );
+        h.frame(vec![key(Key::A, Modifiers::COMMAND)]);
+        assert!(h.doc.text.anchor.is_some());
+        h.frame(vec![key(Key::ArrowLeft, Modifiers::NONE)]);
+        assert_eq!(h.doc.text.cursor, TextPos::default());
+        assert_eq!(h.doc.text.selection(), None);
+        h.frame(vec![key(Key::A, Modifiers::COMMAND)]);
+        h.frame(vec![key(Key::Escape, Modifiers::NONE)]);
+        assert_eq!(h.doc.text.selection(), None);
+        h.frame(vec![key(Key::End, Modifiers::COMMAND)]);
+        let end = h.doc.text.cursor;
+        assert!(end.col > 0, "{end:?}");
+        let p = h.at(1, 2.0);
+        for _ in 0..3 {
+            h.press(p, true);
+            h.press(p, false);
+        }
+        h.frame(vec![]);
+        assert_eq!(
+            h.doc.text.selection(),
+            Some((TextPos { line: 1, col: 0 }, TextPos { line: 2, col: 0 }))
+        );
     }
 
     #[test]
@@ -2159,10 +2482,10 @@ mod tests {
         assert_eq!(h.row_text(46), "      ]");
         assert_eq!(h.row_text(47), "    },");
         assert_eq!(h.row_text(48), "    { … }");
-        // Ctrl+End: the last line, numbered in the edited document.
+        // Ctrl+End: the end of the last line (`}`), numbered in the edited document.
         h.frame(vec![key(Key::End, Modifiers::COMMAND)]);
         h.frame(vec![]);
-        assert_eq!(h.doc.text.status.as_deref(), Some("Ln 55, Col 1"));
+        assert_eq!(h.doc.text.status.as_deref(), Some("Ln 55, Col 2"));
         // Everything undone: the original lines again.
         for _ in 0..3 {
             assert!(h.doc.undo_edit().is_some());
