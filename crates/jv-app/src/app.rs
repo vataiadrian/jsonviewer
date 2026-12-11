@@ -339,6 +339,8 @@ pub struct App {
     one_line: bool,
     /// Something was typed into the formatted (read-only) view: offer the real bytes.
     pub formatted_hint: bool,
+    /// The hint was dismissed: a click no longer brings it back (typing still does).
+    formatted_hint_dismissed: bool,
     /// "Save changes to X?" is open, with what runs after the answer.
     pub unsaved_prompt: Option<After>,
     /// The running save (the document is closed meanwhile).
@@ -471,6 +473,7 @@ impl App {
             formatted: crate::rawview::raw_view_requested().then_some(false),
             one_line: false,
             formatted_hint: false,
+            formatted_hint_dismissed: false,
             unsaved_prompt: None,
             save: None,
             undo_warning: None,
@@ -2148,6 +2151,7 @@ impl App {
         }
         if hide_hint {
             self.formatted_hint = false;
+            self.formatted_hint_dismissed = true;
         }
         if load_anyway && let Some(d) = &mut self.doc {
             match d.load_trusting_date() {
@@ -2922,6 +2926,7 @@ impl App {
         let mem = self.sample_memory(false);
         let peak = self.peak_ws;
         let mut jump_error: Option<u64> = None;
+        let mut to_real = false;
         // The right side first (editor position, diagnostics), the file's information in what is
         // left: in a narrow window the left side is cut, nothing overlaps.
         let width = ui.available_width();
@@ -2944,6 +2949,17 @@ impl App {
                         ui.label("Spaces: 2").on_hover_text("Indentation of the text view");
                     }
                     ui.label(RichText::new(pos).strong());
+                    if self.formatted_on()
+                        && ui
+                            .small_button("Read-only")
+                            .on_hover_text(
+                                "The formatted view is read-only. Click to edit the file's \
+                                 real bytes (turns Formatted off)",
+                            )
+                            .clicked()
+                    {
+                        to_real = true;
+                    }
                     ui.separator();
                 }
                 // The diagnostics give way to the file's own information.
@@ -2972,6 +2988,9 @@ impl App {
             && let Err(e) = d.jump_to_offset(off)
         {
             self.flash(e);
+        }
+        if to_real {
+            self.set_formatted(false);
         }
     }
 }
@@ -3225,6 +3244,18 @@ impl eframe::App for App {
                     } => true,
                     _ => false,
                 })
+            })
+        {
+            self.formatted_hint = true;
+        }
+        // A click into the formatted text: say once why it takes no typing.
+        if self.text_view
+            && formatted
+            && !self.formatted_hint_dismissed
+            && let Some(r) = self.doc.as_ref().and_then(|d| d.text.text_rect)
+            && ctx.input(|i| {
+                i.pointer.primary_clicked()
+                    && i.pointer.interact_pos().is_some_and(|p| r.contains(p))
             })
         {
             self.formatted_hint = true;

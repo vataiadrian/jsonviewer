@@ -1934,3 +1934,40 @@ fn typing_in_the_search_field_does_not_edit_the_text_view() {
     assert!(!d.src.map.is_dirty(), "the keys went into the document");
     assert_eq!(h.state().search.text, "error");
 }
+
+/// Preview feedback: a click into the formatted view did nothing visible. It now says once why
+/// the text takes no typing, and the status bar's "Read-only" switches to the editable bytes.
+#[test]
+fn a_click_into_the_formatted_view_explains_it_is_read_only() {
+    let f = fixture("click-formatted.json", r#"{"a":[1,2,3],"b":{"c":"d"}}"#);
+    let mut h = harness(Some(f));
+    settle(&mut h, "index finished", indexed);
+    assert!(h.state().formatted_on());
+    let r = h.state().doc.as_ref().unwrap().text.text_rect.unwrap();
+    let pos = r.left_top() + egui::vec2(20.0, 9.0);
+    let click = |h: &mut Harness<'_, App>| {
+        h.event(egui::Event::PointerMoved(pos));
+        h.step();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.step();
+        }
+        h.run_steps(2);
+    };
+    click(&mut h);
+    assert!(h.state().formatted_hint, "{}", dump(&h));
+    h.get_by_label("Dismiss").click();
+    h.run_steps(2);
+    click(&mut h);
+    assert!(!h.state().formatted_hint, "dismissed: a click does not bring it back");
+
+    h.get_by_label("Read-only").click();
+    h.run_steps(3);
+    assert_eq!(h.state().formatted, Some(false));
+    assert!(!shows(&h, "Read-only"), "the editable view is not read-only");
+}
