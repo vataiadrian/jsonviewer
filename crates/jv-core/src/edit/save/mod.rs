@@ -26,6 +26,13 @@
 //! alone until the replacement is complete and synced (READY record); a crash before that
 //! deletes the scratch file, after it finishes the replacement.
 //!
+//! **Spill.** Pieces in the spill file (`<file>.jvspill`, big generated text such as Format
+//! Document) are written like add-buffer bytes, but the journal only references them: the
+//! spill is synced and the CRC of the bytes the save reads from it goes into the journal head
+//! before BEGIN. Recovery checks that CRC before it continues and refuses
+//! ([`SaveError::Spill`]) if the spill is gone or different. The engine never deletes the spill;
+//! whoever owns it keeps it until the save has finished.
+//!
 //! **Undo after save.** Before the file changes, the old-file ranges the undo history still
 //! needs ([`SaveInput::preserve`]) are copied into a temporary stash file, up to
 //! [`UNDO_LIMIT`]; above that [`SavePlan::undo_dropped`] warns that the history before the save
@@ -62,6 +69,9 @@ pub struct SaveInput {
     pub add: Arc<[u8]>,
     /// Old-file ranges `(start, len)` the undo history refers to (kept in the undo stash).
     pub preserve: Vec<(u64, u64)>,
+    /// The spill file that [`Buf::Spill`] pieces point into. The in-place routes need it at
+    /// [`spill_path`]`(path)` (recovery finds it there); elsewhere only the copy routes can use it.
+    pub spill: Option<PathBuf>,
 }
 
 impl SaveInput {
@@ -148,6 +158,11 @@ pub enum SaveError {
     Changed { expected: u64, found: u64 },
     #[error("the save journal {0} does not match the file — it was left in place")]
     Mismatch(PathBuf),
+    #[error(
+        "the interrupted save cannot be finished: its spill file {0} is missing or changed — \
+         the save journal was left in place"
+    )]
+    Spill(PathBuf),
 }
 
 impl SaveError {
@@ -180,6 +195,11 @@ pub fn journal_path(path: &Path) -> PathBuf {
     suffixed(path, ".jvjournal")
 }
 
+/// The spill file of the document at `path` (generated text the pieces may point into).
+pub fn spill_path(path: &Path) -> PathBuf {
+    suffixed(path, ".jvspill")
+}
+
 /// The replacement file of a copy save.
 pub fn scratch_path(path: &Path) -> PathBuf {
     suffixed(path, ".jvsave")
@@ -194,6 +214,8 @@ enum Src {
     File(u64),
     /// Add-buffer offset (in the journal: offset in its add area).
     Add(u64),
+    /// Spill-file offset.
+    Spill(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -211,6 +233,7 @@ impl Op {
             src: match self.src {
                 Src::File(o) => Src::File(o + skip),
                 Src::Add(o) => Src::Add(o + skip),
+                Src::Spill(o) => Src::Spill(o + skip),
             },
         }
     }
@@ -261,6 +284,11 @@ fn layout(input: &SaveInput) -> Layout {
                 dst: l,
                 len: p.len,
                 src: Src::Add(p.start),
+            }),
+            Buf::Spill => ops.push(Op {
+                dst: l,
+                len: p.len,
+                src: Src::Spill(p.start),
             }),
         }
         l += p.len;
@@ -313,7 +341,7 @@ fn sequence(lay: &Layout, chunk: u64) -> (Vec<Op>, Vec<Step>) {
         }
     }
     for o in &lay.ops {
-        if matches!(o.src, Src::Add(_)) {
+        if matches!(o.src, Src::Add(_) | Src::Spill(_)) {
             split_fwd(*o, &mut seq);
         }
     }
@@ -344,7 +372,7 @@ fn self_overlap(ops: &[Op]) -> bool {
         .iter()
         .filter_map(|o| match o.src {
             Src::File(s) => Some((s, s + o.len)),
-            Src::Add(_) => None,
+            Src::Add(_) | Src::Spill(_) => None,
         })
         .collect();
     if srcs.is_empty() {
@@ -379,6 +407,13 @@ fn merged_ranges(r: &[(u64, u64)]) -> Vec<(u64, u64)> {
         }
     }
     out.into_iter().map(|(s, e)| (s, e - s)).collect()
+}
+
+fn spill_bytes(ops: &[Op]) -> u64 {
+    ops.iter()
+        .filter(|o| matches!(o.src, Src::Spill(_)))
+        .map(|o| o.len)
+        .sum()
 }
 
 fn add_bytes(ops: &[Op]) -> u64 {
@@ -447,8 +482,14 @@ fn plan_with(
     if lay.ops.is_empty() && n == old {
         return Ok(base);
     }
-    let only_add = lay.ops.iter().all(|o| matches!(o.src, Src::Add(_)));
-    if prefer_atomic || !lay.monotone {
+    let only_add = lay
+        .ops
+        .iter()
+        .all(|o| matches!(o.src, Src::Add(_) | Src::Spill(_)));
+    // Recovery of an in-place save finds the spill only at its standard place.
+    let spill_ok = spill_bytes(&lay.ops) == 0
+        || input.spill.as_deref() == Some(spill_path(&input.path).as_path());
+    if prefer_atomic || !lay.monotone || !spill_ok {
         if let Some(c) = clone.filter(fits) {
             return Ok(c);
         }
@@ -564,9 +605,15 @@ impl Ctx<'_> {
 }
 
 /// Where add-buffer bytes come from: memory (a save) or the journal's add area (recovery).
-enum AddSrc<'a, H> {
+enum AddBytes<'a, H> {
     Mem(&'a [u8]),
     Journal(&'a H, u64),
+}
+
+/// The sources besides the file: add-buffer bytes and the spill file.
+struct AddSrc<'a, H> {
+    add: AddBytes<'a, H>,
+    spill: Option<&'a H>,
 }
 
 fn read_op<D: Disk>(
@@ -576,9 +623,15 @@ fn read_op<D: Disk>(
     o: &Op,
     out: &mut [u8],
 ) -> io::Result<()> {
-    match (o.src, add) {
+    match (o.src, &add.add) {
         (Src::File(s), _) => d.read_at(file, out, s),
-        (Src::Add(s), AddSrc::Mem(a)) => {
+        (Src::Spill(s), _) => match add.spill {
+            Some(h) => d.read_at(h, out, s),
+            None => Err(io::Error::other(
+                "the document has spilled pieces but no spill file",
+            )),
+        },
+        (Src::Add(s), AddBytes::Mem(a)) => {
             let from = usize::try_from(s).unwrap_or(usize::MAX);
             let src = a
                 .get(from..from.saturating_add(out.len()))
@@ -586,7 +639,7 @@ fn read_op<D: Disk>(
             out.copy_from_slice(src);
             Ok(())
         }
-        (Src::Add(s), AddSrc::Journal(j, base)) => d.read_at(j, out, base + s),
+        (Src::Add(s), AddBytes::Journal(j, base)) => d.read_at(*j, out, base + s),
     }
 }
 
@@ -637,6 +690,11 @@ fn execute_on<D: Disk>(
         cancel,
         done: AtomicU64::new(0),
         total: route_bytes(&lay, plan.route, plan.chunk)
+            + match plan.route {
+                // The spilled bytes are read once more for the journal's CRC.
+                SaveRoute::InPlace | SaveRoute::TailRewrite { .. } => spill_bytes(&lay.ops),
+                _ => 0,
+            }
             + if plan.undo_dropped {
                 0
             } else {
@@ -754,6 +812,52 @@ fn stash<D: Disk>(d: &D, input: &SaveInput, ctx: &Ctx<'_>) -> Result<UndoStash, 
     }
 }
 
+/// Opens the spill file if `ops` read from it.
+fn open_spill<D: Disk>(
+    d: &D,
+    input: &SaveInput,
+    ops: &[Op],
+    m: Mode,
+) -> Result<Option<D::H>, SaveError> {
+    if spill_bytes(ops) == 0 {
+        return Ok(None);
+    }
+    let p = input.spill.as_deref().ok_or_else(|| {
+        SaveError::io(
+            io::Error::other("the document has spilled pieces but no spill file"),
+            true,
+        )
+    })?;
+    d.open(p, m).map(Some).map_err(|e| SaveError::io(e, true))
+}
+
+/// CRC of the spill bytes `ops` read, in their order. `tick(bytes)` returns `false` to cancel
+/// (`Interrupted`).
+fn spill_crc<D: Disk>(
+    d: &D,
+    spill: &D::H,
+    ops: &[Op],
+    tick: &dyn Fn(u64) -> bool,
+) -> io::Result<u32> {
+    let mut crc = crc32fast::Hasher::new();
+    let mut buf = Vec::new();
+    for o in ops {
+        let Src::Spill(s) = o.src else { continue };
+        let mut k = 0;
+        while k < o.len {
+            let n = (o.len - k).min(8 << 20);
+            buf.resize(usize::try_from(n).unwrap_or(0), 0);
+            d.read_at(spill, &mut buf, s + k)?;
+            crc.update(&buf);
+            k += n;
+            if !tick(n) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+            }
+        }
+    }
+    Ok(crc.finalize())
+}
+
 fn prefix_crc<D: Disk>(d: &D, f: &D::H, from: u64) -> io::Result<(u64, u32)> {
     let n = from.min(4096);
     let mut buf = vec![0u8; usize::try_from(n).unwrap_or(0)];
@@ -780,16 +884,29 @@ fn in_place<D: Disk>(
         .and_then(|f| prefix_crc(d, &f, lay.from))
         .map_err(|e| SaveError::io(e, true))?;
     let jp = journal_path(&input.path);
-    let head = Head::in_place(lay.old_len, lay.new_len, chunk, prefix_len, prefix_crc);
+    let cancel_err = |e: io::Error| match e.kind() {
+        io::ErrorKind::Interrupted => SaveError::Cancelled,
+        _ => SaveError::io(e, true),
+    };
+    // The journal references the spilled bytes instead of copying them: they must be durable,
+    // and recovery must be able to tell they are still the same.
+    let spill = open_spill(d, input, &seq, Mode::Update)?;
+    let mut head = Head::in_place(lay.old_len, lay.new_len, chunk, prefix_len, prefix_crc);
+    if let Some(h) = &spill {
+        d.sync(h).map_err(|e| SaveError::io(e, true))?;
+        let crc = spill_crc(d, h, &seq, &|n| {
+            ctx.tick(n);
+            ctx.check().is_ok()
+        })
+        .map_err(cancel_err)?;
+        head = head.with_spill(spill_bytes(&seq), crc);
+    }
     let started = (|| -> Result<(Journal<D>, D::H), SaveError> {
         let mut j = Journal::create(d, &jp, head, &seq, &steps, &input.add, &|n| {
             ctx.tick(n);
             ctx.check().is_ok()
         })
-        .map_err(|e| match e.kind() {
-            io::ErrorKind::Interrupted => SaveError::Cancelled,
-            _ => SaveError::io(e, true),
-        })?;
+        .map_err(cancel_err)?;
         ctx.check()?;
         (ctx.release)();
         let file = d
@@ -818,7 +935,10 @@ fn in_place<D: Disk>(
         if lay.new_len > lay.old_len {
             d.set_len(&file, lay.new_len)?;
         }
-        let add = AddSrc::<D::H>::Mem(&input.add);
+        let add = AddSrc {
+            add: AddBytes::Mem(&input.add),
+            spill: spill.as_ref(),
+        };
         run_steps(d, &file, &mut j, &seq, &steps, &add, 0, false, ctx)?;
         finish(d, &file, &mut j, lay.new_len, &jp)
     })();
@@ -915,10 +1035,14 @@ fn copy_save<D: Disk>(
             .open(&tmp, Mode::Create)
             .map_err(|e| SaveError::io(e, true))?;
         let io_err = |e| SaveError::io(e, true);
+        let spill = open_spill(d, input, &lay.ops, Mode::Read)?;
+        let add = AddSrc {
+            add: AddBytes::Mem(&input.add),
+            spill: spill.as_ref(),
+        };
         if clone {
             d.clone_into(&orig, &out, lay.old_len, cluster)
                 .map_err(io_err)?;
-            let add = AddSrc::<D::H>::Mem(&input.add);
             for o in &lay.ops {
                 let mut s = 0;
                 while s < o.len {
@@ -942,9 +1066,9 @@ fn copy_save<D: Disk>(
                     src: match p.buf {
                         Buf::Orig => Src::File(p.start),
                         Buf::Add => Src::Add(p.start),
+                        Buf::Spill => Src::Spill(p.start),
                     },
                 };
-                let add = AddSrc::<D::H>::Mem(&input.add);
                 let mut s = 0;
                 while s < o.len {
                     ctx.check()?;
@@ -1053,6 +1177,20 @@ fn recover_on<D: Disk>(d: &D, path: &Path) -> Result<Recovered, SaveError> {
         finish(d, &file, &mut jw, head.new_len, &jp).map_err(io_err)?;
         return Ok(Recovered::RolledForward);
     }
+    // The spilled bytes still to be written must be the ones the save read.
+    let spill = if head.spill_len > 0 {
+        let sp = spill_path(path);
+        let ok = d
+            .open(&sp, Mode::Read)
+            .ok()
+            .filter(|h| spill_crc(d, h, &loaded.ops, &|_| true).is_ok_and(|c| c == head.spill_crc));
+        match ok {
+            Some(h) => Some(h),
+            None => return Err(SaveError::Spill(sp)),
+        }
+    } else {
+        None
+    };
     if len < max {
         d.set_len(&file, max).map_err(io_err)?;
     }
@@ -1060,7 +1198,17 @@ fn recover_on<D: Disk>(d: &D, path: &Path) -> Result<Recovered, SaveError> {
         Some(k) => (usize::try_from(k).unwrap_or(usize::MAX), true),
         None => (0, false),
     };
-    run_recovered(d, &file, &mut jw, &loaded.steps, loaded.add_off, k0, redo).map_err(io_err)?;
+    run_recovered(
+        d,
+        &file,
+        &mut jw,
+        &loaded.steps,
+        loaded.add_off,
+        spill.as_ref(),
+        k0,
+        redo,
+    )
+    .map_err(io_err)?;
     finish(d, &file, &mut jw, head.new_len, &jp).map_err(io_err)?;
     Ok(Recovered::RolledForward)
 }
@@ -1072,13 +1220,17 @@ fn run_recovered<D: Disk>(
     jw: &mut Journal<'_, D>,
     steps: &[Step],
     add_off: u64,
+    spill: Option<&D::H>,
     k0: usize,
     redo: bool,
 ) -> io::Result<()> {
     // Add bytes are read through a second handle of the journal, so the record writer can
     // stay mutable.
     let jh2 = d.open(jw.path(), Mode::Read)?;
-    let add = AddSrc::Journal(&jh2, add_off);
+    let add = AddSrc {
+        add: AddBytes::Journal(&jh2, add_off),
+        spill,
+    };
     let ctx = Ctx {
         progress: &|_| {},
         cancel: &AtomicBool::new(false),
