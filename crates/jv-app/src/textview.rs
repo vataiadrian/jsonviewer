@@ -7,6 +7,7 @@
 //! jq) scrolls the text to it.
 
 use crate::doc::{OpenDoc, View};
+use crate::minimap::{Folds, Minimap};
 use crate::tree::{Palette, TreeAction};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke,
@@ -102,6 +103,7 @@ pub struct TextState {
     hscroll: f32,
     /// Index of the edited document, computed once per edit.
     edited_ix: Option<(IxKey, TextIx)>,
+    pub(crate) minimap: Minimap,
 }
 
 fn color_of(t: Tok, pal: &Palette) -> Color32 {
@@ -1202,8 +1204,13 @@ fn show(
     // The gutter shows the fully expanded document's line numbers, folds or not.
     let digits = cx.doc.text_line_estimate(cx.l).to_string().len().max(3) as f32;
     let gutter_w = digits * cw + GUTTER_PAD + FOLD_W;
+    let mm_w = cx.st.minimap.width(body.width() - gutter_w - SCROLLBAR_W);
     let text_rect = Rect::from_min_max(
         Pos2::new(body.min.x + gutter_w, body.min.y),
+        Pos2::new(body.max.x - SCROLLBAR_W - mm_w, body.max.y),
+    );
+    let mm_rect = Rect::from_min_max(
+        Pos2::new(text_rect.right(), body.min.y),
         Pos2::new(body.max.x - SCROLLBAR_W, body.max.y),
     );
     let sb_rect = Rect::from_min_max(Pos2::new(body.max.x - SCROLLBAR_W, body.min.y), body.max);
@@ -1219,6 +1226,15 @@ fn show(
     );
     let full_rows = ((text_rect.height() / ROW_H).floor() as u64).max(1);
     let max_top = total.saturating_sub(full_rows);
+    let (mm_top, mm) = if mm_w > 0.0 {
+        let (t, r) = cx
+            .st
+            .minimap
+            .interact(ui, mm_rect, cx.st.top, full_rows, total);
+        (t, Some(r))
+    } else {
+        (None, None)
+    };
     // While indexing the line count is an estimate: a cursor placed past the real end comes back.
     let last = total.saturating_sub(1);
     if cx.st.cursor.line > last {
@@ -1246,7 +1262,7 @@ fn show(
     }
 
     // Scrolling.
-    if resp.hovered() || sb.hovered() {
+    if resp.hovered() || sb.hovered() || mm.as_ref().is_some_and(|m| m.hovered()) {
         let (dx, dy) = ui.input(|i| (i.smooth_scroll_delta.x, i.smooth_scroll_delta.y));
         cx.st.hscroll = (cx.st.hscroll - dx).max(0.0);
         if dy != 0.0 {
@@ -1274,6 +1290,10 @@ fn show(
         let t = ((p.y - sb_rect.top() - thumb_h / 2.0) / (sb_rect.height() - thumb_h).max(1.0))
             .clamp(0.0, 1.0);
         cx.st.top = (f64::from(t) * max_top as f64).round() as u64;
+        cx.st.frac = 0.0;
+    }
+    if let Some(t) = mm_top {
+        cx.st.top = t;
         cx.st.frac = 0.0;
     }
 
@@ -1529,6 +1549,9 @@ fn show(
         );
     }
 
+    if let Some(r) = &mm {
+        paint_minimap(cx, ui, pal, indexing, full_rows, Some(r.hovered()), None);
+    }
     cx.breadcrumb(ui, crumb_rect, pal, full_rows, &vis, &mut actions);
     cx.st.status = Some(cx.status(&vis));
 
@@ -1586,6 +1609,15 @@ fn show(
             cx.st.unfold_all();
             ui.close();
         }
+        let label = if cx.st.minimap.off {
+            "Show minimap"
+        } else {
+            "Hide minimap"
+        };
+        if ui.button(label).clicked() {
+            cx.st.minimap.off = !cx.st.minimap.off;
+            ui.close();
+        }
     });
 
     if cx.st.goto.is_some() {
@@ -1595,6 +1627,9 @@ fn show(
     // Scrollbar.
     let sbp = ui.painter_at(sb_rect);
     sbp.rect_filled(sb_rect, CornerRadius::ZERO, ui.visuals().extreme_bg_color);
+    if total > full_rows {
+        paint_minimap(cx, ui, pal, indexing, full_rows, None, Some(sb_rect));
+    }
     if total > full_rows {
         let thumb_h = thumb_height(sb_rect.height(), full_rows, total);
         let t = cx.st.top as f64 / max_top.max(1) as f64;
@@ -1611,6 +1646,38 @@ fn show(
         sbp.rect_filled(thumb, CornerRadius::same(3), c.gamma_multiply(0.6));
     }
     actions
+}
+
+/// The minimap (`hovered` given) or the structure strip in the scrollbar (`strip` given).
+fn paint_minimap(
+    cx: &mut Ctx<'_, '_>,
+    ui: &Ui,
+    pal: &Palette,
+    indexing: bool,
+    rows: u64,
+    hovered: Option<bool>,
+    strip: Option<Rect>,
+) {
+    let mut mm = std::mem::take(&mut cx.st.minimap);
+    let total = cx.total();
+    let st = &*cx.st;
+    let full_of = |v| st.full_of(v);
+    let folds = Folds {
+        set: &st.folds,
+        generation: st.fold_gen,
+        full_of: &full_of,
+    };
+    let (doc, l, version) = (cx.doc, cx.l, cx.key.0);
+    if let Some(h) = hovered {
+        let cursor = st.cursor.line;
+        mm.paint(
+            ui, doc, &folds, l, version, indexing, pal, st.top, rows, total, cursor, h,
+        );
+    }
+    if let Some(r) = strip {
+        mm.paint_strip(ui, r, doc, &folds, l, version, indexing, pal, total);
+    }
+    cx.st.minimap = mm;
 }
 
 fn triangle(painter: &egui::Painter, center: Pos2, expanded: bool, color: Color32) {
@@ -2212,6 +2279,60 @@ mod tests {
         assert_eq!(parse_goto(" 12 : 5 "), Some((12, 5)));
         assert_eq!(parse_goto("12:"), None);
         assert_eq!(parse_goto("x"), None);
+    }
+
+    #[test]
+    fn minimap_click_and_drag_scroll() {
+        let items: Vec<String> = (0..1000).map(|i| format!("{{\"n\": {i}}}")).collect();
+        let mut h = Harness::new(&format!("[{}]", items.join(", ")), "minimap.json");
+        h.frame(vec![]);
+        let r = h
+            .doc
+            .text
+            .minimap
+            .rect
+            .expect("a minimap at 800 points wide");
+        assert!(r.width() >= 50.0, "{r:?}");
+        // The lines and the structure strip come within a time budget per frame.
+        let mut frames = 0;
+        while !(h.doc.text.minimap.strip_done() && h.doc.text.minimap.window_done()) && frames < 500
+        {
+            h.frame(vec![]);
+            frames += 1;
+        }
+        let mm = &h.doc.text.minimap;
+        assert!(mm.window_done() && mm.strip_done(), "{frames} frames");
+        // The cached window starts at the top and draws the brackets and keys at their columns.
+        let (first, lines) = h.doc.text.minimap.cached();
+        assert_eq!(first, 0);
+        assert!(lines.len() > 200, "{}", lines.len());
+        assert_eq!(lines[0], Some((Tok::Punct, 0, 1)));
+        assert_eq!(lines[1], Some((Tok::Punct, 2, 1)));
+        assert_eq!(lines[200], Some((Tok::Punct, 2, 1)));
+
+        // A click below the slider centers the view on the line under the pointer.
+        let rows = ((h.doc.text.text_rect.unwrap().height() / ROW_H).floor()) as u64;
+        let y = 300.0;
+        h.click(Pos2::new(r.center().x, r.top() + y));
+        let line = (y / crate::minimap::ROW_H) as u64;
+        let total = 1 + 1000 + 1; // short objects on one line
+        let max_top = total - rows;
+        // (The minimap was at the top: its line `line` is the document's.)
+        assert_eq!(h.doc.text.top, line - rows / 2);
+        // Dragging the slider to the bottom scrolls to the end.
+        let s = Pos2::new(r.center().x, r.top() + y);
+        h.press(s, true);
+        for k in 1..=10 {
+            let p = Pos2::new(s.x, s.y + k as f32 * 40.0);
+            h.frame(vec![Event::PointerMoved(p)]);
+        }
+        h.press(Pos2::new(s.x, r.bottom() + 50.0), false);
+        assert_eq!(h.doc.text.top, max_top);
+        // Off from the context menu: the text takes the room back.
+        h.doc.text.minimap.off = true;
+        h.frame(vec![]);
+        let wide = h.doc.text.text_rect.unwrap();
+        assert!(wide.right() > r.left() + 50.0, "{wide:?}");
     }
 
     #[test]

@@ -16,6 +16,7 @@ mod edit_ui;
 mod editing;
 mod finalize;
 mod measure;
+mod minimap;
 mod mutate;
 mod query;
 mod restore;
