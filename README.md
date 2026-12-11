@@ -118,6 +118,17 @@ desktop distro); file dialogs use the XDG desktop portal. To force XWayland: `en
 The result is ad-hoc signed; a copy moved to another Mac needs right-click → Open (or
 `xattr -d com.apple.quarantine`) the first time.
 
+**Verifying a download.** Each release has a `SHA256SUMS` file, and every binary has a signed
+build-provenance attestation that ties it to the GitHub Actions run and commit it was built from:
+
+```sh
+sha256sum -c SHA256SUMS --ignore-missing          # Windows: Get-FileHash jsonviewer-windows-x86_64.exe
+gh attestation verify jsonviewer-linux-x86_64 --repo vataiadrian/jsonviewer
+```
+
+The binaries are not code-signed (hence the SmartScreen prompt); the attestation is the proof of
+origin. If you would rather not trust them at all, build from source (below).
+
 **Command line options:** `jsonviewer [FILE] [--mmap | --no-mmap] [--measure OUT.json]
 [--search TEXT] [--screenshot IMAGE.png]` and `jsonviewer FILE --export OUT|-`.
 
