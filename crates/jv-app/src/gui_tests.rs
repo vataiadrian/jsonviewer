@@ -1970,3 +1970,19 @@ fn the_read_only_button_switches_to_the_editable_text() {
         "the editable view is not read-only"
     );
 }
+
+/// Preview 4: after Ctrl+A, Up went to the bottom. As in VS Code it leaves a selection from its
+/// start (and Down from its end).
+#[test]
+fn ctrl_a_then_up_goes_to_the_top_in_the_formatted_view() {
+    let f = fixture("ctrl-a-up.json", r#"{"a":[1,2,3],"b":{"c":"d"}}"#);
+    let mut h = harness(Some(f));
+    settle(&mut h, "index finished", indexed);
+    assert!(h.state().formatted_on());
+    h.key_press_modifiers(egui::Modifiers::COMMAND, Key::A);
+    h.run_steps(2);
+    assert!(h.state().doc.as_ref().unwrap().text.cursor.line > 0);
+    h.key_press(Key::ArrowUp);
+    h.run_steps(2);
+    assert_eq!(h.state().doc.as_ref().unwrap().text.cursor.line, 0);
+}

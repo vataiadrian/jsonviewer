@@ -343,3 +343,34 @@ fn line_commands_keep_crlf() {
     h.run_steps(2);
     assert_eq!(bytes(&h), b"[\r\n  2\r\n  2\r\n  1,\r\n]");
 }
+
+#[test]
+fn up_and_down_leave_a_selection_from_its_start_and_its_end() {
+    let f = fixture("updown.json", b"[\n  1,\n  2,\n  3\n]");
+    let mut h = harness(f);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.run_steps(1);
+    h.key_press(Key::ArrowUp);
+    h.run_steps(1);
+    assert_eq!(
+        (caret(&h), sel(&h)),
+        (0, None),
+        "Ctrl+A then Up: the top, as in VS Code"
+    );
+    select(&mut h, Some(4), 9); // from `1` to after `2`
+    h.key_press(Key::ArrowDown);
+    h.run_steps(1);
+    assert_eq!(
+        (caret(&h), sel(&h)),
+        (14, None),
+        "down from the end: line 4, same column"
+    );
+    select(&mut h, Some(9), 4);
+    h.key_press(Key::ArrowUp);
+    h.run_steps(1);
+    assert_eq!(
+        caret(&h),
+        1,
+        "up from the start: line 1 (only `[`), its end"
+    );
+}

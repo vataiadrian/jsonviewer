@@ -972,14 +972,23 @@ impl OpenDoc {
                             1
                         };
                         let up = matches!(key, Key::ArrowUp | Key::PageUp);
-                        let Some(r) = self.raw_row_of(caret) else {
+                        // Like VS Code: with a selection, Up starts from its start and Down
+                        // from its end (Ctrl+A then Up goes to the top).
+                        let from = match sel {
+                            Some((a, b)) if !extend => {
+                                self.raw.goal = None;
+                                if up { a } else { b }
+                            }
+                            _ => caret,
+                        };
+                        let Some(r) = self.raw_row_of(from) else {
                             return false;
                         };
                         let goal = match self.raw.goal {
                             Some(g) => g,
                             None => self
                                 .raw_row(r)
-                                .map_or(0, |row| col_of(&self.src, &row, caret)),
+                                .map_or(0, |row| col_of(&self.src, &row, from)),
                         };
                         let to = if up && r == 0 {
                             0
