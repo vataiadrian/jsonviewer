@@ -191,3 +191,155 @@ fn a_long_line_wraps_and_the_end_of_the_file_is_editable() {
             .is_some_and(|s| s.starts_with("Ln 1,"))
     );
 }
+
+/// Puts the caret at `caret`, selecting from `anchor` when given.
+fn select(h: &mut Harness<'_, App>, anchor: Option<u64>, caret: u64) {
+    let d = h.state_mut().doc.as_mut().unwrap();
+    d.raw.caret = caret;
+    d.raw.anchor = anchor;
+}
+
+fn steps(h: &Harness<'_, App>) -> usize {
+    h.state().doc.as_ref().unwrap().src.map.applied().len()
+}
+
+fn sel(h: &Harness<'_, App>) -> Option<(u64, u64)> {
+    h.state().doc.as_ref().unwrap().raw.selection()
+}
+
+#[test]
+fn ctrl_arrows_move_and_ctrl_backspace_deletes_by_word() {
+    let f = fixture("words.json", b"{\"user_name\": \"Big Bob\",\n  \"n\": 12}");
+    let mut h = harness(f);
+    select(&mut h, None, 0);
+    let mut stops = Vec::new();
+    for _ in 0..9 {
+        h.key_press_modifiers(Modifiers::COMMAND, Key::ArrowRight);
+        h.run_steps(1);
+        stops.push(caret(&h));
+    }
+    // `{"` | user_name | `":` | ` "` | Big | Bob | `",` | line break | `  "`
+    assert_eq!(stops, [2, 11, 13, 15, 18, 22, 24, 25, 28]);
+    let mut back = Vec::new();
+    for _ in 0..4 {
+        h.key_press_modifiers(Modifiers::COMMAND, Key::ArrowLeft);
+        h.run_steps(1);
+        back.push(caret(&h));
+    }
+    assert_eq!(
+        back,
+        [27, 25, 24, 22],
+        "back over `\"`, the indentation, the line break"
+    );
+    h.key_press_modifiers(Modifiers::COMMAND | Modifiers::SHIFT, Key::ArrowLeft);
+    h.run_steps(1);
+    assert_eq!(sel(&h), Some((19, 22)), "Ctrl+Shift selects the word");
+    select(&mut h, None, 22);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Backspace);
+    h.run_steps(2);
+    assert_eq!(bytes(&h), b"{\"user_name\": \"Big \",\n  \"n\": 12}");
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Delete);
+    h.run_steps(2);
+    assert_eq!(bytes(&h), b"{\"user_name\": \"Big \n  \"n\": 12}");
+}
+
+#[test]
+fn tab_indents_and_shift_tab_outdents() {
+    let f = fixture("tab.json", b"{\n  \"a\": 1,\n  \"b\": [\n  2\n  ]\n}");
+    let mut h = harness(f);
+    // No selection: spaces to the next stop of the file's 2-space indentation.
+    select(&mut h, None, 5); // `  "|a"`
+    h.key_press(Key::Tab);
+    h.run_steps(2);
+    // Column 3 to the stop at 4: one space.
+    assert_eq!(bytes(&h), b"{\n  \" a\": 1,\n  \"b\": [\n  2\n  ]\n}");
+    assert_eq!(caret(&h), 6, "Tab stays in the text view");
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run_steps(3);
+    // Lines 2-4 selected: each gets one step, one undo.
+    select(&mut h, Some(14), 23); // from line 2 to inside line 3
+    let before = steps(&h);
+    h.key_press(Key::Tab);
+    h.run_steps(2);
+    assert_eq!(bytes(&h), b"{\n  \"a\": 1,\n    \"b\": [\n    2\n  ]\n}");
+    assert_eq!(steps(&h), before + 1);
+    assert_eq!(sel(&h), Some((16, 27)), "the selection follows the text");
+    h.key_press_modifiers(Modifiers::SHIFT, Key::Tab);
+    h.key_press_modifiers(Modifiers::SHIFT, Key::Tab);
+    h.run_steps(2);
+    assert_eq!(bytes(&h), b"{\n  \"a\": 1,\n\"b\": [\n2\n  ]\n}");
+}
+
+#[test]
+fn a_quote_or_bracket_wraps_the_selection() {
+    let f = fixture("wrap.json", b"{\"a\": x}");
+    let mut h = harness(f);
+    select(&mut h, Some(6), 7);
+    typed(&mut h, "\"");
+    assert_eq!(bytes(&h), b"{\"a\": \"x\"}");
+    assert_eq!(sel(&h), Some((7, 8)), "the wrapped text stays selected");
+    typed(&mut h, "[");
+    assert_eq!(bytes(&h), b"{\"a\": \"[x]\"}");
+    assert_eq!(steps(&h), 2);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run_steps(3);
+    assert_eq!(bytes(&h), b"{\"a\": \"x\"}");
+    // Without a selection a quote is just a character.
+    select(&mut h, None, 6);
+    typed(&mut h, "\"");
+    assert_eq!(bytes(&h), b"{\"a\": \"\"x\"}");
+}
+
+#[test]
+fn alt_arrows_move_and_shift_alt_arrows_copy_lines() {
+    let f = fixture("lines.json", b"[\n  1,\n  2,\n  3\n]");
+    let mut h = harness(f);
+    select(&mut h, None, 5); // on `  1,`
+    h.key_press_modifiers(Modifiers::SHIFT | Modifiers::ALT, Key::ArrowDown);
+    h.run_steps(2);
+    assert_eq!(bytes(&h), b"[\n  1,\n  1,\n  2,\n  3\n]");
+    assert_eq!(caret(&h), 10, "the caret goes with the copy");
+    h.key_press_modifiers(Modifiers::SHIFT | Modifiers::ALT, Key::ArrowUp);
+    h.run_steps(2);
+    assert_eq!(bytes(&h), b"[\n  1,\n  1,\n  1,\n  2,\n  3\n]");
+    assert_eq!(caret(&h), 10, "copied up: the caret stays");
+    for _ in 0..3 {
+        h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+        h.run_steps(2);
+    }
+    assert_eq!(bytes(&h), b"[\n  1,\n  2,\n  3\n]");
+
+    select(&mut h, None, 5);
+    h.key_press_modifiers(Modifiers::ALT, Key::ArrowDown);
+    h.run_steps(2);
+    assert_eq!(bytes(&h), b"[\n  2,\n  1,\n  3\n]");
+    assert_eq!(caret(&h), 10);
+    h.key_press_modifiers(Modifiers::ALT, Key::ArrowDown);
+    h.key_press_modifiers(Modifiers::ALT, Key::ArrowDown);
+    h.run_steps(2);
+    // The last line has no line break: the moved one gives its own away.
+    assert_eq!(bytes(&h), b"[\n  2,\n  3\n]\n  1,");
+    h.key_press_modifiers(Modifiers::ALT, Key::ArrowDown);
+    h.run_steps(2);
+    assert_eq!(
+        bytes(&h),
+        b"[\n  2,\n  3\n]\n  1,",
+        "nothing below the last line"
+    );
+    h.key_press_modifiers(Modifiers::ALT, Key::ArrowUp);
+    h.run_steps(2);
+    assert_eq!(bytes(&h), b"[\n  2,\n  3\n  1,\n]");
+}
+
+#[test]
+fn line_commands_keep_crlf() {
+    let f = fixture("lines-crlf.json", b"[\r\n  1,\r\n  2\r\n]");
+    let mut h = harness(f);
+    select(&mut h, None, 12); // on `  2`
+    h.key_press_modifiers(Modifiers::ALT, Key::ArrowUp);
+    h.run_steps(2);
+    assert_eq!(bytes(&h), b"[\r\n  2\r\n  1,\r\n]");
+    h.key_press_modifiers(Modifiers::SHIFT | Modifiers::ALT, Key::ArrowDown);
+    h.run_steps(2);
+    assert_eq!(bytes(&h), b"[\r\n  2\r\n  2\r\n  1,\r\n]");
+}

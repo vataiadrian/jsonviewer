@@ -105,6 +105,12 @@ const NONE: Modifiers = Modifiers::NONE;
 const SHIFT: Modifiers = Modifiers::SHIFT;
 const SHIFT_ALT: Modifiers = Modifiers::SHIFT.plus(Modifiers::ALT);
 
+const WORD_DELETE: &str = if cfg!(target_os = "macos") {
+    "Option+Backspace / Delete"
+} else {
+    "Ctrl+Backspace / Delete"
+};
+
 const WORD_MOVE: &str = if cfg!(target_os = "macos") {
     "Option+← / →"
 } else {
@@ -190,6 +196,13 @@ pub static ACTIONS: &[Action] = &[
         "The container at the cursor; the arrows in the margin fold too"),
     act(None, Group::Text, "Select all", &[ks(CMD, Key::A)], false, "The whole document"),
     local(Group::Text, "Move by word", WORD_MOVE, "Add Shift to select"),
+    local(Group::Text, "Delete a word", WORD_DELETE, "Editable text view: the word before / after the cursor"),
+    local(Group::Text, "Indent / outdent", "Tab / Shift+Tab",
+        "Editable text view: the selected lines, or spaces to the next indentation stop"),
+    local(Group::Text, "Move lines up / down", "Alt+↑ / ↓", "Editable text view: the cursor's line or the selected lines"),
+    local(Group::Text, "Copy lines up / down", "Shift+Alt+↑ / ↓", "Editable text view: duplicates the cursor's line or the selected lines"),
+    local(Group::Text, "Wrap the selection", "\" [ {",
+        "Editable text view: typing a quote or an opening bracket over a selection puts it around the selection"),
     local(Group::Text, "Select a token / a line", "Double / triple click", "Esc clears the selection"),
     // ---- Search
     act(Some(Cmd::Search), Group::Search, "Search", &[ks(CMD, Key::F)], true,

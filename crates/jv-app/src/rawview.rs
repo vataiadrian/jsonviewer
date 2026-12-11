@@ -94,14 +94,114 @@ enum In {
     Key(Key, Modifiers),
 }
 
+/// Ctrl (Option on macOS) with an arrow or Backspace / Delete: by word.
+fn word_mod(m: Modifiers) -> bool {
+    if cfg!(target_os = "macos") {
+        m.alt && !m.command
+    } else {
+        m.command && !m.alt
+    }
+}
+
 fn handled(key: Key, m: Modifiers) -> bool {
     use Key::*;
     match key {
-        ArrowLeft | ArrowRight | ArrowUp | ArrowDown | Home | End | PageUp | PageDown => !m.alt,
-        Backspace | Delete | Enter => !m.alt && !m.command,
+        // Alt+Up / Down move the lines, with Shift they copy them.
+        ArrowUp | ArrowDown => !m.alt || !m.command,
+        ArrowLeft | ArrowRight => !m.alt || word_mod(m),
+        Home | End | PageUp | PageDown => !m.alt,
+        Backspace | Delete => (!m.alt && !m.command) || word_mod(m),
+        Enter => !m.alt && !m.command,
+        Tab => !m.alt && !m.command,
         A => m.command && !m.shift && !m.alt,
         Escape => m.is_none(),
         _ => false,
+    }
+}
+
+/// Largest text a line or selection command rewrites (it goes into the add buffer).
+const REWRITE_LIMIT: u64 = 16 * 1024 * 1024;
+
+/// How far word moves look (a word longer than this is crossed in steps).
+const WORD_WINDOW: u64 = 4096;
+
+/// Word classes, as VS Code's default word separators draw them: blanks, separators, word
+/// characters (any non-ASCII byte counts as a word character), line breaks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Class {
+    Blank,
+    Sep,
+    Word,
+    Eol,
+}
+
+fn class(b: u8) -> Class {
+    match b {
+        b' ' | b'\t' => Class::Blank,
+        b'\r' | b'\n' => Class::Eol,
+        b'`' | b'~' | b'!' | b'@' | b'#' | b'$' | b'%' | b'^' | b'&' | b'*' | b'(' | b')'
+        | b'-' | b'=' | b'+' | b'[' | b'{' | b']' | b'}' | b'\\' | b'|' | b';' | b':' | b'\''
+        | b'"' | b',' | b'.' | b'<' | b'>' | b'/' | b'?' => Class::Sep,
+        _ => Class::Word,
+    }
+}
+
+/// Ctrl+Right: to the end of the next word (or run of separators); a line break is a stop.
+fn word_right(src: &EditedSource, off: u64) -> u64 {
+    let len = src.len();
+    if off >= len {
+        return len;
+    }
+    let b = src.read_range(off, (off + WORD_WINDOW).min(len));
+    if b.first().is_some_and(|&c| class(c) == Class::Eol) {
+        return next_char(src, off);
+    }
+    let mut i = b.iter().take_while(|&&c| class(c) == Class::Blank).count();
+    if let Some(&c) = b.get(i)
+        && class(c) != Class::Eol
+    {
+        let k = class(c);
+        i += b.iter().skip(i).take_while(|&&c| class(c) == k).count();
+    }
+    off + i as u64
+}
+
+/// Ctrl+Left: to the start of the previous word (or run of separators); a line break is a stop.
+fn word_left(src: &EditedSource, off: u64) -> u64 {
+    if off == 0 {
+        return 0;
+    }
+    let from = off.saturating_sub(WORD_WINDOW);
+    let b = src.read_range(from, off);
+    if b.last().is_some_and(|&c| class(c) == Class::Eol) {
+        return prev_char(src, off);
+    }
+    let mut i = b.len()
+        - b.iter()
+            .rev()
+            .take_while(|&&c| class(c) == Class::Blank)
+            .count();
+    if let Some(&c) = i.checked_sub(1).and_then(|j| b.get(j))
+        && class(c) != Class::Eol
+    {
+        let k = class(c);
+        i -= b
+            .iter()
+            .take(i)
+            .rev()
+            .take_while(|&&c| class(c) == k)
+            .count();
+    }
+    from + i as u64
+}
+
+/// The closing half of a pair that typing over a selection wraps it in (JSON's pairs).
+fn surround(t: &str) -> Option<&'static str> {
+    match t {
+        "\"" => Some("\""),
+        "[" => Some("]"),
+        "{" => Some("}"),
+        _ => None,
     }
 }
 
@@ -388,6 +488,18 @@ impl OpenDoc {
             Sense::click_and_drag(),
         );
         crate::a11y::hold_focus(ui, resp.id, keyboard);
+        // Tab indents here, like in an editor; it does not move the focus on.
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                resp.id,
+                egui::EventFilter {
+                    tab: true,
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    escape: false,
+                },
+            );
+        });
         let sb = ui.interact(
             sb_rect,
             ui.scope_id().with("jv-raw-sb"),
@@ -750,6 +862,18 @@ impl OpenDoc {
                 if t.is_empty() || t.chars().any(char::is_control) {
                     return false;
                 }
+                // A quote or bracket typed over a selection wraps it (the text stays selected).
+                if let (Some((a, b)), Some(close)) = (sel, surround(&t))
+                    && b - a <= REWRITE_LIMIT
+                {
+                    let mut out = Vec::with_capacity((b - a) as usize + 2);
+                    out.extend_from_slice(t.as_bytes());
+                    out.extend_from_slice(&self.src.read_range(a, b));
+                    out.extend_from_slice(close.as_bytes());
+                    let (s, e) = (a + t.len() as u64, b + t.len() as u64);
+                    let (an, ca) = if self.raw.caret < b { (e, s) } else { (s, e) };
+                    return self.raw_replace(a, b - a, &out, (an, ca), actions);
+                }
                 let (at, rem) = sel.map_or((caret, 0), |(a, b)| (a, b - a));
                 let g = self.raw.group(RunKind::Type, sel.is_some());
                 self.raw_edit(at, rem, t.as_bytes(), g, actions)
@@ -794,6 +918,37 @@ impl OpenDoc {
                         self.raw.caret = len;
                         self.raw.run = None;
                         false
+                    }
+                    Key::ArrowLeft | Key::ArrowRight if word_mod(m) => {
+                        self.raw.goal = None;
+                        let to = if key == Key::ArrowLeft {
+                            word_left(&self.src, caret)
+                        } else {
+                            word_right(&self.src, caret)
+                        };
+                        self.raw.move_to(to, extend);
+                        true
+                    }
+                    Key::ArrowUp | Key::ArrowDown if m.alt => {
+                        let up = key == Key::ArrowUp;
+                        if m.shift {
+                            self.raw_copy_lines(up, actions)
+                        } else {
+                            self.raw_move_lines(up, actions)
+                        }
+                    }
+                    Key::Tab => self.raw_tab(m.shift, actions),
+                    Key::Backspace | Key::Delete if word_mod(m) && sel.is_none() => {
+                        let (a, b) = if key == Key::Backspace {
+                            (word_left(&self.src, caret), caret)
+                        } else {
+                            (caret, word_right(&self.src, caret))
+                        };
+                        if a == b {
+                            return false;
+                        }
+                        self.raw.run = None;
+                        self.raw_edit(a, b - a, b"", Group::New, actions)
                     }
                     Key::ArrowLeft | Key::ArrowRight => {
                         self.raw.goal = None;
@@ -896,6 +1051,289 @@ impl OpenDoc {
                 }
             }
         }
+    }
+
+    /// Replaces `[at, at + remove)` with `bytes` as one undo step, then selects
+    /// `(anchor, caret)` (no selection when they are equal).
+    fn raw_replace(
+        &mut self,
+        at: u64,
+        remove: u64,
+        bytes: &[u8],
+        (anchor, caret): (u64, u64),
+        actions: &mut Vec<TreeAction>,
+    ) -> bool {
+        self.raw.run = None;
+        if !self.raw_edit(at, remove, bytes, Group::New, actions) {
+            return false;
+        }
+        self.raw.caret = caret;
+        self.raw.anchor = (anchor != caret).then_some(anchor);
+        true
+    }
+
+    /// The whole lines the caret or selection is on: (start of the first, end of the last
+    /// including its line break, the last has a line break). A selection that ends at the
+    /// start of a line does not take that line.
+    fn raw_line_span(&self) -> Option<(u64, u64, bool)> {
+        let (a, b) = self
+            .raw
+            .selection()
+            .unwrap_or((self.raw.caret, self.raw.caret));
+        let first = self.raw_row(self.raw_row_of(a)?)?;
+        let mut last = self.raw_row(self.raw_row_of(b)?)?;
+        if b > a && b == last.line_start && last.line_start > first.line_start {
+            last = self.raw_row(self.raw_row_of(b - 1)?)?;
+        }
+        let len = self.src.len();
+        Some(if last.line_end < len {
+            (first.line_start, last.line_end + 1, true)
+        } else {
+            (first.line_start, len, false)
+        })
+    }
+
+    fn raw_eol(&self) -> &'static [u8] {
+        if self.raw_crlf_at(self.raw.caret) {
+            b"\r\n"
+        } else {
+            b"\n"
+        }
+    }
+
+    /// The selection or caret shifted by `d` bytes.
+    fn raw_shifted(&self, d: i64) -> (u64, u64) {
+        let f = |x: u64| x.saturating_add_signed(d);
+        (
+            f(self.raw.anchor.unwrap_or(self.raw.caret)),
+            f(self.raw.caret),
+        )
+    }
+
+    fn too_long(actions: &mut Vec<TreeAction>, what: &str) -> bool {
+        actions.push(TreeAction::Notice(format!(
+            "The {what} is too long for this (over {} MiB)",
+            REWRITE_LIMIT >> 20
+        )));
+        false
+    }
+
+    /// Shift+Alt+Up / Down: copy the lines above (the caret stays) or below (the caret goes
+    /// with the copy).
+    fn raw_copy_lines(&mut self, up: bool, actions: &mut Vec<TreeAction>) -> bool {
+        let Some((s, e, eol)) = self.raw_line_span() else {
+            return false;
+        };
+        if e - s > REWRITE_LIMIT {
+            return Self::too_long(actions, "selection");
+        }
+        let block = self.src.read_range(s, e).into_owned();
+        let nl = self.raw_eol();
+        let keep = (self.raw.anchor.unwrap_or(self.raw.caret), self.raw.caret);
+        if eol {
+            let sel = if up {
+                keep
+            } else {
+                self.raw_shifted((e - s) as i64)
+            };
+            let at = if up { s } else { e };
+            self.raw_replace(at, 0, &block, sel, actions)
+        } else {
+            // The last line has no line break: the copy gets one between.
+            let mut out = Vec::with_capacity(block.len() + 2);
+            if up {
+                out.extend_from_slice(&block);
+                out.extend_from_slice(nl);
+                self.raw_replace(s, 0, &out, keep, actions)
+            } else {
+                out.extend_from_slice(nl);
+                out.extend_from_slice(&block);
+                let sel = self.raw_shifted((block.len() + nl.len()) as i64);
+                self.raw_replace(e, 0, &out, sel, actions)
+            }
+        }
+    }
+
+    /// Alt+Up / Down: move the lines past the line above / below.
+    fn raw_move_lines(&mut self, up: bool, actions: &mut Vec<TreeAction>) -> bool {
+        let Some((s, e, eol)) = self.raw_line_span() else {
+            return false;
+        };
+        let len = self.src.len();
+        // The neighbour line: [ns, ne), ending with a line break unless it is the last.
+        let (ns, ne) = if up {
+            if s == 0 {
+                return false;
+            }
+            let Some(prev) = self.raw_row_of(s - 1).and_then(|r| self.raw_row(r)) else {
+                return false;
+            };
+            (prev.line_start, s)
+        } else {
+            if !eol {
+                return false;
+            }
+            let Some(next) = self.raw_row_of(e).and_then(|r| self.raw_row(r)) else {
+                return false;
+            };
+            (
+                e,
+                if next.line_end < len {
+                    next.line_end + 1
+                } else {
+                    len
+                },
+            )
+        };
+        let (from, to) = (s.min(ns), e.max(ne));
+        if to - from > REWRITE_LIMIT {
+            return Self::too_long(actions, "selection");
+        }
+        let block = self.src.read_range(s, e).into_owned();
+        let other = self.src.read_range(ns, ne).into_owned();
+        // Lines without their break, and the break each had (the document's last line has
+        // none: whichever line ends up last gives its break away).
+        let split = |b: &[u8]| -> (Vec<u8>, Vec<u8>) {
+            let n = if b.ends_with(b"\r\n") {
+                2
+            } else if b.ends_with(b"\n") {
+                1
+            } else {
+                0
+            };
+            let (t, e) = b.split_at(b.len() - n);
+            (t.to_vec(), e.to_vec())
+        };
+        let ((bt, mut bn), (ot, mut on)) = (split(&block), split(&other));
+        let nl = self.raw_eol().to_vec();
+        let mut out = Vec::with_capacity((to - from) as usize + 2);
+        let d = if up {
+            // block, then the line above; the block ends with a break now, the line above
+            // keeps the block's (none if the block was last).
+            if bn.is_empty() {
+                bn = on.clone();
+                on.clear();
+            }
+            out.extend_from_slice(&bt);
+            out.extend_from_slice(&bn);
+            out.extend_from_slice(&ot);
+            out.extend_from_slice(&on);
+            -((ne - ns) as i64)
+        } else {
+            if on.is_empty() {
+                on = if bn.is_empty() { nl } else { bn.clone() };
+                bn.clear();
+            }
+            out.extend_from_slice(&ot);
+            out.extend_from_slice(&on);
+            out.extend_from_slice(&bt);
+            out.extend_from_slice(&bn);
+            (ot.len() + on.len()) as i64
+        };
+        let sel = self.raw_shifted(d);
+        self.raw_replace(from, to - from, &out, sel, actions)
+    }
+
+    /// The file's indentation step: a tab, or the smallest run of spaces that starts an
+    /// indented line near the top (2 when there is none).
+    fn raw_indent_unit(&self) -> Vec<u8> {
+        let head = self.src.read_range(0, self.src.len().min(64 * 1024));
+        let mut best: Option<usize> = None;
+        for line in head.split(|&c| c == b'\n').skip(1).take(400) {
+            match line.first() {
+                Some(b'\t') => return b"\t".to_vec(),
+                Some(b' ') => {
+                    let n = line.iter().take_while(|&&c| c == b' ').count();
+                    if n < line.len() {
+                        best = Some(best.map_or(n, |b| b.min(n)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        vec![b' '; best.unwrap_or(2).clamp(1, 8)]
+    }
+
+    /// Tab: indent the selected lines, or insert spaces to the next indentation stop (a tab
+    /// in a file indented with tabs). Shift+Tab: outdent the lines.
+    fn raw_tab(&mut self, outdent: bool, actions: &mut Vec<TreeAction>) -> bool {
+        let unit = self.raw_indent_unit();
+        let sel = self.raw.selection();
+        let Some((s, e, _)) = self.raw_line_span() else {
+            return false;
+        };
+        let multi = sel.is_some_and(|(a, b)| self.src.read_range(a, b).contains(&b'\n'));
+        if !outdent && !multi {
+            let caret = self.raw.caret;
+            let (at, rem) = sel.map_or((caret, 0), |(a, b)| (a, b - a));
+            let ins = if unit == b"\t" {
+                unit
+            } else {
+                let col = (at - s) as usize;
+                vec![b' '; unit.len() - col % unit.len()]
+            };
+            self.raw.run = None;
+            return self.raw_edit(at, rem, &ins, Group::New, actions);
+        }
+        if e - s > REWRITE_LIMIT {
+            return Self::too_long(actions, "selection");
+        }
+        let text = self.src.read_range(s, e).into_owned();
+        // New text, and per line: (old start, bytes added (+) or removed (-) there, shift
+        // before it).
+        let mut out = Vec::with_capacity(text.len() + 64);
+        let mut lines_at: Vec<(u64, i64, i64)> = Vec::new();
+        let mut d = 0i64;
+        let mut at = s;
+        for line in text.split_inclusive(|&c| c == b'\n') {
+            let blank = line.iter().all(|c| c.is_ascii_whitespace());
+            let delta = if outdent {
+                let n = if line.first() == Some(&b'\t') {
+                    1
+                } else {
+                    line.iter()
+                        .take(unit.len())
+                        .take_while(|&&c| c == b' ')
+                        .count()
+                };
+                out.extend_from_slice(line.get(n..).unwrap_or_default());
+                -(n as i64)
+            } else if blank {
+                out.extend_from_slice(line);
+                0
+            } else {
+                out.extend_from_slice(&unit);
+                out.extend_from_slice(line);
+                unit.len() as i64
+            };
+            lines_at.push((at, delta, d));
+            d += delta;
+            at += line.len() as u64;
+        }
+        let map = |x: u64| -> u64 {
+            let k = lines_at.partition_point(|&(o, _, _)| o <= x);
+            let Some(&(o, delta, before)) = lines_at.get(k.wrapping_sub(1)) else {
+                return x;
+            };
+            let base = o.saturating_add_signed(before);
+            if delta < 0 {
+                // Inside the removed indentation: the line start.
+                let rel = x - o;
+                base + rel.saturating_sub(delta.unsigned_abs())
+            } else if x > o {
+                x.saturating_add_signed(before + delta)
+            } else {
+                base
+            }
+        };
+        let new_sel = (
+            map(self.raw.anchor.unwrap_or(self.raw.caret)),
+            map(self.raw.caret),
+        );
+        if out == text {
+            return false;
+        }
+        self.raw_replace(s, e - s, &out, new_sel, actions)
     }
 
     /// Whether the line of `off` ends with `\r\n` (Enter inserts the same).
