@@ -106,6 +106,8 @@ pub struct TextState {
     /// Index of the edited document, computed once per edit.
     edited_ix: Option<(IxKey, TextIx)>,
     pub(crate) minimap: Minimap,
+    /// The search hits' lines, for their ticks on the scrollbar.
+    pub(crate) hit_marks: crate::search_marks::HitMarks,
     /// A search hit to select once its node is shown: (offset, length) in the document.
     pub hit: Option<(u64, u64)>,
 }
@@ -650,6 +652,7 @@ struct Ctx<'a, 'b> {
     /// Editor mode: Enter / F2 edits the cursor's node, Insert adds one, Delete removes a
     /// node whose lines are selected whole.
     editing: bool,
+    hits: crate::search_marks::Hits<'a>,
 }
 
 impl Ctx<'_, '_> {
@@ -1060,33 +1063,79 @@ impl Ctx<'_, '_> {
             painter.galley(Pos2::new(x, y - g.size().y / 2.0), g, pal.dim);
             x += w;
         }
+        // For a screen reader: a navigation landmark holding one link per segment, the last
+        // one (the cursor's node) marked as the current location.
+        let nav = ui.interact(rect, ui.scope_id().with("jv-crumbs"), Sense::hover());
+        let a11y = crate::a11y::node(
+            ui.ctx(),
+            &nav,
+            egui::accesskit::Role::Navigation,
+            "Breadcrumb",
+        );
+        let crumbs = crate::a11y::children(ui, &nav);
+        let last = segs.len().saturating_sub(1);
         let mut go = None;
-        for (i, g) in galleys.into_iter().enumerate().skip(first) {
-            if i > first {
+        // Segments not drawn (folders dropped on the left, what runs past the right edge) are
+        // still links for a screen reader, at that edge. Their rect is negative, so egui's hit
+        // test never gives them a real click (even a zero-size one catches clicks nearby).
+        let mut overflow = false;
+        for (i, g) in galleys.into_iter().enumerate() {
+            let shown = i >= first && !overflow;
+            if !shown && !a11y {
+                continue;
+            }
+            if shown && i > first {
                 painter.galley(Pos2::new(x, y - sep.size().y / 2.0), sep.clone(), pal.dim);
                 x += sep.size().x;
             }
-            let r = Rect::from_min_size(
-                Pos2::new(x - 2.0, rect.top() + 2.0),
-                Vec2::new(g.size().x + 4.0, rect.height() - 4.0),
+            let edge = Pos2::new(
+                if i < first { rect.left() } else { rect.right() },
+                rect.top(),
             );
-            let resp = ui.interact(r, ui.scope_id().with(("jv-crumb", i)), Sense::click());
+            let r = if shown {
+                Rect::from_min_size(
+                    Pos2::new(x - 2.0, rect.top() + 2.0),
+                    Vec2::new(g.size().x + 4.0, rect.height() - 4.0),
+                )
+            } else {
+                Rect::from_min_max(edge + Vec2::splat(1.0), edge)
+            };
+            let resp = crumbs.interact(r, ui.scope_id().with(("jv-crumb", i)), Sense::click());
+            if a11y && let Some((_, label, target)) = segs.get(i) {
+                ui.ctx().accesskit_node_builder(resp.id, |n| {
+                    n.set_role(egui::accesskit::Role::Link);
+                    match target {
+                        Go::Dir(d) => {
+                            n.set_label(format!("Folder {label}"));
+                            n.set_description(format!("Open a file from {}", d.display()));
+                        }
+                        Go::Node(_) => n.set_label(label.as_str()),
+                    }
+                    n.add_action(egui::accesskit::Action::Click);
+                    if i == last {
+                        n.set_aria_current(egui::accesskit::AriaCurrent::Location);
+                    }
+                    if !shown {
+                        n.set_bounds(crate::a11y::rect(Rect::from_min_size(edge, Vec2::ZERO)));
+                    }
+                });
+            }
+            if resp.clicked() {
+                go = Some(i);
+            }
+            if !shown {
+                continue;
+            }
             if resp.hovered() {
                 painter.rect_filled(r, CornerRadius::same(3), pal.hover);
             }
             let w = g.size().x;
             painter.galley(Pos2::new(x, y - g.size().y / 2.0), g, pal.text);
-            let resp = match segs.get(i).map(|s| &s.2) {
-                Some(Go::Dir(d)) => resp.on_hover_text(format!("Open a file from {}", d.display())),
-                _ => resp,
-            };
-            if resp.clicked() {
-                go = Some(i);
+            if let Some(Go::Dir(d)) = segs.get(i).map(|s| &s.2) {
+                resp.on_hover_text(format!("Open a file from {}", d.display()));
             }
             x += w;
-            if x > rect.right() {
-                break;
-            }
+            overflow = x > rect.right();
         }
         match go.map(|i| segs.swap_remove(i).2) {
             Some(Go::Dir(d)) => actions.push(TreeAction::OpenIn(d)),
@@ -1240,6 +1289,7 @@ impl OpenDoc {
         keyboard: bool,
         editing: bool,
         l: Layout,
+        hits: crate::search_marks::Hits<'_>,
     ) -> Vec<TreeAction> {
         let indexing = self.indexing();
         if !self.text.eol_checked {
@@ -1273,6 +1323,7 @@ impl OpenDoc {
             l,
             file: &self.path,
             editing,
+            hits,
         };
         let actions = show(&mut cx, ui, pal, keyboard, indexing);
         if self.first_rows_after.is_none()
@@ -1881,7 +1932,44 @@ fn show(
         };
         sbp.rect_filled(thumb, CornerRadius::same(3), c.gamma_multiply(0.6));
     }
+    hit_ticks(cx, ui, sb_rect, total);
     actions
+}
+
+/// The search hits as ticks on the scrollbar track `rect`.
+fn hit_ticks(cx: &mut Ctx<'_, '_>, ui: &Ui, rect: Rect, total: u64) {
+    let hits = cx.hits;
+    if hits.all.is_empty() && cx.st.hit_marks.is_empty() {
+        return;
+    }
+    let map = &cx.doc.src.map;
+    // Not the document's own version: it also moves with tree expands and indexing steps.
+    let key = (
+        hits.search,
+        map.version,
+        map.add.len(),
+        cx.st.fold_gen,
+        cx.l.inline,
+    );
+    let track = crate::search_marks::Track {
+        total,
+        height: rect.height(),
+    };
+    let (doc, l) = (cx.doc, cx.l);
+    let mut marks = std::mem::take(&mut cx.st.hit_marks);
+    let st = &*cx.st;
+    let done = marks.update(hits, key, cx.key.1, track, |off| {
+        let path: Vec<u64> = doc.locate(off).iter().map(|c| c.ordinal).collect();
+        if path.is_empty() {
+            return None;
+        }
+        doc.text_line_of(&path, false, l).map(|f| st.vis_of(f))
+    });
+    if !done {
+        ui.ctx().request_repaint();
+    }
+    marks.paint(ui, rect, total, hits.current);
+    cx.st.hit_marks = marks;
 }
 
 /// Character class for word moves: word characters, whitespace, everything else.
@@ -2122,7 +2210,7 @@ mod tests {
                 acts = if tree {
                     doc.show_tree(ui, &pal, true, editing)
                 } else {
-                    doc.show_text(ui, &pal, true, editing, l)
+                    doc.show_text(ui, &pal, true, editing, l, Default::default())
                 };
             });
             out.textures_delta.clear();
@@ -2746,6 +2834,51 @@ mod tests {
         assert_eq!(parse_goto(" 12 : 5 "), Some((12, 5)));
         assert_eq!(parse_goto("12:"), None);
         assert_eq!(parse_goto("x"), None);
+    }
+
+    /// Breadcrumb segments that are not drawn are links for a screen reader only: a real click
+    /// in the bar's corner (over the `…`) opens nothing.
+    #[test]
+    fn undrawn_breadcrumb_links_take_no_real_clicks() {
+        use egui::accesskit::Role;
+        let key = "a_rather_long_key_name_for_the_breadcrumb";
+        let mut body = String::from("1");
+        for _ in 0..12 {
+            body = format!(r#"{{"{key}": {body}}}"#);
+        }
+        let mut h = Harness::new(&body, "corner.json");
+        h.ctx.enable_accesskit();
+        h.doc.text.cursor = TextPos { line: 12, col: 0 };
+        h.frame(vec![]);
+        h.frame(vec![]);
+        let u = h.ak.take().expect("AccessKit update");
+        let links: Vec<_> = u
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Link)
+            .map(|(_, n)| (n.label().unwrap_or_default().to_owned(), n.bounds()))
+            .collect();
+        let undrawn = links
+            .iter()
+            .filter(|l| l.0.starts_with("Folder ") && l.1.is_some_and(|b| b.width() == 0.0))
+            .count();
+        assert!(undrawn > 0, "folders dropped on the left: {links:?}");
+        assert!(
+            links.iter().filter(|l| l.0 == key).count() >= 10,
+            "{links:?}"
+        );
+
+        for p in [
+            Pos2::new(1.0, 1.0),
+            Pos2::new(3.0, 11.0),
+            Pos2::new(799.0, 1.0),
+        ] {
+            h.click(p);
+        }
+        assert!(
+            !h.actions.iter().any(|a| matches!(a, TreeAction::OpenIn(_))),
+            "a click in the corner opened a folder"
+        );
     }
 
     #[test]

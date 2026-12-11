@@ -24,6 +24,7 @@ mod query;
 mod rawview;
 mod restore;
 mod save_ui;
+mod search_marks;
 mod textview;
 mod tree;
 mod ui_map;

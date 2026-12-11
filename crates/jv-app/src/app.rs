@@ -77,6 +77,7 @@ const PREAD_DEFAULT: bool = cfg!(unix);
 /// doesn't keep the risky mode.
 const TEXT_VIEW_KEY: &str = "text_view";
 const INLINE_KEY: &str = "text_inline";
+const MINIMAP_OFF_KEY: &str = "minimap_off";
 const PREAD_KEY: &str = if cfg!(unix) { "pread_unix" } else { "pread" };
 
 const MMAP_HELP: &str = if cfg!(unix) {
@@ -107,6 +108,8 @@ pub struct Args {
 
 /// Store the offsets of this many hits (80 KB); the count keeps going beyond that.
 const MAX_HITS: usize = 10_000;
+/// A search made stale by an edit or a reload runs again once the changes pause this long.
+const RERUN_DELAY: Duration = Duration::from_millis(400);
 
 /// What the search bar searches in (the [`Scope`] without its value text).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -164,6 +167,10 @@ pub struct SearchUi {
     pub context: Option<(String, String, String)>,
     /// After a reload: the previous hits (offsets) are stale, the search must be rerun.
     pub stale: bool,
+    /// When the content last changed under the search (it reruns after [`RERUN_DELAY`]).
+    pub stale_since: Option<Instant>,
+    /// The search was rerun by the app (not asked for): its first hit does not move the cursor.
+    pub quiet: bool,
 }
 
 impl SearchUi {
@@ -308,6 +315,9 @@ pub struct App {
     pub text_view: bool,
     /// Text view: short leaf containers on one line (persisted, on by default).
     pub inline: bool,
+    /// Text view: the minimap hidden (its context menu; persisted, shown by default). Every
+    /// document's text view follows it.
+    pub minimap_off: bool,
     /// User setting: pread mode instead of mmap (persisted; default per platform, see
     /// [`PREAD_DEFAULT`]). `--no-mmap` / `--mmap` override it for one run.
     pub prefer_pread: bool,
@@ -435,6 +445,10 @@ impl App {
                 .storage
                 .and_then(|s| eframe::get_value::<bool>(s, INLINE_KEY))
                 .unwrap_or(true),
+            minimap_off: cc
+                .storage
+                .and_then(|s| eframe::get_value::<bool>(s, MINIMAP_OFF_KEY))
+                .unwrap_or(false),
             prefer_pread: cc
                 .storage
                 .and_then(|s| eframe::get_value::<bool>(s, PREAD_KEY))
@@ -711,7 +725,25 @@ impl App {
             s.query = None;
             s.message = None;
             s.stale = true;
+            s.stale_since = Some(Instant::now());
         }
+    }
+
+    /// Like an editor's find, a search whose content changed (an edit, a reload, a discard)
+    /// runs again by itself, while its bar is open, once the changes pause; it does not move
+    /// the cursor.
+    fn rerun_stale_search(&mut self) {
+        let s = &self.search;
+        if !s.stale || !s.open || s.query().hit_text().is_empty() || self.doc.is_none() {
+            return;
+        }
+        let since = s.stale_since.map_or(RERUN_DELAY, |t| t.elapsed());
+        if since < RERUN_DELAY {
+            self.ctx.request_repaint_after(RERUN_DELAY - since);
+            return;
+        }
+        self.start_search();
+        self.search.quiet = true;
     }
 
     /// Shows the change-watcher thread's notice.
@@ -800,6 +832,7 @@ impl App {
         s.first_hit_after = None;
         s.elapsed = None;
         s.stale = false;
+        s.quiet = false;
         s.started = Some(Instant::now());
         let ctx = self.ctx.clone();
         let notify = move || ctx.request_repaint();
@@ -852,7 +885,7 @@ impl App {
             self.search.done = true;
             self.search.handle = None;
         }
-        if first_new {
+        if first_new && !self.search.quiet {
             self.goto_hit(0);
         }
     }
@@ -3052,6 +3085,7 @@ impl eframe::App for App {
             }
         }
         self.pump_search();
+        self.rerun_stale_search();
         self.query.pump();
         self.pump_mutation();
         busy |= self.search.handle.is_some()
@@ -3178,7 +3212,21 @@ impl eframe::App for App {
                         // Formatted: the read-only pretty layout; off: the file's real bytes,
                         // editable (the raw view).
                         actions = if formatted {
-                            d.show_text(ui, &pal, keyboard, editing, layout)
+                            d.text.minimap.off = self.minimap_off;
+                            let hits = crate::search_marks::Hits {
+                                // A closed search bar shows no ticks (its hits stay for F3 /
+                                // reopening).
+                                all: if self.search.stale || !self.search.open {
+                                    &[]
+                                } else {
+                                    &self.search.hits
+                                },
+                                current: self.search.current,
+                                search: self.search.started,
+                            };
+                            let a = d.show_text(ui, &pal, keyboard, editing, layout, hits);
+                            self.minimap_off = d.text.minimap.off;
+                            a
                         } else {
                             d.show_raw(ui, &pal, keyboard)
                         };
@@ -3270,6 +3318,7 @@ impl eframe::App for App {
         eframe::set_value(storage, PREAD_KEY, &self.prefer_pread);
         eframe::set_value(storage, TEXT_VIEW_KEY, &self.text_view);
         eframe::set_value(storage, INLINE_KEY, &self.inline);
+        eframe::set_value(storage, MINIMAP_OFF_KEY, &self.minimap_off);
     }
 
     /// The window clear color follows the theme (fixed dark by default).
