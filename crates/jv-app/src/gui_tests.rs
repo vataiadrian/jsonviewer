@@ -11,10 +11,21 @@ use egui::Rect;
 use egui_kittest::Harness;
 use egui_kittest::kittest::{AccessKitNode, NodeT, Queryable};
 
+/// This run's folder for fixtures, emptied first: Windows reuses process ids, and an earlier
+/// run's sidecar next to a fixture would be picked up as pending edits.
+fn fixture_dir() -> &'static std::path::Path {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("jv-gui-tests-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    })
+}
+
 /// A JSON file of its own for one test (tests run in parallel).
 fn fixture(name: &str, body: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("jv-gui-tests-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = fixture_dir();
     let p = dir.join(name);
     std::fs::write(&p, body).unwrap();
     p
@@ -1339,7 +1350,7 @@ fn the_breadcrumb_is_a_navigation_landmark_of_links() {
 
     // A link works from the accessibility tree too: `a` moves the cursor to its line.
     h.get_by(|n| n.role() == Role::Link && n.label().as_deref() == Some("a"))
-        .click();
+        .click_accesskit();
     h.run_steps(4);
     assert_eq!(
         h.state().doc.as_ref().unwrap().text.cursor.line,
@@ -1370,7 +1381,7 @@ fn search_hits_get_their_lines_on_the_scrollbar() {
     settle(&mut h, "the hits' lines", |a| {
         a.doc
             .as_ref()
-            .is_some_and(|d| d.text.hit_marks.lines().len() == 3)
+            .is_some_and(|d| d.text.hit_marks.lines().iter().flatten().count() == 3)
     });
     // One element per line (`[` is line 0).
     let lines = h
@@ -1397,4 +1408,47 @@ fn search_hits_get_their_lines_on_the_scrollbar() {
                 .as_ref()
                 .is_some_and(|d| d.text.hit_marks.lines() == [Some(2), Some(4)])
     });
+}
+
+/// The breadcrumb's segments that do not fit (deep nesting, narrow window) are still links in
+/// the accessibility tree, the cursor's node included.
+#[test]
+fn breadcrumb_segments_that_do_not_fit_are_still_links() {
+    use egui::accesskit::{AriaCurrent, Role};
+    let key = "a_rather_long_key_name_for_the_breadcrumb";
+    let mut body = String::from("1");
+    for _ in 0..12 {
+        body = format!(r#"{{"{key}": {body}}}"#);
+    }
+    let f = fixture("deepcrumbs.json", &body);
+    let mut h = harness(Some(f));
+    h.set_size(egui::vec2(600.0, 500.0));
+    settle(&mut h, "index finished", indexed);
+    // Line 13: `"…": 1`, the innermost member, inside ten containers below the root.
+    h.key_press_modifiers(Modifiers::COMMAND, Key::G);
+    h.run_steps(3);
+    h.get_by_role(Role::TextInput).type_text("13");
+    h.run_steps(2);
+    h.key_press(Key::Enter);
+    h.run_steps(4);
+    let nav = h.get_by(|n| n.role() == Role::Navigation);
+    let links: Vec<_> = nav
+        .query_all_by(|n| n.role() == Role::Link)
+        .map(|n| {
+            let ak = n.accesskit_node();
+            (ak.label().unwrap_or_default(), ak.data().aria_current())
+        })
+        .collect();
+    let nodes = links.iter().filter(|l| l.0 == key).count();
+    // Ten containers around the cursor: far wider than 600 px.
+    assert_eq!(nodes, 10, "{links:?}");
+    assert_eq!(
+        links.last().map(|l| l.1),
+        Some(Some(AriaCurrent::Location)),
+        "{links:?}"
+    );
+    assert!(
+        links.iter().any(|l| l.0.starts_with("Folder ")),
+        "{links:?}"
+    );
 }

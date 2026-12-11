@@ -1,10 +1,14 @@
 //! Search hits on the text view's scrollbar, like an editor's overview ruler: one tick per hit
 //! at its line's height, the current hit brighter.
 //!
-//! The hits are byte offsets in the document; their lines are found (node, then its first
-//! line, then the visible line under the folds) a slice at a time, so thousands of hits in a
-//! big file never stall a frame. The lines are kept until the hits, the document, its
-//! indexing, the layout or the folds change; new hits of a running search are added on.
+//! The hits are byte offsets in the document, in order. Finding a hit's line (its node, then
+//! the node's first line, then the visible line under the folds) costs milliseconds in a big
+//! document, and a scrollbar has only a few hundred pixel rows, so not every hit is looked up:
+//! lines grow with offsets, and when two found hits land on the same pixel row, every hit
+//! between them does too. The first and the last hit are found, then the middle of each pair
+//! that is still pixel rows apart, a slice per frame. Found lines are kept until the hits (a new
+//! search), the edits, the layout or the folds change; a hit not indexed yet is tried again as
+//! indexing goes on.
 
 use eframe::egui::{Color32, CornerRadius, Pos2, Rect, Ui, Vec2};
 use std::time::{Duration, Instant};
@@ -15,101 +19,178 @@ const BUDGET: Duration = Duration::from_millis(2);
 const HIT: Color32 = Color32::from_rgb(0xd1, 0x86, 0x16);
 const TICK_H: f32 = 2.0;
 
-/// The search hits the text view shows: offsets in the document, and the current one.
+/// The search hits the text view shows: offsets in the document (ascending), the current one,
+/// and what tells one search from the next (its start).
 #[derive(Clone, Copy, Default)]
 pub struct Hits<'a> {
     pub all: &'a [u64],
     pub current: Option<usize>,
+    pub search: Option<Instant>,
 }
 
-/// What the found lines depend on, besides the hits themselves.
-pub(crate) type Key = (u64, u64, u64, bool);
+/// What the found lines depend on besides the hits: the search, the edits, the folds and the
+/// layout.
+pub(crate) type Key = (Option<Instant>, u64, u64, bool);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Slot {
+    Unknown,
+    /// Not shown (e.g. not indexed yet).
+    Missing,
+    Line(u64),
+}
 
 #[derive(Default)]
 pub(crate) struct HitMarks {
     key: Option<Key>,
-    /// The visible line of `hits[i]` (`None`: not shown, e.g. not indexed yet).
-    lines: Vec<Option<u64>>,
-    /// The first and last hit the lines were found for: another search starts over.
-    ends: Option<(u64, u64)>,
+    /// Indexing progress the missing hits were looked up at.
+    indexed: u64,
+    slots: Vec<Slot>,
+}
+
+/// The scrollbar's geometry: `total` lines on a track `height` points tall.
+#[derive(Clone, Copy)]
+pub(crate) struct Track {
+    pub total: u64,
+    pub height: f32,
+}
+
+impl Track {
+    fn y(self, line: u64) -> f32 {
+        let t = line as f64 / self.total.max(1) as f64;
+        (f64::from((self.height - TICK_H).max(0.0)) * t.min(1.0)) as f32
+    }
+
+    fn px(self, line: u64) -> i64 {
+        self.y(line).round() as i64
+    }
 }
 
 impl HitMarks {
-    /// Finds the lines of hits not done yet, within the time budget. `false`: more to do.
+    /// Finds the lines still needed for the ticks, within the time budget. `false`: more to do.
     pub(crate) fn update(
         &mut self,
-        hits: &[u64],
+        hits: Hits<'_>,
         key: Key,
+        indexed: u64,
+        track: Track,
         mut line_of: impl FnMut(u64) -> Option<u64>,
     ) -> bool {
-        let same = self.key == Some(key)
-            && self.lines.len() <= hits.len()
-            && match self.ends {
-                Some((a, b)) => {
-                    hits.first() == Some(&a)
-                        && self.lines.len().checked_sub(1).and_then(|i| hits.get(i)) == Some(&b)
-                }
-                None => self.lines.is_empty(),
-            };
-        if !same {
+        if self.key != Some(key) || self.slots.len() > hits.all.len() {
             self.key = Some(key);
-            self.lines.clear();
-            self.ends = None;
+            self.slots.clear();
         }
-        let t = Instant::now();
-        for &off in hits.get(self.lines.len()..).unwrap_or_default() {
-            self.lines.push(line_of(off));
-            if t.elapsed() > BUDGET {
-                break;
+        if self.indexed != indexed {
+            self.indexed = indexed;
+            for s in &mut self.slots {
+                if *s == Slot::Missing {
+                    *s = Slot::Unknown;
+                }
             }
         }
-        if let (Some(&a), Some(i)) = (hits.first(), self.lines.len().checked_sub(1)) {
-            self.ends = hits.get(i).map(|&b| (a, b));
+        self.slots.resize(hits.all.len(), Slot::Unknown);
+        let n = self.slots.len();
+        if n == 0 {
+            return true;
         }
-        self.lines.len() >= hits.len()
+        let t = Instant::now();
+        let mut find = |slots: &mut [Slot], i: usize| {
+            if let (Some(s), Some(&off)) = (slots.get_mut(i), hits.all.get(i))
+                && *s == Slot::Unknown
+            {
+                *s = line_of(off).map_or(Slot::Missing, Slot::Line);
+            }
+        };
+        for i in [0, n - 1].into_iter().chain(hits.current) {
+            find(&mut self.slots, i);
+        }
+        // Pairs of found hits with unknown ones between them on different pixel rows.
+        let apart = |a: Slot, b: Slot| match (a, b) {
+            (Slot::Line(x), Slot::Line(y)) => track.px(x) != track.px(y),
+            _ => true,
+        };
+        let mut gaps = Vec::new();
+        let mut prev: Option<(usize, Slot)> = None;
+        for (i, &s) in self.slots.iter().enumerate() {
+            if s == Slot::Unknown {
+                continue;
+            }
+            if let Some((p, a)) = prev
+                && i - p > 1
+                && apart(a, s)
+            {
+                gaps.push((p, i));
+            }
+            prev = Some((i, s));
+        }
+        while let Some((a, b)) = gaps.pop() {
+            if t.elapsed() > BUDGET {
+                return false;
+            }
+            let m = a + (b - a) / 2;
+            find(&mut self.slots, m);
+            let (Some(&sa), Some(&sm), Some(&sb)) =
+                (self.slots.get(a), self.slots.get(m), self.slots.get(b))
+            else {
+                continue;
+            };
+            if m - a > 1 && apart(sa, sm) {
+                gaps.push((a, m));
+            }
+            if b - m > 1 && apart(sm, sb) {
+                gaps.push((m, b));
+            }
+        }
+        true
     }
 
-    /// Ticks in the scrollbar track `rect` of a view `total` lines long.
+    /// Ticks in the scrollbar track `rect` (`total` lines long).
     pub(crate) fn paint(&self, ui: &Ui, rect: Rect, total: u64, current: Option<usize>) {
-        if self.lines.is_empty() {
+        if self.slots.is_empty() {
             return;
         }
-        let painter = ui.painter_at(rect);
-        let y_of = |v: u64| {
-            let t = v as f64 / total.max(1) as f64;
-            rect.top() + ((rect.height() - TICK_H) as f64 * t.min(1.0)) as f32
+        let track = Track {
+            total,
+            height: rect.height(),
         };
-        let tick = |y: f32| {
+        let painter = ui.painter_at(rect);
+        let tick = |line: u64| {
             Rect::from_min_size(
-                Pos2::new(rect.left() + 1.0, y),
+                Pos2::new(rect.left() + 1.0, rect.top() + track.y(line)),
                 Vec2::new(rect.width() - 2.0, TICK_H),
             )
         };
         let mut last_px = None;
-        for v in self.lines.iter().flatten() {
-            let y = y_of(*v);
+        for s in &self.slots {
+            let Slot::Line(v) = *s else { continue };
             // One tick per pixel row is enough (thousands of hits can share one).
-            let px = y.round() as i64;
+            let px = track.px(v);
             if last_px == Some(px) {
                 continue;
             }
             last_px = Some(px);
-            painter.rect_filled(tick(y), CornerRadius::ZERO, HIT.gamma_multiply(0.7));
+            painter.rect_filled(tick(v), CornerRadius::ZERO, HIT.gamma_multiply(0.7));
         }
-        if let Some(v) = current.and_then(|i| self.lines.get(i).copied().flatten()) {
-            let r = tick(y_of(v)).expand2(Vec2::new(0.0, 1.0));
+        if let Some(Slot::Line(v)) = current.and_then(|i| self.slots.get(i).copied()) {
+            let r = tick(v).expand2(Vec2::new(0.0, 1.0));
             painter.rect_filled(r, CornerRadius::ZERO, HIT);
         }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.lines.is_empty()
+        self.slots.is_empty()
     }
 
-    /// The hits' visible lines found so far.
+    /// The hits' lines found so far (`None`: not looked up, or not shown).
     #[cfg(test)]
-    pub(crate) fn lines(&self) -> &[Option<u64>] {
-        &self.lines
+    pub(crate) fn lines(&self) -> Vec<Option<u64>> {
+        self.slots
+            .iter()
+            .map(|s| match s {
+                Slot::Line(v) => Some(*v),
+                _ => None,
+            })
+            .collect()
     }
 }
 
@@ -118,32 +199,89 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
 
+    fn hits(all: &[u64], search: Option<Instant>) -> Hits<'_> {
+        Hits {
+            all,
+            current: None,
+            search,
+        }
+    }
+
+    /// One pixel row per line: every hit on its own row is looked up.
+    const TALL: Track = Track {
+        total: 100,
+        height: 100.0 + TICK_H,
+    };
+
     #[test]
     fn lines_are_kept_extended_and_reset() {
+        let s1 = Some(Instant::now());
+        let key = (s1, 1, 0, false);
         let mut m = HitMarks::default();
         let mut calls = 0;
-        let key = (1, 1, 0, false);
-        assert!(m.update(&[10, 20], key, |o| {
+        assert!(m.update(hits(&[10, 20], s1), key, 0, TALL, |o| {
             calls += 1;
             Some(o / 10)
         }));
-        assert_eq!(m.lines(), &[Some(1), Some(2)]);
-        // Same hits: nothing found again.
-        assert!(m.update(&[10, 20], key, |_| unreachable!()));
+        assert_eq!(m.lines(), [Some(1), Some(2)]);
+        // Same hits: nothing looked up again.
+        assert!(m.update(hits(&[10, 20], s1), key, 0, TALL, |_| unreachable!()));
         // A running search adds hits: only the new ones.
-        assert!(m.update(&[10, 20, 30], key, |o| {
+        assert!(m.update(hits(&[10, 20, 30, 40], s1), key, 0, TALL, |o| {
             calls += 1;
             Some(o / 10)
         }));
-        assert_eq!(calls, 3);
-        assert_eq!(m.lines(), &[Some(1), Some(2), Some(3)]);
-        // Another search (other hits), or new folds: starts over.
-        assert!(m.update(&[10, 25], key, Some));
-        assert_eq!(m.lines(), &[Some(10), Some(25)]);
-        assert!(m.update(&[10, 25], (1, 2, 0, false), |_| None));
-        assert_eq!(m.lines(), &[None, None]);
+        assert_eq!(calls, 4);
+        assert_eq!(m.lines(), [Some(1), Some(2), Some(3), Some(4)]);
+        // Another search (same first hit, as many hits): starts over.
+        let s2 = Some(Instant::now() + Duration::from_secs(1));
+        let key2 = (s2, 1, 0, false);
+        assert!(m.update(hits(&[10, 25, 30, 41], s2), key2, 0, TALL, Some));
+        assert_eq!(m.lines(), [Some(10), Some(25), Some(30), Some(41)]);
+        // New folds: starts over.
+        assert!(m.update(hits(&[10, 25], s2), (s2, 1, 1, false), 0, TALL, |_| None));
+        assert_eq!(m.lines(), [None, None]);
         // Cleared hits.
-        assert!(m.update(&[], key, |_| unreachable!()));
-        assert!(m.lines().is_empty());
+        assert!(m.update(hits(&[], s2), key2, 0, TALL, |_| unreachable!()));
+        assert!(m.is_empty());
+    }
+
+    #[test]
+    fn hits_on_one_pixel_row_are_not_all_looked_up() {
+        let s = Some(Instant::now());
+        let key = (s, 0, 0, false);
+        // 10,000 hits: 9,000 within lines 0..9 (one pixel row), 1,000 spread over the rest.
+        let all: Vec<u64> = (0..9_000u64)
+            .map(|i| i / 1_000)
+            .chain((0..1_000u64).map(|i| 10 + i * 990))
+            .collect();
+        let track = Track {
+            total: 1_000_000,
+            height: 500.0,
+        };
+        let mut m = HitMarks::default();
+        let mut calls = 0;
+        while !m.update(hits(&all, s), key, 0, track, |line| {
+            calls += 1;
+            Some(line)
+        }) {}
+        assert!(calls < 3_000, "{calls} lookups");
+        // Every pixel row with a hit has a tick.
+        let want: std::collections::BTreeSet<i64> = all.iter().map(|&l| track.px(l)).collect();
+        let got: std::collections::BTreeSet<i64> =
+            m.lines().iter().flatten().map(|&l| track.px(l)).collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn missing_hits_are_tried_again_as_indexing_goes_on() {
+        let s = Some(Instant::now());
+        let key = (s, 0, 0, false);
+        let mut m = HitMarks::default();
+        assert!(m.update(hits(&[5, 50], s), key, 10, TALL, |o| (o < 10).then_some(o)));
+        assert_eq!(m.lines(), [Some(5), None]);
+        assert!(m.update(hits(&[5, 50], s), key, 10, TALL, |_| unreachable!()));
+        assert!(m.update(hits(&[5, 50], s), key, 60, TALL, Some));
+        assert_eq!(m.lines(), [Some(5), Some(50)]);
     }
 }

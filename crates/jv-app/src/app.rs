@@ -2644,6 +2644,7 @@ impl eframe::App for App {
                         let hits = crate::search_marks::Hits {
                             all: if self.search.stale { &[] } else { &self.search.hits },
                             current: self.search.current,
+                            search: self.search.started,
                         };
                         actions = d.show_text(ui, &pal, keyboard, editing, layout, hits);
                         self.minimap_off = d.text.minimap.off;

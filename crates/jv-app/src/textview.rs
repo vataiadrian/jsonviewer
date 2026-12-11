@@ -1076,15 +1076,27 @@ impl Ctx<'_, '_> {
         let crumbs = crate::a11y::children(ui, &nav);
         let last = segs.len().saturating_sub(1);
         let mut go = None;
-        for (i, g) in galleys.into_iter().enumerate().skip(first) {
-            if i > first {
+        // Segments not drawn (folders dropped on the left, what runs past the right edge) are
+        // still links for a screen reader, with an empty rect at that edge.
+        let mut overflow = false;
+        for (i, g) in galleys.into_iter().enumerate() {
+            let shown = i >= first && !overflow;
+            if !shown && !a11y {
+                continue;
+            }
+            if shown && i > first {
                 painter.galley(Pos2::new(x, y - sep.size().y / 2.0), sep.clone(), pal.dim);
                 x += sep.size().x;
             }
-            let r = Rect::from_min_size(
-                Pos2::new(x - 2.0, rect.top() + 2.0),
-                Vec2::new(g.size().x + 4.0, rect.height() - 4.0),
-            );
+            let r = if shown {
+                Rect::from_min_size(
+                    Pos2::new(x - 2.0, rect.top() + 2.0),
+                    Vec2::new(g.size().x + 4.0, rect.height() - 4.0),
+                )
+            } else {
+                let edge = if i < first { rect.left() } else { rect.right() };
+                Rect::from_min_size(Pos2::new(edge, rect.top()), Vec2::ZERO)
+            };
             let resp = crumbs.interact(r, ui.scope_id().with(("jv-crumb", i)), Sense::click());
             if a11y && let Some((_, label, target)) = segs.get(i) {
                 ui.ctx().accesskit_node_builder(resp.id, |n| {
@@ -1102,22 +1114,22 @@ impl Ctx<'_, '_> {
                     }
                 });
             }
+            if resp.clicked() {
+                go = Some(i);
+            }
+            if !shown {
+                continue;
+            }
             if resp.hovered() {
                 painter.rect_filled(r, CornerRadius::same(3), pal.hover);
             }
             let w = g.size().x;
             painter.galley(Pos2::new(x, y - g.size().y / 2.0), g, pal.text);
-            let resp = match segs.get(i).map(|s| &s.2) {
-                Some(Go::Dir(d)) => resp.on_hover_text(format!("Open a file from {}", d.display())),
-                _ => resp,
-            };
-            if resp.clicked() {
-                go = Some(i);
+            if let Some(Go::Dir(d)) = segs.get(i).map(|s| &s.2) {
+                resp.on_hover_text(format!("Open a file from {}", d.display()));
             }
             x += w;
-            if x > rect.right() {
-                break;
-            }
+            overflow = x > rect.right();
         }
         match go.map(|i| segs.swap_remove(i).2) {
             Some(Go::Dir(d)) => actions.push(TreeAction::OpenIn(d)),
@@ -1925,16 +1937,21 @@ fn hit_ticks(cx: &mut Ctx<'_, '_>, ui: &Ui, rect: Rect, total: u64) {
         return;
     }
     let map = &cx.doc.src.map;
+    // Not the document's own version: it also moves with tree expands and indexing steps.
     let key = (
-        cx.key.0 ^ map.version.wrapping_shl(24) ^ map.add.len() as u64,
-        cx.key.1,
+        hits.search,
+        map.version.wrapping_shl(24) ^ map.add.len() as u64,
         cx.st.fold_gen,
         cx.l.inline,
     );
+    let track = crate::search_marks::Track {
+        total,
+        height: rect.height(),
+    };
     let (doc, l) = (cx.doc, cx.l);
     let mut marks = std::mem::take(&mut cx.st.hit_marks);
     let st = &*cx.st;
-    let done = marks.update(hits.all, key, |off| {
+    let done = marks.update(hits, key, cx.key.1, track, |off| {
         let path: Vec<u64> = doc.locate(off).iter().map(|c| c.ordinal).collect();
         if path.is_empty() {
             return None;

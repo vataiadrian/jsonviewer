@@ -397,20 +397,26 @@ fn worker_exe() -> std::io::Result<PathBuf> {
     std::env::current_exe()
 }
 
-/// In a unit-test binary (which is not the app): the app built next to it, in the same target
-/// directory (`cargo test` builds it for the integration tests), so the jq panel runs headless.
+/// In a unit-test binary (which is not the app): the app built in the same profile directory
+/// (the test binary is under its `deps` or `build` folder). Plain `cargo test -p jv-app` builds
+/// it for the integration tests; a run filtered with `--bin jsonviewer` does not, and then
+/// uses whatever app build is there, so build the app first (`cargo build -p jv-app`).
 #[cfg(test)]
 fn worker_exe() -> std::io::Result<PathBuf> {
     let exe = std::env::current_exe()?;
     let name = format!("jsonviewer{}", std::env::consts::EXE_SUFFIX);
     exe.ancestors()
-        .skip(1)
-        .map(|d| d.join(&name))
-        .find(|p| p.is_file())
+        .find(|d| d.file_name().is_some_and(|n| n == "deps" || n == "build"))
+        .and_then(Path::parent)
+        .map(|profile| profile.join(&name))
+        .filter(|p| p.is_file())
         .ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::NotFound,
-                format!("no {name} above {} (run cargo test)", exe.display()),
+                format!(
+                    "no {name} in the profile directory of {} (cargo build -p jv-app)",
+                    exe.display()
+                ),
             )
         })
 }
