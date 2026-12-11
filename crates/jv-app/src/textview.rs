@@ -30,8 +30,10 @@ const SCROLLBAR_W: f32 = 12.0;
 const GUTTER_PAD: f32 = 10.0;
 const FOLD_W: f32 = 14.0;
 const BREADCRUMB_H: f32 = 22.0;
-/// Copying stops after this many bytes (the clipboard is not the place for gigabytes).
-const COPY_LIMIT: usize = 64 * 1024 * 1024;
+/// Larger selections are not copied at all: all or nothing, like the tree's Copy value (a cut
+/// JSON fragment on the clipboard is a trap). Rendering takes about a microsecond a line on the
+/// UI thread, so the limit keeps a copy around a second at worst.
+pub(crate) const COPY_LIMIT: usize = 16 * 1024 * 1024;
 
 /// A position in the visible document: line and character column of the rendered text
 /// (indentation included).
@@ -511,9 +513,9 @@ impl TextState {
         Some((line, text))
     }
 
-    /// The selected text as shown, folded parts expanded; `true` if it was cut at
-    /// [`COPY_LIMIT`].
-    fn copy(&self, doc: &D<'_>, l: Layout) -> Option<(String, bool)> {
+    /// The selected text as shown, folded parts expanded; `Err(at least this many bytes)` when
+    /// larger than [`COPY_LIMIT`].
+    fn copy(&self, doc: &D<'_>, l: Layout) -> Option<Result<String, u64>> {
         let (a, b) = self.selection()?;
         let fa = self.full_of(a.line);
         let mut fb = self.full_of(b.line);
@@ -527,22 +529,55 @@ impl TextState {
             fb = c;
             b_col = usize::MAX;
         }
+        // The source bytes under the selection, before any rendering: a select-all on a big file
+        // is refused at once (the rendered text differs only by whitespace).
+        if let (Some(x), Some(y)) = (doc.text_lines(fa, l).next(), doc.text_lines(fb, l).next()) {
+            let raw = line_span(doc, &y).1.saturating_sub(line_span(doc, &x).0);
+            if raw > COPY_LIMIT as u64 {
+                return Some(Err(raw));
+            }
+        }
         let mut out = String::new();
         for (full, line) in (fa..).zip(doc.text_lines(fa, l)) {
-            let text = doc.render_line(&line, usize::MAX >> 2).text();
+            let text = copy_line(doc, &line, COPY_LIMIT.saturating_sub(out.len()) + 1);
             let n = chars(&text);
             let from = if full == fa { a.col.min(n) } else { 0 };
             let to = if full == fb { b_col.min(n) } else { n };
             out.push_str(char_slice(&text, from, to));
+            if out.len() > COPY_LIMIT {
+                return Some(Err(out.len() as u64));
+            }
             if full >= fb {
-                return Some((out, false));
+                return Some(Ok(out));
             }
             out.push('\n');
-            if out.len() > COPY_LIMIT {
-                return Some((out, true));
-            }
         }
-        Some((out, false))
+        Some(Ok(out))
+    }
+}
+
+/// The source bytes a line shows.
+fn line_span(doc: &D<'_>, line: &Line) -> (u64, u64) {
+    let i = &line.info;
+    match line.part {
+        Part::Open => (i.start, i.value + 1),
+        Part::Close => {
+            let end = doc.value_end(i);
+            (end.saturating_sub(1), end)
+        }
+        Part::Leaf => (i.start, doc.value_end(i)),
+    }
+}
+
+/// A line's text for copying: tokens in full, up to `budget` bytes each. Rendered short first:
+/// a token's text is read through a window as long as the cap, and an unbounded cap read up to
+/// the rest of the file for every string (pread), which froze the app on a large Ctrl+A, Ctrl+C.
+fn copy_line(doc: &D<'_>, line: &Line, budget: usize) -> String {
+    let r = doc.render_line(line, TOKEN_CAP);
+    if r.spans.iter().any(|(t, _)| *t == Tok::More) {
+        doc.render_line(line, budget.max(TOKEN_CAP)).text()
+    } else {
+        r.text()
     }
 }
 
@@ -1116,8 +1151,8 @@ impl OpenDoc {
         Doc::with_index(&self.src, view, &self.cfg)
     }
 
-    /// The selected text for the clipboard (`true`: cut at the copy limit).
-    pub fn text_selection(&self, l: Layout) -> Option<(String, bool)> {
+    /// The selected text for the clipboard; `Err(at least this many bytes)` above the limit.
+    pub fn text_selection(&self, l: Layout) -> Option<Result<String, u64>> {
         let ix = self.cached_text_ix();
         let doc = self.text_doc(&ix);
         self.text.copy(&doc, l)
@@ -2080,8 +2115,7 @@ mod tests {
         h.frame(vec![Event::PointerMoved(b)]);
         h.press(b, false);
         let l = h.l;
-        let (text, cut) = h.doc.text_selection(l).unwrap();
-        assert!(!cut);
+        let text = h.doc.text_selection(l).unwrap().unwrap();
         assert_eq!(text, "\"a\": 1,\n  \"list\"");
 
         // Ctrl+C (arrives as a Copy event, not as a key) asks the app to copy the selection.
@@ -2681,5 +2715,63 @@ mod tests {
         assert_eq!(char_slice("aé😀b", 1, 3), "é😀");
         assert_eq!(char_slice("ab", 1, 9), "b");
         assert_eq!(char_slice("ab", 5, 9), "");
+    }
+}
+
+#[cfg(test)]
+mod copy_tests {
+    use super::*;
+    use jv_core::source::Mode;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    /// Opens `json` from a file the way the app does by default (pread, not mmap).
+    fn open(name: &str, json: &str) -> OpenDoc {
+        let dir = std::env::temp_dir().join(format!("jv-app-copy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(name);
+        std::fs::write(&p, json).unwrap();
+        let mut d = OpenDoc::open(&p, Mode::Pread, Arc::new(|| {})).unwrap();
+        while d.indexing() {
+            d.pump();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        d
+    }
+
+    fn select_all(d: &mut OpenDoc) -> Result<String, u64> {
+        d.text.anchor = Some(TextPos { line: 0, col: 0 });
+        d.text.cursor = TextPos {
+            line: 6,
+            col: usize::MAX,
+        };
+        d.text_selection(Layout { inline: false }).unwrap()
+    }
+
+    /// A string longer than the on-screen token cap is copied whole.
+    #[test]
+    fn copy_keeps_long_strings_whole() {
+        let long = "x".repeat(TOKEN_CAP * 3);
+        let mut d = open(
+            "long.json",
+            &format!("{{\"a\": \"{long}\", \"b\": [1, 2]}}"),
+        );
+        let t = select_all(&mut d).unwrap();
+        assert!(t.starts_with('{') && t.ends_with('}'), "{}", &t[..40]);
+        assert!(t.contains(&format!("\"a\": \"{long}\",")));
+        assert!(!t.contains('\u{2026}'));
+    }
+
+    /// A selection over the limit is refused (nothing half-copied), and at once: Ctrl+A, Ctrl+C on
+    /// a 1 GB file used to render every line, reading each string up to the end of the file.
+    #[test]
+    fn copy_refuses_over_the_limit() {
+        let long = "y".repeat(COPY_LIMIT + 10);
+        let mut d = open(
+            "huge.json",
+            &format!("{{\"a\": \"{long}\", \"b\": [1, 2]}}"),
+        );
+        let n = select_all(&mut d).unwrap_err();
+        assert!(n > COPY_LIMIT as u64, "{n}");
     }
 }

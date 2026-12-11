@@ -842,14 +842,18 @@ impl App {
                     let layout = jv_core::nav::lines::Layout {
                         inline: self.inline,
                     };
-                    if let Some((t, cut)) = d.text_selection(layout) {
-                        let n = t.len() as u64;
-                        ctx.copy_text(t);
-                        self.flash(if cut {
-                            format!("Copied the first {} of the selection", human_bytes(n))
-                        } else {
-                            format!("Copied to clipboard ({})", human_bytes(n))
-                        });
+                    match d.text_selection(layout) {
+                        Some(Ok(t)) => {
+                            let n = t.len() as u64;
+                            ctx.copy_text(t);
+                            self.flash(format!("Copied to clipboard ({})", human_bytes(n)));
+                        }
+                        Some(Err(n)) => self.flash(format!(
+                            "Not copied: the selection is about {}, the clipboard limit is {}",
+                            human_bytes(n),
+                            human_bytes(crate::textview::COPY_LIMIT as u64)
+                        )),
+                        None => {}
                     }
                 }
                 TreeAction::Reload => {
