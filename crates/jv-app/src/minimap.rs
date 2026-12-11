@@ -25,6 +25,12 @@ type D<'a> = Doc<'a, EditedSource>;
 /// Height of a minimap line and width of a character, in points.
 pub const ROW_H: f32 = 2.0;
 const CHAR_W: f32 = 1.0;
+/// Height and opacity of a run of characters: thin and dim, so the minimap reads as a texture
+/// behind the text rather than a second copy of it.
+const GLYPH_H: f32 = 1.2;
+const GLYPH_ALPHA: f32 = 0.55;
+/// Gap between the text's clip edge and the minimap's first column.
+const LEFT_PAD: f32 = 6.0;
 /// Widest minimap, and the narrowest text area that still gets one.
 const MAX_W: f32 = 100.0;
 const MIN_TEXT_W: f32 = 420.0;
@@ -223,6 +229,8 @@ pub struct Minimap {
     strip: Strip,
     /// Dragging the slider: pointer offset from the slider's top.
     grab: Option<f32>,
+    /// The slider was drawn last frame (pointer over the minimap, or dragging).
+    pub(crate) slider_shown: bool,
     /// Where the minimap was laid out last frame.
     pub(crate) rect: Option<Rect>,
 }
@@ -360,8 +368,8 @@ impl Minimap {
         if !w.fill(doc, folds, l, g.first, n) {
             ui.ctx().request_repaint();
         }
+        // No background of its own: the minimap sits on the editor's, like in VS Code.
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, CornerRadius::ZERO, ui.visuals().extreme_bg_color);
         let mut mesh = Mesh::default();
         if let Some(y) = cursor.checked_sub(g.first)
             && y < g.rows
@@ -375,33 +383,35 @@ impl Minimap {
         for (i, line) in w.lines.iter().enumerate() {
             let y = rect.top() + i as f32 * ROW_H;
             for &(t, c, n) in &line.runs {
-                let x = rect.left() + 2.0 + f32::from(c) * CHAR_W;
+                let x = rect.left() + LEFT_PAD + f32::from(c) * CHAR_W;
                 if x >= rect.right() {
                     break;
                 }
                 let r = Rect::from_min_max(
                     Pos2::new(x, y),
-                    Pos2::new(
-                        (x + f32::from(n) * CHAR_W).min(rect.right()),
-                        y + ROW_H * 0.8,
-                    ),
+                    Pos2::new((x + f32::from(n) * CHAR_W).min(rect.right()), y + GLYPH_H),
                 );
-                mesh.add_colored_rect(r, tok_color(t, pal).gamma_multiply(0.75));
+                mesh.add_colored_rect(r, tok_color(t, pal).gamma_multiply(GLYPH_ALPHA));
             }
         }
         painter.add(egui::Shape::mesh(mesh));
-        let slider = Rect::from_min_size(
-            Pos2::new(rect.left(), rect.top() + g.slider_y),
-            Vec2::new(rect.width(), g.slider_h),
-        );
-        let a = if self.grab.is_some() {
-            0.22
-        } else if hovered {
-            0.16
-        } else {
-            0.08
-        };
-        painter.rect_filled(slider, CornerRadius::ZERO, pal.text.gamma_multiply(a));
+        // The slider shows only while the pointer is over the minimap (or drags it), a
+        // translucent gray over the lines (VS Code's scrollbar slider colors).
+        self.slider_shown = hovered || self.grab.is_some();
+        if self.slider_shown {
+            let slider = Rect::from_min_size(
+                Pos2::new(rect.left(), rect.top() + g.slider_y),
+                Vec2::new(rect.width(), g.slider_h),
+            );
+            let dark = ui.visuals().dark_mode;
+            let c = match (dark, self.grab.is_some()) {
+                (true, false) => Color32::from_rgba_unmultiplied(0x79, 0x79, 0x79, 0x66),
+                (true, true) => Color32::from_rgba_unmultiplied(0xbf, 0xbf, 0xbf, 0x66),
+                (false, false) => Color32::from_rgba_unmultiplied(0x64, 0x64, 0x64, 0x66),
+                (false, true) => Color32::from_rgba_unmultiplied(0x00, 0x00, 0x00, 0x99),
+            };
+            painter.rect_filled(slider, CornerRadius::same(3), c);
+        }
     }
 
     /// Draws the structure strip into the scrollbar track `rect`.
