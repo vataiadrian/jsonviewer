@@ -109,7 +109,8 @@ impl HitMarks {
         for i in [0, n - 1].into_iter().chain(hits.current) {
             slowest = slowest.max(find(&mut self.slots, i));
         }
-        // Pairs of found hits with unknown ones between them on different pixel rows.
+        // Pairs of found hits with unknown ones between them on different pixel rows, the top
+        // of the document first (the stack pops the last one pushed).
         let apart = |a: Slot, b: Slot| match (a, b) {
             (Slot::Line(x), Slot::Line(y)) => track.px(x) != track.px(y),
             _ => true,
@@ -128,6 +129,7 @@ impl HitMarks {
             }
             prev = Some((i, s));
         }
+        gaps.reverse();
         while let Some((a, b)) = gaps.pop() {
             if t.elapsed() + slowest > BUDGET {
                 return false;
@@ -139,11 +141,11 @@ impl HitMarks {
             else {
                 continue;
             };
-            if m - a > 1 && apart(sa, sm) {
-                gaps.push((a, m));
-            }
             if b - m > 1 && apart(sm, sb) {
                 gaps.push((m, b));
+            }
+            if m - a > 1 && apart(sa, sm) {
+                gaps.push((a, m));
             }
         }
         true
@@ -276,6 +278,29 @@ mod tests {
         let got: std::collections::BTreeSet<i64> =
             m.lines().iter().flatten().map(|&l| track.px(l)).collect();
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn the_top_of_the_document_is_filled_in_first() {
+        let s = Some(Instant::now());
+        let key = (s, 0, 0, 0, false);
+        let all: Vec<u64> = (0..1_000).collect();
+        let track = Track {
+            total: 1_000,
+            height: 1_000.0 * TICK_H,
+        };
+        let mut m = HitMarks::default();
+        let mut order = Vec::new();
+        while !m.update(hits(&all, s), key, 0, track, |line| {
+            order.push(line);
+            Some(line)
+        }) {}
+        assert_eq!(order.len(), 1_000);
+        // After the two ends and the middle: the whole top half, then the bottom half.
+        let rest = &order[3..];
+        let last_top = rest.iter().rposition(|&l| l < 500).unwrap();
+        let first_bottom = rest.iter().position(|&l| l > 500).unwrap();
+        assert!(last_top < first_bottom, "{:?}", &order[..20]);
     }
 
     #[test]

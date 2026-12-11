@@ -74,6 +74,8 @@ pub struct Args {
 
 /// Store the offsets of this many hits (80 KB); the count keeps going beyond that.
 const MAX_HITS: usize = 10_000;
+/// A search made stale by an edit or a reload runs again once the changes pause this long.
+const RERUN_DELAY: Duration = Duration::from_millis(400);
 
 /// What the search bar searches in (the [`Scope`] without its value text).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -131,6 +133,10 @@ pub struct SearchUi {
     pub context: Option<(String, String, String)>,
     /// After a reload: the previous hits (offsets) are stale, the search must be rerun.
     pub stale: bool,
+    /// When the content last changed under the search (it reruns after [`RERUN_DELAY`]).
+    pub stale_since: Option<Instant>,
+    /// The search was rerun by the app (not asked for): its first hit does not move the cursor.
+    pub quiet: bool,
 }
 
 impl SearchUi {
@@ -541,7 +547,25 @@ impl App {
             s.query = None;
             s.message = None;
             s.stale = true;
+            s.stale_since = Some(Instant::now());
         }
+    }
+
+    /// Like an editor's find, a search whose content changed (an edit, a reload, a discard)
+    /// runs again by itself, while its bar is open, once the changes pause; it does not move
+    /// the cursor.
+    fn rerun_stale_search(&mut self) {
+        let s = &self.search;
+        if !s.stale || !s.open || s.query().hit_text().is_empty() || self.doc.is_none() {
+            return;
+        }
+        let since = s.stale_since.map_or(RERUN_DELAY, |t| t.elapsed());
+        if since < RERUN_DELAY {
+            self.ctx.request_repaint_after(RERUN_DELAY - since);
+            return;
+        }
+        self.start_search();
+        self.search.quiet = true;
     }
 
     /// Shows the change-watcher thread's notice.
@@ -630,6 +654,7 @@ impl App {
         s.first_hit_after = None;
         s.elapsed = None;
         s.stale = false;
+        s.quiet = false;
         s.started = Some(Instant::now());
         let ctx = self.ctx.clone();
         let notify = move || ctx.request_repaint();
@@ -682,7 +707,7 @@ impl App {
             self.search.done = true;
             self.search.handle = None;
         }
-        if first_new {
+        if first_new && !self.search.quiet {
             self.goto_hit(0);
         }
     }
@@ -2521,6 +2546,7 @@ impl eframe::App for App {
             }
         }
         self.pump_search();
+        self.rerun_stale_search();
         self.query.pump();
         self.pump_mutation();
         busy |= self.search.handle.is_some()
@@ -2642,7 +2668,12 @@ impl eframe::App for App {
                         let layout = jv_core::nav::lines::Layout { inline: self.inline };
                         d.text.minimap.off = self.minimap_off;
                         let hits = crate::search_marks::Hits {
-                            all: if self.search.stale { &[] } else { &self.search.hits },
+                            // A closed search bar shows no ticks (its hits stay for F3 / reopening).
+                            all: if self.search.stale || !self.search.open {
+                                &[]
+                            } else {
+                                &self.search.hits
+                            },
                             current: self.search.current,
                             search: self.search.started,
                         };

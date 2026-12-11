@@ -32,13 +32,19 @@ fn fixture(name: &str, body: &str) -> PathBuf {
 }
 
 fn harness(file: Option<PathBuf>) -> Harness<'static, App> {
+    harness_with(file, false)
+}
+
+/// `no_mmap`: read with pread, so the test can rewrite the file while it is open (Windows
+/// refuses to write a mapped file).
+fn harness_with(file: Option<PathBuf>, no_mmap: bool) -> Harness<'static, App> {
     let args = Args {
         file,
         measure_out: None,
         measure_search: None,
         measure_mutate: None,
         screenshot: None,
-        no_mmap: false,
+        no_mmap,
         mmap: false,
         export: None,
     };
@@ -1451,4 +1457,61 @@ fn breadcrumb_segments_that_do_not_fit_are_still_links() {
         links.iter().any(|l| l.0.starts_with("Folder ")),
         "{links:?}"
     );
+}
+
+/// Closing the search bar hides the scrollbar ticks (the hits stay: reopening shows them).
+#[test]
+fn closing_the_search_hides_its_ticks() {
+    let f = fixture("tickclose.json", r#"[{"k": "x"}, {"k": "y"}, {"k": "x"}]"#);
+    let mut h = harness(Some(f));
+    settle(&mut h, "index finished", indexed);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::F);
+    h.run_steps(3);
+    h.get_by_role(egui::accesskit::Role::TextInput)
+        .type_text("x");
+    h.run_steps(2);
+    h.key_press(Key::Enter);
+    let ticks = |a: &App| {
+        a.doc
+            .as_ref()
+            .map_or(0, |d| d.text.hit_marks.lines().iter().flatten().count())
+    };
+    settle(&mut h, "ticks", |a| a.search.done && ticks(a) == 2);
+    h.get_by_label("Close").click();
+    h.run_steps(3);
+    assert!(!h.state().search.open);
+    assert_eq!(ticks(h.state()), 0, "no ticks with the bar closed");
+    assert_eq!(h.state().search.hits.len(), 2, "the hits stay");
+    h.key_press_modifiers(Modifiers::COMMAND, Key::F);
+    settle(&mut h, "ticks again", |a| ticks(a) == 2);
+}
+
+/// A search whose file changed (reload) runs again by itself, without moving the cursor, and
+/// the "content changed" notice goes away.
+#[test]
+fn a_stale_search_runs_again_after_a_reload() {
+    let f = fixture("rerun.json", r#"[{"k": "x"}, {"k": "y"}]"#);
+    let mut h = harness_with(Some(f.clone()), true);
+    settle(&mut h, "index finished", indexed);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::F);
+    h.run_steps(3);
+    h.get_by_role(egui::accesskit::Role::TextInput)
+        .type_text("x");
+    h.run_steps(2);
+    h.key_press(Key::Enter);
+    settle(&mut h, "first search", |a| {
+        a.search.done && a.search.total == 1
+    });
+
+    std::fs::write(&f, r#"[{"k": "x"}, {"k": "x"}, {"k": "x"}]"#).unwrap();
+    h.get_by_label("Reload").click();
+    h.run_steps(2);
+    settle(&mut h, "the search reruns", |a| {
+        indexed(a) && !a.search.stale && a.search.done && a.search.total == 3
+    });
+    assert!(
+        h.state().search.current.is_none(),
+        "the rerun does not jump"
+    );
+    assert!(!shows(&h, "previous hits are stale"), "{}", dump(&h));
 }
