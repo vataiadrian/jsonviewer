@@ -2571,6 +2571,7 @@ impl eframe::App for App {
             // heartbeat.
             ctx.request_repaint_after(Duration::from_millis(250));
         }
+        crate::actions::open_links(&ctx);
         if let Some(m) = &mut self.ui_map {
             m.end(&ctx);
         }

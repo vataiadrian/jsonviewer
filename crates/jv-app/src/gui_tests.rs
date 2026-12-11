@@ -666,3 +666,56 @@ fn redo_still_wins_over_undo_on_ctrl_shift_z() {
     );
     assert!(undo.keys.iter().all(|k| !k.modifiers.shift));
 }
+
+/// QA: "the jq manual link opened nothing" (eframe opens links only with its `links` feature).
+#[test]
+fn the_jq_manual_link_and_command_open_the_browser() {
+    let f = fixture("manual.json", r#"[{"id":1}]"#);
+    let mut h = harness(Some(f));
+    settle(&mut h, "index finished", indexed);
+    crate::actions::OPENED.with(|o| o.borrow_mut().clear());
+    h.key_press_modifiers(Modifiers::COMMAND, Key::J);
+    h.run_steps(3);
+    h.get_by_label("jq syntax help").click();
+    h.run_steps(3);
+    h.get_by_label("jq manual").click();
+    h.run_steps(3);
+    let opened = crate::actions::OPENED.with(|o| o.borrow().clone());
+    assert_eq!(opened, [crate::actions::JQ_MANUAL], "the link click");
+
+    h.key_press_modifiers(Modifiers::COMMAND | Modifiers::SHIFT, Key::P);
+    h.run_steps(3);
+    h.get_by_label("Command palette").type_text("jq manual");
+    h.run_steps(3);
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    let opened = crate::actions::OPENED.with(|o| o.borrow().clone());
+    assert_eq!(opened.len(), 2, "the palette command: {opened:?}");
+}
+
+/// QA "Close cut off": in a narrow window the jq panel's buttons wrap onto a second row, and
+/// every one of them (Close included) stays inside the window.
+#[test]
+fn the_jq_panel_buttons_stay_inside_a_narrow_window() {
+    let f = fixture("narrowjq.json", r#"[{"id":1}]"#);
+    let mut h = harness(Some(f));
+    settle(&mut h, "index finished", indexed);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::J);
+    h.run_steps(3);
+    for width in [1100.0, 840.0, 620.0] {
+        h.set_size(egui::vec2(width, 760.0));
+        h.run_steps(4);
+        for name in ["Close", "Run", "jq examples", "Whole-file mutation…"] {
+            let r = h
+                .query_all_by(|n| n.label().is_some_and(|l| l == name))
+                .filter_map(|n| n.accesskit_node().bounding_box())
+                .find(|r| r.y0 > 200.0)
+                .unwrap_or_else(|| panic!("{width}: no {name:?}\n{}", dump(&h)));
+            assert!(
+                r.x1 <= f64::from(width) + 0.5,
+                "{width} px: {name:?} sticks out ({r:?})\n{}",
+                dump(&h)
+            );
+        }
+    }
+}

@@ -261,6 +261,66 @@ pub fn shortcut(cmd: Cmd) -> Option<String> {
     action(cmd).and_then(|a| a.keys.first()).map(format)
 }
 
+/// Opens the links clicked this frame (the jq manual) in the default browser.
+///
+/// eframe does this only with its `links` feature, which pulls in `webbrowser` and the `url` /
+/// ICU stack (~28 crates) for one link; the platform's own opener does the same job. Only
+/// http(s) URLs are opened, and the URL is one argument (no shell parses it).
+pub fn open_links(ctx: &egui::Context) -> Vec<String> {
+    let urls = ctx.output_mut(|o| {
+        let mut urls = Vec::new();
+        o.commands.retain(|c| match c {
+            egui::OutputCommand::OpenUrl(u) => {
+                urls.push(u.url.clone());
+                false
+            }
+            _ => true,
+        });
+        urls
+    });
+    for url in &urls {
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            continue;
+        }
+        if let Err(e) = launch(url) {
+            eprintln!("cannot open {url}: {e}");
+        }
+    }
+    urls
+}
+
+#[cfg(not(test))]
+fn launch(url: &str) -> std::io::Result<()> {
+    use std::process::{Command, Stdio};
+    let mut cmd = if cfg!(windows) {
+        let mut c = Command::new("rundll32");
+        c.arg("url.dll,FileProtocolHandler");
+        c
+    } else if cfg!(target_os = "macos") {
+        Command::new("open")
+    } else {
+        Command::new("xdg-open")
+    };
+    cmd.arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(drop)
+}
+
+/// Tests record the URL instead of starting a browser.
+#[cfg(test)]
+fn launch(url: &str) -> std::io::Result<()> {
+    OPENED.with(|o| o.borrow_mut().push(url.to_owned()));
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    pub static OPENED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// The text view's fold keys: "Ctrl+Shift+[ / Ctrl+Shift+]".
 pub fn fold_keys() -> String {
     ACTIONS
