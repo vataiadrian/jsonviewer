@@ -2616,6 +2616,17 @@ mod tests {
             .rect
             .expect("a minimap at 800 points wide");
         assert!(r.width() >= 50.0, "{r:?}");
+        // The slider shows only with the pointer over the minimap.
+        assert!(!h.doc.text.minimap.slider_shown);
+        h.frame(vec![Event::PointerMoved(r.center())]);
+        h.frame(vec![]);
+        assert!(h.doc.text.minimap.slider_shown);
+        h.frame(vec![Event::PointerMoved(Pos2::new(
+            r.left() - 200.0,
+            r.center().y,
+        ))]);
+        h.frame(vec![]);
+        assert!(!h.doc.text.minimap.slider_shown);
         // The lines and the structure strip come within a time budget per frame.
         let mut frames = 0;
         while !(h.doc.text.minimap.strip_done() && h.doc.text.minimap.window_done()) && frames < 500
