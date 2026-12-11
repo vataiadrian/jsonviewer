@@ -93,7 +93,9 @@ impl std::error::Error for EditError {}
 pub enum Structure {
     Clean,
     /// A text edit touched the document at `from`; the structure before it is still valid.
-    Stale { from: u64 },
+    Stale {
+        from: u64,
+    },
 }
 
 /// One undoable change: a single edit, or a batch of non-overlapping edits (one Ctrl+Z).

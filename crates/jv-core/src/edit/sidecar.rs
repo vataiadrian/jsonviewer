@@ -920,9 +920,12 @@ pub fn read(path: &Path) -> io::Result<Option<Loaded>> {
 /// with only add-buffer bytes, or nothing at all, is not "everything undone": it lost its
 /// records.
 pub fn has_history(records: &[Record]) -> bool {
-    records
-        .iter()
-        .any(|r| matches!(r, Record::Txn(_) | Record::Text { .. } | Record::Snapshot(_)))
+    records.iter().any(|r| {
+        matches!(
+            r,
+            Record::Txn(_) | Record::Text { .. } | Record::Snapshot(_)
+        )
+    })
 }
 
 /// Number of whole records in `file` between the header slots and `end`.

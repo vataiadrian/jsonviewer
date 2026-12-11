@@ -66,7 +66,10 @@ fn run(base: &[u8], acts: &[Act]) {
                 } else {
                     redo.clear();
                 }
-                assert_eq!((ch.at, ch.removed, ch.inserted), (at as u64, rem as u64, text.len() as u64));
+                assert_eq!(
+                    (ch.at, ch.removed, ch.inserted),
+                    (at as u64, rem as u64, text.len() as u64)
+                );
             }
             Act::Undo => {
                 let t = map.undo().is_some();
@@ -123,7 +126,9 @@ fn a_typing_run_is_one_undo_step() {
     let base = b"[1,2]";
     let mut map = EditMap::new(base.len() as u64);
     for (i, c) in b"abc".iter().enumerate() {
-        let ch = map.splice_text(1 + i as u64, 0, &[*c], Group::Typing(7)).unwrap();
+        let ch = map
+            .splice_text(1 + i as u64, 0, &[*c], Group::Typing(7))
+            .unwrap();
         assert_eq!(ch.merged, i > 0);
     }
     // Backspace inside the run, then a forward delete past its end into the original bytes.
