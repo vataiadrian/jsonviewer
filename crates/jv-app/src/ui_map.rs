@@ -55,6 +55,13 @@ pub struct UiMap {
     last: String,
     written: Option<Instant>,
     seq: u64,
+    /// A mouse button is down (from the input seen so far).
+    pressed: bool,
+    /// After a wheel notch, pointer-gone is held back until this input time (s): egui scrolls
+    /// smoothly over the next frames, only while the pointer is over the scroll area.
+    wheel_until: f64,
+    /// A pointer-gone held back, delivered once the wheel time is over.
+    gone_held: bool,
 }
 
 impl UiMap {
@@ -74,6 +81,34 @@ impl UiMap {
             last: String::new(),
             written: None,
             seq: 0,
+            pressed: false,
+            wheel_until: 0.0,
+            gone_held: false,
+        }
+    }
+
+    /// Posted test input arrives while the real cursor is elsewhere, so Windows follows every
+    /// posted move with a mouse-leave and egui would see the pointer gone in the same frame.
+    /// That is harmless for a click (press and release are already in), but a drag would lose
+    /// its pointer while the button is down, and a wheel notch would scroll nothing (egui
+    /// scrolls over the next frames, only under the pointer). So the pointer-gone is held back
+    /// while a button is down and for half a second after a wheel notch.
+    pub fn filter_input(&mut self, raw: &mut egui::RawInput) {
+        let now = raw.time.unwrap_or(0.0);
+        for e in &raw.events {
+            match e {
+                egui::Event::PointerButton { pressed, .. } => self.pressed = *pressed,
+                egui::Event::MouseWheel { .. } => self.wheel_until = now + 0.5,
+                _ => {}
+            }
+        }
+        if self.pressed || now < self.wheel_until {
+            let before = raw.events.len();
+            raw.events
+                .retain(|e| !matches!(e, egui::Event::PointerGone));
+            self.gone_held |= raw.events.len() < before;
+        } else if std::mem::take(&mut self.gone_held) {
+            raw.events.insert(0, egui::Event::PointerGone);
         }
     }
 

@@ -2398,6 +2398,13 @@ impl eframe::App for App {
         self.last_frame_cpu = frame_start.elapsed();
     }
 
+    /// Scripted tests (JV_UI_MAP): see [`crate::ui_map::UiMap::filter_input`].
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if let Some(m) = &mut self.ui_map {
+            m.filter_input(raw);
+        }
+    }
+
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, "dark", &self.dark);
         eframe::set_value(storage, PREAD_KEY, &self.prefer_pread);
