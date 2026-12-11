@@ -1384,7 +1384,9 @@ fn the_save_progress_offers_cancel_only_while_the_engine_allows_it() {
             } else {
                 Ok(SaveOutcome {
                     new_len: 8,
+                    route: jv_core::edit::save::SaveRoute::FullCopy,
                     undo_stash: None,
+                    undo_error: None,
                 })
             }
         },

@@ -13,163 +13,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-/// Stand-in for `jv_core::edit::save` with the same types and functions.
-///
-/// TODO(v0.5 integration): replace this module with `pub use jv_core::edit::save as engine;`
-/// once the save engine is merged. The stub always takes the full-copy route: the logical
-/// document is written to a scratch file beside the original, which replaces it at the end
-/// (cancellable until that rename). It is byte-exact, but slower than the in-place tail rewrite
-/// and needs the file's size in free space.
-#[allow(dead_code)]
-pub mod engine {
-    use jv_core::edit::Piece;
-    use jv_core::edit::reader::PieceReader;
-    use std::io::{Read, Write};
-    use std::path::{Path, PathBuf};
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    pub struct SaveInput {
-        pub path: PathBuf,
-        pub base_len: u64,
-        pub pieces: Vec<Piece>,
-        pub add: Arc<[u8]>,
-        /// Old-file ranges the undo history still needs after the save.
-        pub preserve: Vec<(u64, u64)>,
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum SaveRoute {
-        InPlace,
-        TailRewrite { from: u64 },
-        CloneRewrite { from: u64 },
-        FullCopy,
-    }
-
-    #[derive(Clone, Copy, Debug)]
-    pub struct SavePlan {
-        pub route: SaveRoute,
-        pub bytes_written: u64,
-        pub extra_space: u64,
-        /// The undo history from before this save would need over 1 GiB: it is dropped, and
-        /// the user is asked first.
-        pub undo_dropped: bool,
-    }
-
-    #[derive(Clone, Copy, Debug, Default)]
-    pub struct Progress {
-        pub done: u64,
-        pub total: u64,
-        /// Cancel still possible: the original file has not been touched yet.
-        pub cancellable: bool,
-    }
-
-    /// Bytes the undo history keeps after the save (opaque to the app).
-    pub struct UndoStash;
-
-    pub struct SaveOutcome {
-        pub new_len: u64,
-        pub undo_stash: Option<UndoStash>,
-    }
-
-    #[derive(Debug)]
-    pub enum SaveError {
-        Cancelled,
-        NoSpace {
-            need: u64,
-            free: u64,
-        },
-        Io {
-            err: std::io::Error,
-            original_intact: bool,
-        },
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum Recovered {
-        Nothing,
-        RolledForward,
-        Discarded,
-    }
-
-    pub fn plan(input: &SaveInput, prefer_atomic: bool) -> Result<SavePlan, SaveError> {
-        let _ = prefer_atomic;
-        let total: u64 = input.pieces.iter().map(|p| p.len).sum();
-        Ok(SavePlan {
-            route: SaveRoute::FullCopy,
-            bytes_written: total,
-            extra_space: total,
-            undo_dropped: false,
-        })
-    }
-
-    pub fn execute(
-        input: &SaveInput,
-        plan: &SavePlan,
-        progress: &dyn Fn(Progress),
-        cancel: &AtomicBool,
-    ) -> Result<SaveOutcome, SaveError> {
-        let intact = |err| SaveError::Io {
-            err,
-            original_intact: true,
-        };
-        let total = plan.bytes_written;
-        let file = std::fs::File::open(&input.path).map_err(intact)?;
-        let mut reader =
-            PieceReader::from_parts(file, input.pieces.clone(), input.add.as_ref().to_vec());
-        let (tmp, out) = jv_core::edit::target::create_scratch(&input.path).map_err(intact)?;
-        let res = (|| {
-            let mut w = std::io::BufWriter::with_capacity(4 << 20, out);
-            let mut buf = vec![0u8; 4 << 20];
-            let mut done = 0u64;
-            progress(Progress {
-                done,
-                total,
-                cancellable: true,
-            });
-            loop {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err(SaveError::Cancelled);
-                }
-                let n = reader.read(&mut buf).map_err(intact)?;
-                if n == 0 {
-                    break;
-                }
-                w.write_all(buf.get(..n).unwrap_or(&[])).map_err(intact)?;
-                done += n as u64;
-                progress(Progress {
-                    done,
-                    total,
-                    cancellable: true,
-                });
-            }
-            let f = w.into_inner().map_err(|e| intact(e.into_error()))?;
-            f.sync_all().map_err(intact)?;
-            drop(f);
-            // The base file's handle closes before the rename replaces it.
-            drop(reader);
-            if cancel.load(Ordering::Relaxed) {
-                return Err(SaveError::Cancelled);
-            }
-            std::fs::rename(&tmp, &input.path).map_err(intact)?;
-            Ok(SaveOutcome {
-                new_len: done,
-                undo_stash: None,
-            })
-        })();
-        if res.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        res
-    }
-
-    /// Called before the file is opened (mapped): finishes or rolls back a save that was
-    /// interrupted (power loss, crash) while it rewrote the file in place.
-    pub fn recover(path: &Path) -> Result<Recovered, SaveError> {
-        let _ = path;
-        Ok(Recovered::Nothing)
-    }
-}
+/// The save engine.
+pub use jv_core::edit::save as engine;
 
 use engine::{Progress, SaveError, SaveInput, SaveOutcome, SavePlan};
 
@@ -351,6 +196,12 @@ pub fn progress_text(done: u64, total: u64, elapsed: Duration) -> String {
 pub fn describe_error(e: &SaveError) -> Option<String> {
     match e {
         SaveError::Cancelled => None,
+        SaveError::Changed { .. } => Some(format!(
+            "Saving failed: {e}. Another program changed the file on disk; nothing was written. Use \"Save as…\" to keep your changes in another file."
+        )),
+        SaveError::Mismatch(_) => Some(format!(
+            "Saving failed: {e}. The file on disk was left as it is."
+        )),
         SaveError::NoSpace { need, free } => Some(format!(
             "Not enough free space: saving needs {} more, {} is free. The file on disk is \
              unchanged and your changes are kept. Free up space, or use \"Save as…\" to write \
