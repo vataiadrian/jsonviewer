@@ -344,7 +344,8 @@ fn document(job: &Job, out: &Out, stats: &Stats) -> Msg {
 
 fn read_all(job: &Job, len: u64) -> io::Result<Vec<u8>> {
     let file = std::fs::File::open(&job.base)?;
-    let mut r = PieceReader::from_parts(file, job.pieces.clone(), job.add.clone());
+    let mut r = PieceReader::from_parts(file, job.pieces.clone(), job.add.clone())
+        .with_spill(job.spill.as_ref().map(std::fs::File::open).transpose()?);
     let mut buf = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
     r.read_to_end(&mut buf)?;
     if buf.len() as u64 != len {

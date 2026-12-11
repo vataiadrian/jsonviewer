@@ -1408,7 +1408,11 @@ mod tests {
         let rows = d.visible(998, 5);
         assert_eq!(rows.last().map(|r| r.path.clone()), Some(vec![999]));
         assert_eq!(text_at(&d, &[999]), "{  \"n\": \"vég\" }");
-        // Export (CLI path): exactly the logical content.
+        // Export (CLI path, reading the sidecar from disk): exactly the logical content. The
+        // journal is written on its own thread: wait for it, as another process would.
+        if let Some(w) = &d.edit.writer {
+            w.settle().unwrap();
+        }
         let out = dir().join("rows.out.ndjson");
         let n = export_cli(&p, out.as_os_str()).unwrap();
         let got = std::fs::read_to_string(&out).unwrap();
@@ -1900,6 +1904,9 @@ mod e2_tests {
         );
         assert_eq!(text_at(&d, &[0, 1, 47]), "{\"id\": -1}");
         assert_eq!(d.src.map.applied().len(), 1);
+        if let Some(w) = &d.edit.writer {
+            w.settle().unwrap();
+        }
         let loaded = sidecar::read(&side).unwrap().unwrap();
         assert_eq!(loaded.version, 3);
         drop(d);
