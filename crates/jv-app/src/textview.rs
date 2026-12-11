@@ -1077,7 +1077,8 @@ impl Ctx<'_, '_> {
         let last = segs.len().saturating_sub(1);
         let mut go = None;
         // Segments not drawn (folders dropped on the left, what runs past the right edge) are
-        // still links for a screen reader, with an empty rect at that edge.
+        // still links for a screen reader, at that edge. Their rect is negative, so egui's hit
+        // test never gives them a real click (even a zero-size one catches clicks nearby).
         let mut overflow = false;
         for (i, g) in galleys.into_iter().enumerate() {
             let shown = i >= first && !overflow;
@@ -1088,14 +1089,17 @@ impl Ctx<'_, '_> {
                 painter.galley(Pos2::new(x, y - sep.size().y / 2.0), sep.clone(), pal.dim);
                 x += sep.size().x;
             }
+            let edge = Pos2::new(
+                if i < first { rect.left() } else { rect.right() },
+                rect.top(),
+            );
             let r = if shown {
                 Rect::from_min_size(
                     Pos2::new(x - 2.0, rect.top() + 2.0),
                     Vec2::new(g.size().x + 4.0, rect.height() - 4.0),
                 )
             } else {
-                let edge = if i < first { rect.left() } else { rect.right() };
-                Rect::from_min_size(Pos2::new(edge, rect.top()), Vec2::ZERO)
+                Rect::from_min_max(edge + Vec2::splat(1.0), edge)
             };
             let resp = crumbs.interact(r, ui.scope_id().with(("jv-crumb", i)), Sense::click());
             if a11y && let Some((_, label, target)) = segs.get(i) {
@@ -1111,6 +1115,9 @@ impl Ctx<'_, '_> {
                     n.add_action(egui::accesskit::Action::Click);
                     if i == last {
                         n.set_aria_current(egui::accesskit::AriaCurrent::Location);
+                    }
+                    if !shown {
+                        n.set_bounds(crate::a11y::rect(Rect::from_min_size(edge, Vec2::ZERO)));
                     }
                 });
             }
@@ -1940,7 +1947,8 @@ fn hit_ticks(cx: &mut Ctx<'_, '_>, ui: &Ui, rect: Rect, total: u64) {
     // Not the document's own version: it also moves with tree expands and indexing steps.
     let key = (
         hits.search,
-        map.version.wrapping_shl(24) ^ map.add.len() as u64,
+        map.version,
+        map.add.len(),
         cx.st.fold_gen,
         cx.l.inline,
     );
@@ -2827,6 +2835,51 @@ mod tests {
         assert_eq!(parse_goto(" 12 : 5 "), Some((12, 5)));
         assert_eq!(parse_goto("12:"), None);
         assert_eq!(parse_goto("x"), None);
+    }
+
+    /// Breadcrumb segments that are not drawn are links for a screen reader only: a real click
+    /// in the bar's corner (over the `…`) opens nothing.
+    #[test]
+    fn undrawn_breadcrumb_links_take_no_real_clicks() {
+        use egui::accesskit::Role;
+        let key = "a_rather_long_key_name_for_the_breadcrumb";
+        let mut body = String::from("1");
+        for _ in 0..12 {
+            body = format!(r#"{{"{key}": {body}}}"#);
+        }
+        let mut h = Harness::new(&body, "corner.json");
+        h.ctx.enable_accesskit();
+        h.doc.text.cursor = TextPos { line: 12, col: 0 };
+        h.frame(vec![]);
+        h.frame(vec![]);
+        let u = h.ak.take().expect("AccessKit update");
+        let links: Vec<_> = u
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Link)
+            .map(|(_, n)| (n.label().unwrap_or_default().to_owned(), n.bounds()))
+            .collect();
+        let undrawn = links
+            .iter()
+            .filter(|l| l.0.starts_with("Folder ") && l.1.is_some_and(|b| b.width() == 0.0))
+            .count();
+        assert!(undrawn > 0, "folders dropped on the left: {links:?}");
+        assert!(
+            links.iter().filter(|l| l.0 == key).count() >= 10,
+            "{links:?}"
+        );
+
+        for p in [
+            Pos2::new(1.0, 1.0),
+            Pos2::new(3.0, 11.0),
+            Pos2::new(799.0, 1.0),
+        ] {
+            h.click(p);
+        }
+        assert!(
+            !h.actions.iter().any(|a| matches!(a, TreeAction::OpenIn(_))),
+            "a click in the corner opened a folder"
+        );
     }
 
     #[test]

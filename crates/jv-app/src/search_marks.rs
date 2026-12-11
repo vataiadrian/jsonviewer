@@ -30,7 +30,7 @@ pub struct Hits<'a> {
 
 /// What the found lines depend on besides the hits: the search, the edits, the folds and the
 /// layout.
-pub(crate) type Key = (Option<Instant>, u64, u64, bool);
+pub(crate) type Key = (Option<Instant>, u64, usize, u64, bool);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Slot {
@@ -61,8 +61,9 @@ impl Track {
         (f64::from((self.height - TICK_H).max(0.0)) * t.min(1.0)) as f32
     }
 
+    /// The tick row of a line: ticks are `TICK_H` tall, so finer rows would not show.
     fn px(self, line: u64) -> i64 {
-        self.y(line).round() as i64
+        (self.y(line) / TICK_H).round() as i64
     }
 }
 
@@ -94,15 +95,19 @@ impl HitMarks {
             return true;
         }
         let t = Instant::now();
+        // The slowest lookup this frame: one more is not started if it would overrun the budget.
+        let mut slowest = Duration::ZERO;
         let mut find = |slots: &mut [Slot], i: usize| {
+            let t = Instant::now();
             if let (Some(s), Some(&off)) = (slots.get_mut(i), hits.all.get(i))
                 && *s == Slot::Unknown
             {
                 *s = line_of(off).map_or(Slot::Missing, Slot::Line);
             }
+            t.elapsed()
         };
         for i in [0, n - 1].into_iter().chain(hits.current) {
-            find(&mut self.slots, i);
+            slowest = slowest.max(find(&mut self.slots, i));
         }
         // Pairs of found hits with unknown ones between them on different pixel rows.
         let apart = |a: Slot, b: Slot| match (a, b) {
@@ -124,11 +129,11 @@ impl HitMarks {
             prev = Some((i, s));
         }
         while let Some((a, b)) = gaps.pop() {
-            if t.elapsed() > BUDGET {
+            if t.elapsed() + slowest > BUDGET {
                 return false;
             }
             let m = a + (b - a) / 2;
-            find(&mut self.slots, m);
+            slowest = slowest.max(find(&mut self.slots, m));
             let (Some(&sa), Some(&sm), Some(&sb)) =
                 (self.slots.get(a), self.slots.get(m), self.slots.get(b))
             else {
@@ -207,16 +212,16 @@ mod tests {
         }
     }
 
-    /// One pixel row per line: every hit on its own row is looked up.
+    /// One tick row per line: every hit on its own row is looked up.
     const TALL: Track = Track {
         total: 100,
-        height: 100.0 + TICK_H,
+        height: 100.0 * TICK_H + TICK_H,
     };
 
     #[test]
     fn lines_are_kept_extended_and_reset() {
         let s1 = Some(Instant::now());
-        let key = (s1, 1, 0, false);
+        let key = (s1, 1, 0, 0, false);
         let mut m = HitMarks::default();
         let mut calls = 0;
         assert!(m.update(hits(&[10, 20], s1), key, 0, TALL, |o| {
@@ -235,11 +240,11 @@ mod tests {
         assert_eq!(m.lines(), [Some(1), Some(2), Some(3), Some(4)]);
         // Another search (same first hit, as many hits): starts over.
         let s2 = Some(Instant::now() + Duration::from_secs(1));
-        let key2 = (s2, 1, 0, false);
+        let key2 = (s2, 1, 0, 0, false);
         assert!(m.update(hits(&[10, 25, 30, 41], s2), key2, 0, TALL, Some));
         assert_eq!(m.lines(), [Some(10), Some(25), Some(30), Some(41)]);
         // New folds: starts over.
-        assert!(m.update(hits(&[10, 25], s2), (s2, 1, 1, false), 0, TALL, |_| None));
+        assert!(m.update(hits(&[10, 25], s2), (s2, 1, 0, 1, false), 0, TALL, |_| None));
         assert_eq!(m.lines(), [None, None]);
         // Cleared hits.
         assert!(m.update(hits(&[], s2), key2, 0, TALL, |_| unreachable!()));
@@ -249,7 +254,7 @@ mod tests {
     #[test]
     fn hits_on_one_pixel_row_are_not_all_looked_up() {
         let s = Some(Instant::now());
-        let key = (s, 0, 0, false);
+        let key = (s, 0, 0, 0, false);
         // 10,000 hits: 9,000 within lines 0..9 (one pixel row), 1,000 spread over the rest.
         let all: Vec<u64> = (0..9_000u64)
             .map(|i| i / 1_000)
@@ -276,7 +281,7 @@ mod tests {
     #[test]
     fn missing_hits_are_tried_again_as_indexing_goes_on() {
         let s = Some(Instant::now());
-        let key = (s, 0, 0, false);
+        let key = (s, 0, 0, 0, false);
         let mut m = HitMarks::default();
         assert!(m.update(hits(&[5, 50], s), key, 10, TALL, |o| (o < 10).then_some(o)));
         assert_eq!(m.lines(), [Some(5), None]);
