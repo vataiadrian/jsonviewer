@@ -533,7 +533,7 @@ mod tests {
             };
             let t = Instant::now();
             let mut out = ctx.run_ui(input, |ui| {
-                d.show_text(ui, &pal, true, l);
+                d.show_text(ui, &pal, true, false, l);
             });
             let _ = ctx.tessellate(std::mem::take(&mut out.shapes), 1.0);
             out.textures_delta.clear();
