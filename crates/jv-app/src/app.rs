@@ -557,6 +557,17 @@ impl App {
             Ok(crate::save_ui::engine::Recovered::Discarded) => Some(
                 "An interrupted save was rolled back — the file is as it was before it".to_owned(),
             ),
+            // The file is half rewritten and only the spill can finish it: opening it would
+            // invite edits over a broken file.
+            Err(e @ crate::save_ui::engine::SaveError::Spill(_)) => {
+                self.error = Some(format!(
+                    "{}: {}",
+                    path.display(),
+                    crate::save_ui::describe_error(&e).unwrap_or_default()
+                ));
+                self.pending_snapshot = snap;
+                return false;
+            }
             Err(e) => Some(format!(
                 "An interrupted save could not be recovered: {}",
                 crate::save_ui::describe_error(&e).unwrap_or_default()
@@ -1538,9 +1549,12 @@ impl App {
                 self.perform(job.after);
             }
             Err(e) => {
-                // The sidecar replay restores the changes; the history before them goes.
-                self.save_history = None;
+                // The sidecar replay restores the changes; the history before them goes. It is
+                // dropped after the reopen: it holds the spill file, which the reopen's recovery
+                // of an interrupted rewrite may still need.
+                let history = self.save_history.take();
                 self.open_with(job.path.clone(), job.snap);
+                drop(history);
                 match crate::save_ui::describe_error(&e) {
                     None => self.flash("Save cancelled — the file on disk is unchanged"),
                     Some(m) => self.save_error = Some(m),

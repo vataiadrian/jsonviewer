@@ -10,11 +10,10 @@ fn bytes(map: &EditMap, base: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     for p in map.pieces.pieces() {
         let (a, b) = (p.start as usize, p.end() as usize);
-        let src = match p.buf {
-            Buf::Orig => base,
-            Buf::Add => map.add.as_slice(),
-        };
-        out.extend_from_slice(src.get(a..b).expect("piece in bounds"));
+        match p.buf {
+            Buf::Orig => out.extend_from_slice(base.get(a..b).expect("piece in bounds")),
+            buf => out.extend_from_slice(&map.buf_bytes(buf, p.start, p.end())),
+        }
     }
     out
 }
@@ -23,6 +22,8 @@ fn bytes(map: &EditMap, base: &[u8]) -> Vec<u8> {
 enum Act {
     /// (position fraction, remove, text, typing run id or None)
     Splice(u16, u8, Vec<u8>, Option<u8>),
+    /// The same through the spill file (as Format Document inserts its output).
+    Spill(u16, u8, Vec<u8>),
     Undo,
     Redo,
     Save,
@@ -35,6 +36,8 @@ fn act() -> impl Strategy<Value = Act> {
     prop_oneof![
         6 => (any::<u16>(), 0u8..4, proptest::collection::vec(b'a'..b'e', 0..3), proptest::option::of(0u8..2))
             .prop_map(|(p, r, t, g)| Act::Splice(p, r, t, g)),
+        2 => (any::<u16>(), 0u8..4, proptest::collection::vec(b'a'..b'e', 0..5))
+            .prop_map(|(p, r, t)| Act::Spill(p, r, t)),
         2 => Just(Act::Undo),
         1 => Just(Act::Redo),
         1 => Just(Act::Save),
@@ -109,6 +112,30 @@ fn run(base: &[u8], acts: &[Act]) {
                     (ch.at, ch.removed, ch.inserted),
                     (at as u64, rem as u64, text.len() as u64)
                 );
+            }
+            Act::Spill(frac, rem, text) => {
+                let at = (u64::from(*frac) * cur.len() as u64 / 65536) as usize;
+                let rem = usize::from(*rem).min(cur.len() - at);
+                if map.spill.is_none() {
+                    let path = std::env::temp_dir().join(format!(
+                        "jv-spill-test-{}-{}.bin",
+                        std::process::id(),
+                        STASH_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    ));
+                    map.attach_spill(&path).unwrap();
+                    stashes.push(path);
+                }
+                let mut w = map.spill_appender().unwrap();
+                w.write(text).unwrap();
+                let span = w.finish();
+                let before = cur.clone();
+                let ch = map.splice_spill(at as u64, rem as u64, &span).unwrap();
+                cur.splice(at..at + rem, text.iter().copied());
+                assert!(!ch.merged);
+                if rem > 0 || !text.is_empty() {
+                    undo.push(before);
+                    redo.clear();
+                }
             }
             Act::Undo => {
                 let t = map.undo().is_some();

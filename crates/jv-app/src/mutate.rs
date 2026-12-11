@@ -149,6 +149,7 @@ pub fn job(
             format: SinkFormat::Edits(spec),
         }),
         index: index.map(Path::to_owned),
+        spill: src.spill_path().map(Path::to_owned),
         pieces,
         add,
     }

@@ -18,6 +18,8 @@ struct Doc {
     base: Vec<u8>,
     t: PieceTable,
     add: Vec<u8>,
+    /// The spill file (Format Document's output); empty: none.
+    spill: Vec<u8>,
 }
 
 #[derive(Clone, Debug)]
@@ -31,6 +33,8 @@ enum Edit {
     /// Copy the logical range `[from, from + n)` to `at` (old-file pieces appear twice / out
     /// of order).
     Copy(u64, u64, u64),
+    /// Replace `n` bytes at `at` with `m` bytes from the spill file.
+    Spill(u64, u64, u64),
 }
 
 fn edit_strategy(max: u64) -> impl Strategy<Value = Edit> {
@@ -39,6 +43,7 @@ fn edit_strategy(max: u64) -> impl Strategy<Value = Edit> {
         3 => (0u64..1000, 1..max).prop_map(|(a, n)| Edit::Delete(a, n)),
         3 => (0u64..1000, 1..max, 1..max).prop_map(|(a, n, m)| Edit::Replace(a, n, m)),
         1 => (0u64..1000, 0u64..1000, 1..max).prop_map(|(a, f, n)| Edit::Copy(a, f, n)),
+        1 => (0u64..1000, 0..max, 1..2 * max).prop_map(|(a, n, m)| Edit::Spill(a, n, m)),
     ]
 }
 
@@ -49,7 +54,32 @@ impl Doc {
             base,
             t,
             add: Vec::new(),
+            spill: Vec::new(),
         }
+    }
+
+    fn spill_bytes(&mut self, n: u64) -> Piece {
+        // Some unused bytes first: spans do not start at 0.
+        self.spill.extend_from_slice(b"~~~");
+        let start = self.spill.len() as u64;
+        for i in 0..n {
+            self.spill.push(b'A' + ((start + i) % 26) as u8);
+        }
+        Piece {
+            buf: Buf::Spill,
+            start,
+            len: n,
+        }
+    }
+
+    /// A simulated disk holding the base file and the spill file. The spill's bytes are not
+    /// synced yet (the save has to).
+    fn sim(&self) -> Sim {
+        let d = Sim::with(&[(doc_path(), &self.base)]);
+        if !self.spill.is_empty() {
+            d.add_unsynced(&spill_path(doc_path()), &self.spill);
+        }
+        d
     }
 
     fn new_bytes(&mut self, n: u64) -> Piece {
@@ -77,6 +107,10 @@ impl Doc {
             }
             Edit::Replace(a, n, m) => {
                 let p = self.new_bytes(m);
+                self.t.splice(at(a), n, &[p]);
+            }
+            Edit::Spill(a, n, m) => {
+                let p = self.spill_bytes(m);
                 self.t.splice(at(a), n, &[p]);
             }
             Edit::Copy(a, f, n) => {
@@ -107,6 +141,7 @@ impl Doc {
             match p.buf {
                 Buf::Orig => out.extend_from_slice(&self.base[s..e]),
                 Buf::Add => out.extend_from_slice(&self.add[s..e]),
+                Buf::Spill => out.extend_from_slice(&self.spill[s..e]),
             }
         }
         out
@@ -119,6 +154,7 @@ impl Doc {
             pieces: self.t.pieces().to_vec(),
             add: Arc::from(self.add.as_slice()),
             preserve: Vec::new(),
+            spill: (!self.spill.is_empty()).then(|| spill_path(path)),
         }
     }
 }
@@ -158,12 +194,14 @@ fn run_sim(d: &Sim, input: &SaveInput, plan: &SavePlan) -> Result<SaveOutcome, S
     execute_on(d, input, plan, &|_| {}, &AtomicBool::new(false), &|| {})
 }
 
-/// Only the document is left (journal, scratch and stash files gone).
+/// Only the document is left (journal, scratch and stash files gone; the spill file is not the
+/// engine's to delete).
 fn only_doc(d: &Sim) {
     let files: Vec<_> = d
         .files()
         .into_iter()
         .filter(|p| !p.to_string_lossy().contains("jsonviewer-undo"))
+        .filter(|p| *p != spill_path(doc_path()))
         .collect();
     assert_eq!(files, vec![doc_path().to_path_buf()], "leftover files");
 }
@@ -195,7 +233,7 @@ proptest! {
         let input = doc.input(doc_path());
         for r in ROUTES {
             let Some(r) = route_for(&input, r) else { continue };
-            let d = Sim::with(&[(doc_path(), &doc.base)]);
+            let d = doc.sim();
             let out = run_sim(&d, &input, &forced(&input, r, chunk)).unwrap();
             prop_assert_eq!(out.new_len, want.len() as u64);
             prop_assert_eq!(d.read(doc_path()).unwrap(), want.clone(), "route {:?}", r);
@@ -212,12 +250,12 @@ fn crash_everywhere(doc: &Doc, route: SaveRoute, chunk: u64, seeds: u64) {
     let input = doc.input(doc_path());
     let plan = forced(&input, route, chunk);
     let total = {
-        let d = Sim::with(&[(doc_path(), &doc.base)]);
+        let d = doc.sim();
         run_sim(&d, &input, &plan).unwrap();
         d.ops()
     };
     for k in 0..total {
-        let d = Sim::with(&[(doc_path(), &doc.base)]);
+        let d = doc.sim();
         d.fail_at(k);
         assert!(run_sim(&d, &input, &plan).is_err(), "no crash at op {k}");
         let crashes =
@@ -284,6 +322,147 @@ fn crash_anywhere_same_length() {
     crash_everywhere(&doc, SaveRoute::InPlace, 32, 8);
 }
 
+/// Format Document's shape: most of the file replaced by spilled bytes, plus a typed edit.
+fn spill_doc(seed: u64) -> Doc {
+    let mut doc = Doc::new(base_bytes(500, seed));
+    doc.apply(&Edit::Spill(50, 400, 700));
+    doc.apply(&Edit::Insert(20, 9));
+    doc.apply(&Edit::Spill(900, 5, 30));
+    doc
+}
+
+#[test]
+fn crash_anywhere_with_spilled_pieces() {
+    for seed in 1..3 {
+        let doc = spill_doc(seed);
+        for r in ROUTES {
+            crash_everywhere(&doc, r, 96, 4);
+        }
+    }
+}
+
+/// The journal references the spill instead of copying it.
+#[test]
+fn the_journal_does_not_copy_spilled_bytes() {
+    let mut doc = Doc::new(base_bytes(30_000, 7));
+    doc.apply(&Edit::Spill(50, 20_000, 25_000));
+    doc.apply(&Edit::Insert(20, 9));
+    let input = doc.input(doc_path());
+    let chunk = 4096;
+    let plan = forced(&input, SaveRoute::TailRewrite { from: 0 }, chunk);
+    let d = doc.sim();
+    let biggest = std::sync::Mutex::new(0u64);
+    let jp = journal_path(doc_path());
+    execute_on(
+        &d,
+        &input,
+        &plan,
+        &|_| {
+            if let Some(j) = d.read(&jp) {
+                let mut b = biggest.lock().unwrap();
+                *b = (*b).max(j.len() as u64);
+            }
+        },
+        &AtomicBool::new(false),
+        &|| {},
+    )
+    .unwrap();
+    let spilled: u64 = input
+        .pieces
+        .iter()
+        .filter(|p| p.buf == Buf::Spill)
+        .map(|p| p.len)
+        .sum();
+    let added: u64 = input
+        .pieces
+        .iter()
+        .filter(|p| p.buf == Buf::Add)
+        .map(|p| p.len)
+        .sum();
+    assert!(spilled == 25_000 && added == 9);
+    let biggest = biggest.into_inner().unwrap();
+    assert!(biggest > 0, "the journal was seen");
+    let (seq, steps) = sequence(&layout(&input), chunk);
+    let staged = steps.iter().any(|s| s.stage);
+    let without_spill = journal::size_estimate(seq.len(), steps.len(), added, staged, chunk);
+    assert!(
+        biggest <= without_spill,
+        "journal {biggest} > {without_spill} bytes"
+    );
+    assert_eq!(d.read(doc_path()).unwrap(), doc.bytes());
+}
+
+/// An interrupted in-place save whose spill is gone or changed is not finished with wrong bytes:
+/// recovery refuses and leaves the journal; once the spill is back, it finishes.
+#[test]
+fn recovery_refuses_a_missing_or_changed_spill() {
+    let doc = spill_doc(3);
+    let want = doc.bytes();
+    let input = doc.input(doc_path());
+    let plan = forced(&input, SaveRoute::TailRewrite { from: 0 }, 96);
+    let total = {
+        let d = doc.sim();
+        run_sim(&d, &input, &plan).unwrap();
+        d.ops()
+    };
+    let sp = spill_path(doc_path());
+    let mut refused = 0;
+    for k in 0..total {
+        let d = doc.sim();
+        d.fail_at(k);
+        let _ = run_sim(&d, &input, &plan);
+        let after = d.after(Crash::Kill);
+        // Only between BEGIN and DONE does recovery still read the spill.
+        let jp = journal_path(doc_path());
+        let mid_save = after.read(&jp).is_some_and(|_| {
+            let h = after.open(&jp, disk::Mode::Read).unwrap();
+            journal::load(&after, &jp, &h)
+                .unwrap()
+                .is_some_and(|l| l.has(journal::Rec::Begin) && !l.has(journal::Rec::Done))
+        });
+        if !mid_save {
+            continue;
+        }
+        let mut changed = doc.spill.clone();
+        let last = changed.len() - 1;
+        changed[last] ^= 1;
+        for spill in [None, Some(changed)] {
+            let t = after.after(Crash::Kill);
+            match &spill {
+                None => t.remove(&sp).unwrap(),
+                Some(b) => {
+                    let h = t.open(&sp, disk::Mode::Update).unwrap();
+                    t.write_at(&h, b, 0).unwrap();
+                }
+            }
+            let e = recover_on(&t, doc_path()).unwrap_err();
+            assert!(matches!(e, SaveError::Spill(_)), "op {k}: {e}");
+            assert!(t.read(&journal_path(doc_path())).is_some(), "journal kept");
+            refused += 1;
+            // The spill comes back: the save finishes.
+            let h = t.open(&sp, disk::Mode::Create).unwrap();
+            t.write_at(&h, &doc.spill, 0).unwrap();
+            assert_eq!(
+                recover_on(&t, doc_path()).unwrap(),
+                Recovered::RolledForward
+            );
+            assert_eq!(t.read(doc_path()).unwrap(), want, "op {k}");
+        }
+    }
+    assert!(refused > 0, "no crash point after the file was touched");
+}
+
+/// The in-place routes need the spill at its standard place (recovery looks there); elsewhere
+/// the plan takes a copy route.
+#[test]
+fn a_spill_elsewhere_takes_a_copy_route() {
+    let doc = spill_doc(5);
+    let mut input = doc.input(doc_path());
+    input.spill = Some(PathBuf::from("/elsewhere/doc.json.jvspill"));
+    let p = plan_with(&input, false, u64::MAX, None, 64).unwrap();
+    assert_eq!(p.route, SaveRoute::FullCopy);
+}
+
 #[test]
 fn crash_anywhere_copy_routes() {
     let mut doc = sample_doc(11);
@@ -316,11 +495,11 @@ proptest! {
             let Some(r) = route_for(&input, r) else { continue };
             let plan = forced(&input, r, chunk);
             let total = {
-                let d = Sim::with(&[(doc_path(), &doc.base)]);
+                let d = doc.sim();
                 run_sim(&d, &input, &plan).unwrap();
                 d.ops()
             };
-            let d = Sim::with(&[(doc_path(), &doc.base)]);
+            let d = doc.sim();
             d.fail_at(frac * total / 1000);
             let _ = run_sim(&d, &input, &plan);
             for c in [Crash::Kill, Crash::PowerLoss(pseed)] {
@@ -345,12 +524,12 @@ fn crash_during_recovery() {
     let input = doc.input(doc_path());
     let plan = forced(&input, SaveRoute::TailRewrite { from: 0 }, 48);
     let total = {
-        let d = Sim::with(&[(doc_path(), &doc.base)]);
+        let d = doc.sim();
         run_sim(&d, &input, &plan).unwrap();
         d.ops()
     };
     for k in (0..total).step_by(3) {
-        let d = Sim::with(&[(doc_path(), &doc.base)]);
+        let d = doc.sim();
         d.fail_at(k);
         let _ = run_sim(&d, &input, &plan);
         let mid = d.after(Crash::PowerLoss(k));
@@ -379,7 +558,7 @@ fn cancel_before_the_file_is_touched() {
     let doc = sample_doc(3);
     let input = doc.input(doc_path());
     for r in ROUTES {
-        let d = Sim::with(&[(doc_path(), &doc.base)]);
+        let d = doc.sim();
         let cancel = AtomicBool::new(true);
         let e =
             execute_on(&d, &input, &forced(&input, r, 64), &|_| {}, &cancel, &|| {}).unwrap_err();
@@ -393,7 +572,7 @@ fn cancel_before_the_file_is_touched() {
 fn progress_reports_cancellable_then_not() {
     let doc = sample_doc(4);
     let input = doc.input(doc_path());
-    let d = Sim::with(&[(doc_path(), &doc.base)]);
+    let d = doc.sim();
     let seen = std::sync::Mutex::new(Vec::new());
     let plan = forced(&input, SaveRoute::TailRewrite { from: 0 }, 64);
     execute_on(
@@ -423,7 +602,7 @@ fn release_comes_once_before_the_file_is_touched() {
     let doc = sample_doc(8);
     let input = doc.input(doc_path());
     for r in ROUTES {
-        let d = Sim::with(&[(doc_path(), &doc.base)]);
+        let d = doc.sim();
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let cancellable_then = std::sync::Mutex::new(Vec::new());
         let release = || {
@@ -448,7 +627,7 @@ fn release_comes_once_before_the_file_is_touched() {
         assert_eq!(d.read(doc_path()).unwrap(), doc.bytes());
     }
     // Cancelled before: never called.
-    let d = Sim::with(&[(doc_path(), &doc.base)]);
+    let d = doc.sim();
     let calls = std::sync::atomic::AtomicUsize::new(0);
     let _ = execute_on(
         &d,
@@ -487,7 +666,7 @@ fn undo_stash_keeps_the_preserved_old_bytes() {
     let mut input = doc.input(doc_path());
     input.preserve = vec![(10, 20), (25, 10), (400, 50)];
     for r in ROUTES {
-        let d = Sim::with(&[(doc_path(), &doc.base)]);
+        let d = doc.sim();
         let out = run_sim(&d, &input, &forced(&input, r, 64)).unwrap();
         let s = out.undo_stash.unwrap();
         assert_eq!(
@@ -518,7 +697,7 @@ fn undo_over_the_limit_is_dropped_with_a_warning() {
     input.preserve = vec![(0, UNDO_LIMIT + 1)];
     let p = plan_with(&input, false, u64::MAX, None, CHUNK).unwrap();
     assert!(p.undo_dropped);
-    let d = Sim::with(&[(doc_path(), &doc.base)]);
+    let d = doc.sim();
     let out = run_sim(&d, &input, &p).unwrap();
     assert!(out.undo_stash.is_none());
 }
@@ -834,6 +1013,7 @@ fn big_file_every_route() {
         pieces: t.pieces().to_vec(),
         add: Arc::from(add.as_slice()),
         preserve: vec![(size - (50 << 20), 5 << 20)],
+        spill: None,
     };
     for r in ROUTES {
         write_base();
@@ -871,6 +1051,7 @@ fn verify_big(path: &Path, t: &PieceTable, add: &[u8]) {
                 Buf::Orig => base_at(p.start + k, &mut want[..n]),
                 Buf::Add => want[..n]
                     .copy_from_slice(&add[(p.start + k) as usize..(p.start + k) as usize + n]),
+                Buf::Spill => unreachable!("the big test has no spill"),
             }
             f.read_exact(&mut got[..n]).unwrap();
             assert!(got[..n] == want[..n], "mismatch in piece {p:?} at +{k}");

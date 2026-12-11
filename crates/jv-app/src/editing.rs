@@ -45,6 +45,7 @@ pub fn save_input(d: &OpenDoc) -> crate::save_ui::engine::SaveInput {
         pieces,
         add: add.into(),
         preserve: d.src.map.preserve_ranges(),
+        spill: d.src.spill_path().map(std::path::Path::to_path_buf),
     }
 }
 
@@ -57,6 +58,9 @@ pub fn rebase_after_save(
 ) -> bool {
     use jv_core::edit::map::{Rebased, SavedStash};
     d.src.map = history;
+    // The save removed the sidecar: nothing on disk refers to the spill file any more, it goes
+    // with the history (a new edit's sidecar keeps it again).
+    d.src.map.keep_spill(false);
     let stash = out.undo_stash.as_ref().map(|s| SavedStash {
         path: s.path.clone(),
         ranges: s.ranges.iter().map(|r| (r.old, r.len, r.at)).collect(),
@@ -134,6 +138,10 @@ pub struct EditState {
     /// The user chose to load a sidecar whose base file differs in its mtime only and cannot be
     /// verified further ([`SidecarConflict::unverified`]). Consumed by the next load.
     trust_date: bool,
+    /// The base file's content CRC, computed on another thread when a session starts (reading
+    /// up to [`sidecar::CONTENT_HASH_MAX`] bytes would stall the first keystroke); written into
+    /// the header when it arrives.
+    content_crc: Option<std::sync::mpsc::Receiver<Option<u32>>>,
 }
 
 /// Summary of an in-place commit (E2).
@@ -206,6 +214,8 @@ impl Lock for GuardLock<'_> {
 
 impl Drop for EditState {
     fn drop(&mut self) {
+        // The content CRC lets a later open accept the file after a mere touch: wait for it.
+        self.take_content_crc(true);
         // On close the journal must be durable (also against power loss).
         if let Some(w) = &self.writer {
             let _ = w.sync();
@@ -215,6 +225,34 @@ impl Drop for EditState {
 
 #[cfg_attr(not(test), allow(dead_code))]
 impl EditState {
+    /// The content CRC computed for a new session ([`OpenDoc::open_session`]), once it is
+    /// ready (`wait`: block until it is): into the sidecar header.
+    fn take_content_crc(&mut self, wait: bool) {
+        let Some(rx) = &self.content_crc else {
+            return;
+        };
+        let crc = if wait {
+            rx.recv().ok().flatten()
+        } else {
+            match rx.try_recv() {
+                Ok(c) => c,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+            }
+        };
+        self.content_crc = None;
+        let (Some(crc), Some(w), Some(h)) = (crc, &mut self.writer, &mut self.header) else {
+            return;
+        };
+        let mut next = h.clone();
+        next.content = Some(crc);
+        next.seq += 1;
+        // Without it only the exact fingerprint matches a later open; not worth an error.
+        if w.update_header(&next).is_ok() {
+            *h = next;
+        }
+    }
+
     pub fn active(&self) -> bool {
         self.writer.is_some()
     }
@@ -409,6 +447,9 @@ impl OpenDoc {
                     }
                 }
                 self.edit.header = Some(header);
+                // Logging must never wait for the disk on the UI thread.
+                let _ = w.background();
+                self.src.map.keep_spill(true);
                 self.edit.writer = Some(w);
             }
             Err(e) => {
@@ -444,9 +485,7 @@ impl OpenDoc {
             flags: 0,
             format: self.cfg.format,
             base: fp,
-            content: File::open(&self.path)
-                .ok()
-                .and_then(|f| sidecar::content_crc(&f)),
+            content: None,
             records: None,
         };
         let w = sidecar::create_for(&self.path, &header).map_err(|e| {
@@ -458,9 +497,25 @@ impl OpenDoc {
                 format!("the sidecar cannot be created: {e}")
             }
         })?;
+        let mut w = w;
+        // Logging must never wait for the disk on the UI thread.
+        let _ = w.background();
+        // The sidecar may refer to the spill file: it survives a close now.
+        self.src.map.keep_spill(true);
         self.edit.writer = Some(w);
         self.edit.session = Some(session);
         self.edit.header = Some(header);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = self.path.clone();
+        let spawned = std::thread::Builder::new()
+            .name("jv-content-crc".into())
+            .spawn(move || {
+                let crc = File::open(&path)
+                    .ok()
+                    .and_then(|f| sidecar::content_crc(&f));
+                let _ = tx.send(crc);
+            });
+        self.edit.content_crc = spawned.is_ok().then_some(rx);
         self.acquire_guard();
         Ok(())
     }
@@ -470,8 +525,11 @@ impl OpenDoc {
         if let Some(w) = self.edit.writer.take() {
             let _ = w.delete();
         }
+        // No sidecar refers to it: it goes with the history.
+        self.src.map.keep_spill(false);
         self.edit.session = None;
         self.edit.header = None;
+        self.edit.content_crc = None;
         self.edit.guard = None;
         self.edit.guard_error = None;
     }
@@ -503,6 +561,7 @@ impl OpenDoc {
     /// After every edit: apply its row splices (in order), drop the offset-dependent caches,
     /// refresh the root child count.
     fn after_edit(&mut self, rows: &[RowSplice]) {
+        self.edit.take_content_crc(false);
         for r in rows {
             self.apply_rows(r);
         }
@@ -566,6 +625,52 @@ impl OpenDoc {
         if self.src.map.pending() == 0 {
             // Typed and erased again: nothing left to keep.
             self.close_session();
+        }
+        self.after_edit(&[]);
+        Ok(ch)
+    }
+
+    /// An appender for big generated text (Format Document on a multi-GB file): the bytes go
+    /// to `<file>.jvspill` beside the document, on any thread; then [`Self::commit_spill`].
+    // Format Document (its own thread) is the caller; the tests drive it meanwhile.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn spill_appender(&mut self) -> Result<jv_core::edit::map::SpillAppender, String> {
+        if let Some(b) = self.edit_blocker() {
+            return Err(b.into());
+        }
+        let mut p = self.path.as_os_str().to_owned();
+        p.push(".jvspill");
+        self.src
+            .map
+            .attach_spill(std::path::Path::new(&p))
+            .and_then(|()| self.src.map.spill_appender())
+            .map_err(|e| format!("the spill file cannot be written: {e}"))
+    }
+
+    /// Replaces logical `[at, at + remove)` with the spilled bytes `span` (one undo step) and
+    /// journals a reference to them.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn commit_spill(
+        &mut self,
+        at: u64,
+        remove: u64,
+        span: &jv_core::edit::map::SpillSpan,
+    ) -> Result<TextChange, String> {
+        if let Some(b) = self.edit_blocker() {
+            return Err(b.into());
+        }
+        self.open_session()?;
+        let ch = self
+            .src
+            .map
+            .splice_spill(at, remove, span)
+            .map_err(|e| e.to_string())?;
+        let path = self.src.spill_path().map(std::path::Path::to_path_buf);
+        if let (Some(w), Some(p)) = (self.edit.writer.as_mut(), path)
+            && let Err(e) = w.log_spill(&p, at, remove, span)
+        {
+            self.after_edit(&[]);
+            return Err(format!("the sidecar cannot be written: {e}"));
         }
         self.after_edit(&[]);
         Ok(ch)
@@ -736,6 +841,9 @@ impl OpenDoc {
     /// Ctrl+S: makes the sidecar durable (`FlushFileBuffers`).
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn flush_sidecar(&self) -> Result<bool, String> {
+        if let Some(s) = &self.src.map.spill {
+            s.sync().map_err(|e| e.to_string())?;
+        }
         match &self.edit.writer {
             Some(w) => w.sync().map(|()| true).map_err(|e| e.to_string()),
             None => Ok(false),
@@ -837,7 +945,10 @@ impl OpenDoc {
             .edit
             .writer
             .as_ref()
-            .and_then(|w| sidecar::read(w.path()).ok().flatten())
+            .and_then(|w| {
+                w.settle().ok()?;
+                sidecar::read(w.path()).ok().flatten()
+            })
             .map(|l| l.header);
         if !rep.pending_left {
             self.edit.session = None;
@@ -1358,7 +1469,11 @@ mod tests {
         let rows = d.visible(998, 5);
         assert_eq!(rows.last().map(|r| r.path.clone()), Some(vec![999]));
         assert_eq!(text_at(&d, &[999]), "{  \"n\": \"vég\" }");
-        // Export (CLI path): exactly the logical content.
+        // Export (CLI path, reading the sidecar from disk): exactly the logical content. The
+        // journal is written on its own thread: wait for it, as another process would.
+        if let Some(w) = &d.edit.writer {
+            w.settle().unwrap();
+        }
         let out = dir().join("rows.out.ndjson");
         let n = export_cli(&p, out.as_os_str()).unwrap();
         let got = std::fs::read_to_string(&out).unwrap();
@@ -1471,6 +1586,38 @@ mod e2_tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         d
+    }
+
+    /// Format Document's path: the output goes to the spill file, the edit references it; the
+    /// sidecar brings it back after a close, Ctrl+Z restores the original, and the spill file
+    /// goes away with the last edit.
+    #[test]
+    fn a_spilled_edit_survives_a_close() {
+        let p = dir().join("spill-close.json");
+        let original = b"[1,2,3]";
+        std::fs::write(&p, original).unwrap();
+        let spill = PathBuf::from(format!("{}.jvspill", p.display()));
+        let pretty = b"[
+  1,
+  2,
+  3
+]";
+        let mut d = open(&p, Mode::Pread);
+        let mut a = d.spill_appender().unwrap();
+        a.write(pretty).unwrap();
+        let span = a.finish();
+        d.commit_spill(0, original.len() as u64, &span).unwrap();
+        assert_eq!(d.src.read_range(0, d.src.len()).as_ref(), pretty);
+        drop(d);
+        assert!(spill.exists(), "the sidecar refers to it");
+        let mut d = open(&p, Mode::Pread);
+        assert_eq!(d.src.read_range(0, d.src.len()).as_ref(), pretty);
+        assert!(d.undo_edit().is_some());
+        assert_eq!(d.src.read_range(0, d.src.len()).as_ref(), original);
+        drop(d);
+        assert!(!spill.exists(), "nothing refers to it any more");
+        assert_eq!(std::fs::read(&p).unwrap(), original);
+        let _ = std::fs::remove_file(&p);
     }
 
     fn users(n: usize) -> String {
@@ -1818,6 +1965,9 @@ mod e2_tests {
         );
         assert_eq!(text_at(&d, &[0, 1, 47]), "{\"id\": -1}");
         assert_eq!(d.src.map.applied().len(), 1);
+        if let Some(w) = &d.edit.writer {
+            w.settle().unwrap();
+        }
         let loaded = sidecar::read(&side).unwrap().unwrap();
         assert_eq!(loaded.version, 3);
         drop(d);

@@ -10,6 +10,8 @@ pub enum Anchor {
     Orig(u64),
     /// Offset in the add buffer.
     Add(u64),
+    /// Offset in the spill file.
+    Spill(u64),
     /// End of the logical document (always live).
     End,
 }
@@ -18,6 +20,9 @@ pub enum Anchor {
 pub enum Buf {
     Orig,
     Add,
+    /// Bytes in the map's spill file (a big generated insert, e.g. Format Document on a
+    /// multi-GB file): `start` is the offset in that file.
+    Spill,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -40,6 +45,7 @@ impl Piece {
         match self.buf {
             Buf::Orig => Anchor::Orig(self.start + off),
             Buf::Add => Anchor::Add(self.start + off),
+            Buf::Spill => Anchor::Spill(self.start + off),
         }
     }
 }
@@ -94,6 +100,8 @@ pub struct PieceTable {
     orig_ix: Vec<u32>,
     /// Indices of the Add pieces, sorted by add offset.
     add_ix: Vec<u32>,
+    /// Indices of the Spill pieces, sorted by spill offset.
+    spill_ix: Vec<u32>,
     base_len: u64,
 }
 
@@ -108,6 +116,7 @@ impl PieceTable {
             lstart: Vec::new(),
             orig_ix: Vec::new(),
             add_ix: Vec::new(),
+            spill_ix: Vec::new(),
             base_len,
         };
         t.rebuild();
@@ -132,6 +141,7 @@ impl PieceTable {
         };
         self.orig_ix = idx(Buf::Orig);
         self.add_ix = idx(Buf::Add);
+        self.spill_ix = idx(Buf::Spill);
     }
 
     pub fn len(&self) -> u64 {
@@ -153,6 +163,7 @@ impl PieceTable {
             lstart: Vec::new(),
             orig_ix: Vec::new(),
             add_ix: Vec::new(),
+            spill_ix: Vec::new(),
             base_len,
         };
         t.rebuild();
@@ -210,6 +221,7 @@ impl PieceTable {
             Anchor::End => return Some(self.len()),
             Anchor::Orig(o) => (&self.orig_ix, o),
             Anchor::Add(o) => (&self.add_ix, o),
+            Anchor::Spill(o) => (&self.spill_ix, o),
         };
         let i = self.find(ix, o)?;
         let p = self.pieces.get(i)?;
