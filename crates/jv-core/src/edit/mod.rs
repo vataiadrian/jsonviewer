@@ -17,8 +17,8 @@ pub mod validate;
 pub mod view;
 
 pub use map::{
-    EditError, EditMap, Facts, Group, RowSplice, Snapshot, SpanRange, Splice, Step, Structure,
-    TextChange, Txn, Written,
+    EditError, EditMap, Facts, Group, Rebased, RowSplice, SavedStash, Snapshot, SpanRange, Splice,
+    Step, Structure, TextChange, Txn, Written,
 };
 pub use patch::{ContainerId, FROZEN_BIT, OVERLAY_BIT, OverlayContainer, StructPatch};
 pub use pieces::{Anchor, Buf, Piece, PieceTable};
