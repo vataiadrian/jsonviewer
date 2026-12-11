@@ -1861,7 +1861,11 @@ fn paint_minimap(
         generation: st.fold_gen,
         full_of: &full_of,
     };
-    let (doc, l, version) = (cx.doc, cx.l, cx.key.0);
+    // What the lines say changes with the edits only: the document's own version also moves
+    // with every indexing step, and keying on it cleared the minimap every frame of a load.
+    let map = &cx.doc.src.map;
+    let version = map.version.wrapping_shl(24) ^ map.add.len() as u64;
+    let (doc, l) = (cx.doc, cx.l);
     if let Some(h) = hovered {
         let cursor = st.cursor.line;
         mm.paint(
