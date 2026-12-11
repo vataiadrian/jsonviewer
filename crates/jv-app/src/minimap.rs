@@ -137,9 +137,26 @@ struct Window {
     ended: bool,
     /// Lines asked for last time.
     want: usize,
+    /// The document was being indexed last frame.
+    indexing: bool,
 }
 
 impl Window {
+    /// A new document, folds or layout start over; while indexing, the window may grow now
+    /// and then. More of the file indexed does not clear the lines already drawn (a line's
+    /// text does not change as indexing goes on): clearing them made the minimap blink.
+    fn sync(&mut self, key: Key, indexing: bool) {
+        if self.key != Some(key) {
+            self.reset(key);
+        } else if (indexing && self.since.is_none_or(|s| s.elapsed() > INDEXING_REFRESH))
+            || (self.indexing && !indexing)
+        {
+            self.since = Some(Instant::now());
+            self.ended = false;
+        }
+        self.indexing = indexing;
+    }
+
     fn reset(&mut self, key: Key) {
         self.key = Some(key);
         self.since = Some(Instant::now());
@@ -358,11 +375,7 @@ impl Minimap {
         let Some(rect) = self.rect else { return };
         let key = (version, folds.generation, l);
         let w = &mut self.window;
-        if w.key != Some(key)
-            || (indexing && w.since.is_none_or(|s| s.elapsed() > INDEXING_REFRESH))
-        {
-            w.reset(key);
-        }
+        w.sync(key, indexing);
         let g = geometry(rect.height(), top, view_rows, total);
         let n = usize::try_from(total.min(g.rows)).unwrap_or(0);
         if !w.fill(doc, folds, l, g.first, n) {
@@ -642,6 +655,25 @@ mod tests {
         assert!((g.slider_y - 80.0).abs() <= ROW_H, "{g:?}");
         // Dragging the slider over its travel scrolls over the whole document.
         assert!((g.lines_per_pt * 160.0 - end as f64).abs() < 1.0);
+    }
+
+    #[test]
+    fn indexing_progress_keeps_the_drawn_lines() {
+        let key = (1, 0, Layout { inline: true });
+        let mut w = Window::default();
+        w.sync(key, true);
+        w.lines.extend([MiniLine::default(), MiniLine::default()]);
+        w.ended = true;
+        // A refresh while indexing (and the end of indexing) only lets the window grow.
+        w.since = Instant::now().checked_sub(INDEXING_REFRESH * 2);
+        w.sync(key, true);
+        assert_eq!((w.lines.len(), w.ended), (2, false));
+        w.ended = true;
+        w.sync(key, false);
+        assert_eq!((w.lines.len(), w.ended), (2, false));
+        // Another document version, folds or layout start over.
+        w.sync((2, 0, Layout { inline: true }), false);
+        assert!(w.lines.is_empty());
     }
 
     #[test]
