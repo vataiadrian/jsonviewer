@@ -1125,3 +1125,276 @@ fn one_limit_for_every_copy_a_12_mib_node_copies_a_17_mib_selection_does_not() {
         "{msg}"
     );
 }
+
+/// Opens the jq panel on `f`, types `filter` and runs it (the worker is the app built next to
+/// the test binary), then waits for the run to end.
+fn jq_run(h: &mut Harness<'_, App>, filter: &str) {
+    if !h.state().query.open {
+        h.key_press_modifiers(Modifiers::COMMAND, Key::J);
+        h.run_steps(3);
+    }
+    h.state_mut().query.text.clear();
+    // The field takes the keys once it has the focus again (the panel gives it after a run).
+    h.state_mut().query.focus = true;
+    h.run_steps(2);
+    h.get_by_label("jq filter").type_text(filter);
+    h.run_steps(2);
+    assert_eq!(h.state().query.text, filter);
+    h.query_all_by(|n| n.label().is_some_and(|l| l == "Run"))
+        .last()
+        .unwrap_or_else(|| panic!("no Run button\n{}", dump(h)))
+        .click();
+    h.run_steps(2);
+    settle(h, "the jq run ends", |a| a.query.outcome.is_some());
+}
+
+fn jq_outputs(a: &App) -> Vec<&str> {
+    a.query.outputs.iter().map(|r| r.text.as_str()).collect()
+}
+
+#[test]
+fn a_jq_run_lists_its_outputs_and_a_click_on_one_selects_its_node() {
+    let f = fixture(
+        "jqrun.json",
+        r#"[{"status":"error","id":1},{"status":"ok","id":2},{"status":"ok","id":3}]"#,
+    );
+    let mut h = harness(Some(f));
+    settle(&mut h, "index finished", indexed);
+    jq_run(&mut h, r#".[] | select(.status == "ok") | .id"#);
+    assert!(
+        matches!(
+            h.state().query.outcome,
+            Some(jv_core::jq::client::Outcome::Done { .. })
+        ),
+        "{:?}\n{}",
+        h.state().query.outcome,
+        dump(&h)
+    );
+    assert_eq!(jq_outputs(h.state()), ["2", "3"]);
+    assert_eq!(h.state().query.total, 2);
+    assert!(shows(&h, "    2  3"), "the second output row\n{}", dump(&h));
+
+    h.get_by_label("    1  2").click();
+    h.run_steps(3);
+    assert_eq!(h.state().query.selected, Some(0));
+    assert!(
+        h.state().doc.as_ref().unwrap().view.selected.is_some(),
+        "the output's node is selected"
+    );
+
+    // Ctrl+Enter runs again, with the new filter.
+    h.state_mut().query.text = "length".into();
+    h.state_mut().query.focus = true;
+    h.run_steps(2);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Enter);
+    h.run_steps(2);
+    settle(&mut h, "the second run ends", |a| {
+        a.query.outcome.is_some() && jq_outputs(a) == ["3"]
+    });
+}
+
+#[test]
+fn jq_compile_and_runtime_errors_are_shown_and_earlier_outputs_kept() {
+    use jv_core::jq::client::Outcome;
+    let f = fixture("jqerr.json", r#"[1, 2, "three", 4]"#);
+    let mut h = harness(Some(f));
+    settle(&mut h, "index finished", indexed);
+
+    jq_run(&mut h, ".[");
+    assert!(
+        matches!(h.state().query.outcome, Some(Outcome::CompileError(_))),
+        "{:?}",
+        h.state().query.outcome
+    );
+    assert!(jq_outputs(h.state()).is_empty());
+
+    // The string fails `+ 1`: the two outputs before it stay, the error is shown.
+    jq_run(&mut h, ".[] | . + 1");
+    let Some(Outcome::Error(e)) = &h.state().query.outcome else {
+        panic!("{:?}\n{}", h.state().query.outcome, dump(&h));
+    };
+    assert!(e.contains("three"), "{e}");
+    assert_eq!(jq_outputs(h.state()), ["2", "3"]);
+    assert!(shows(&h, "three"), "the error in the panel\n{}", dump(&h));
+}
+
+#[test]
+fn a_long_jq_run_is_cancelled_with_its_button() {
+    let f = fixture("jqcancel.json", r#"{"n": 1}"#);
+    let mut h = harness(Some(f));
+    settle(&mut h, "index finished", indexed);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::J);
+    h.run_steps(3);
+    h.get_by_label("jq filter").type_text("last(range(1e15))");
+    h.run_steps(2);
+    h.query_all_by(|n| n.label().is_some_and(|l| l == "Run"))
+        .last()
+        .unwrap()
+        .click();
+    h.run_steps(2);
+    settle(&mut h, "the run is going", |a| a.query.running());
+    h.get_by_label("Cancel").click();
+    h.run_steps(2);
+    settle(&mut h, "the run ends", |a| a.query.outcome.is_some());
+    assert!(
+        matches!(
+            h.state().query.outcome,
+            Some(jv_core::jq::client::Outcome::Cancelled)
+        ),
+        "{:?}",
+        h.state().query.outcome
+    );
+    assert!(!h.state().query.running());
+}
+
+/// Settings storage in memory (what eframe keeps in `app.ron`).
+#[derive(Default)]
+struct MemStorage(std::collections::HashMap<String, String>);
+
+impl eframe::Storage for MemStorage {
+    fn get_string(&self, key: &str) -> Option<String> {
+        self.0.get(key).cloned()
+    }
+    fn set_string(&mut self, key: &str, value: String) {
+        self.0.insert(key.to_owned(), value);
+    }
+    fn remove_string(&mut self, key: &str) {
+        self.0.remove(key);
+    }
+    fn flush(&mut self) {}
+}
+
+#[test]
+fn hiding_the_minimap_is_remembered_for_every_document() {
+    use eframe::App as _;
+    let f = fixture("mm.json", r#"{"a": [1, 2, 3], "b": {"c": true}}"#);
+    let mut h = harness(Some(f));
+    settle(&mut h, "index finished", indexed);
+    assert!(h.state().text_view);
+    assert!(!h.state().minimap_off, "shown by default");
+
+    h.get_by_label("Text view").click_secondary();
+    h.run_steps(3);
+    h.get_by_label("Hide minimap").click();
+    h.run_steps(3);
+    assert!(h.state().minimap_off, "{}", dump(&h));
+    let mut mem = MemStorage::default();
+    h.state_mut().save(&mut mem);
+    assert_eq!(eframe::get_value::<bool>(&mem, "minimap_off"), Some(true));
+
+    // The app's setting is what every text view follows (a document opened later too).
+    h.state_mut().minimap_off = false;
+    h.run_steps(3);
+    assert!(!h.state().doc.as_ref().unwrap().text.minimap.off);
+    h.state_mut().save(&mut mem);
+    assert_eq!(eframe::get_value::<bool>(&mem, "minimap_off"), Some(false));
+}
+
+#[test]
+fn the_breadcrumb_is_a_navigation_landmark_of_links() {
+    use egui::accesskit::{AriaCurrent, Role};
+    let f = fixture("crumbs.json", r#"{"a": {"b": [1, 2], "c": 3}}"#);
+    let mut h = harness(Some(f));
+    settle(&mut h, "index finished", indexed);
+    // Line 3 is `"b": [1, 2],` inside `a`.
+    h.key_press_modifiers(Modifiers::COMMAND, Key::G);
+    h.run_steps(3);
+    h.get_by_role(Role::TextInput).type_text("3");
+    h.run_steps(2);
+    h.key_press(Key::Enter);
+    h.run_steps(4);
+
+    let nav =
+        h.get_by(|n| n.role() == Role::Navigation && n.label().as_deref() == Some("Breadcrumb"));
+    let links: Vec<(String, Option<AriaCurrent>)> = nav
+        .query_all_by(|n| n.role() == Role::Link)
+        .map(|n| {
+            let ak = n.accesskit_node();
+            (ak.label().unwrap_or_default(), ak.data().aria_current())
+        })
+        .collect();
+    let names: Vec<&str> = links.iter().map(|l| l.0.as_str()).collect();
+    assert!(
+        names.ends_with(&["crumbs.json", "a", "b"]),
+        "{names:?}\n{}",
+        dump(&h)
+    );
+    assert!(
+        names
+            .iter()
+            .take(names.len() - 3)
+            .all(|n| n.starts_with("Folder ")),
+        "{names:?}"
+    );
+    let current: Vec<&str> = links
+        .iter()
+        .filter(|l| l.1 == Some(AriaCurrent::Location))
+        .map(|l| l.0.as_str())
+        .collect();
+    assert_eq!(
+        current,
+        ["b"],
+        "only the cursor's node is the current location"
+    );
+
+    // A link works from the accessibility tree too: `a` moves the cursor to its line.
+    h.get_by(|n| n.role() == Role::Link && n.label().as_deref() == Some("a"))
+        .click();
+    h.run_steps(4);
+    assert_eq!(
+        h.state().doc.as_ref().unwrap().text.cursor.line,
+        1,
+        "{}",
+        dump(&h)
+    );
+}
+
+#[test]
+fn search_hits_get_their_lines_on_the_scrollbar() {
+    let f = fixture(
+        "ticks.json",
+        r#"[{"k": "x"}, {"k": "y"}, {"k": "x"}, {"k": "y"}, {"k": "x"}]"#,
+    );
+    let mut h = harness(Some(f));
+    settle(&mut h, "index finished", indexed);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::F);
+    h.run_steps(3);
+    h.get_by_role(egui::accesskit::Role::TextInput)
+        .type_text("x");
+    h.run_steps(2);
+    h.key_press(Key::Enter);
+    settle(&mut h, "search finished", |a| {
+        a.search.query.is_some() && a.search.done
+    });
+    assert_eq!(h.state().search.total, 3);
+    settle(&mut h, "the hits' lines", |a| {
+        a.doc
+            .as_ref()
+            .is_some_and(|d| d.text.hit_marks.lines().len() == 3)
+    });
+    // One element per line (`[` is line 0).
+    let lines = h
+        .state()
+        .doc
+        .as_ref()
+        .unwrap()
+        .text
+        .hit_marks
+        .lines()
+        .to_vec();
+    assert_eq!(lines, [Some(1), Some(3), Some(5)]);
+
+    // A new search replaces them; closing the search keeps the last hits, as the bar does.
+    h.state_mut().search.text.clear();
+    h.get_by_role(egui::accesskit::Role::TextInput)
+        .type_text("y");
+    h.run_steps(2);
+    h.key_press(Key::Enter);
+    settle(&mut h, "second search", |a| {
+        a.search.done
+            && a.search.total == 2
+            && a.doc
+                .as_ref()
+                .is_some_and(|d| d.text.hit_marks.lines() == [Some(2), Some(4)])
+    });
+}

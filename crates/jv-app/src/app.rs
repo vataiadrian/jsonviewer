@@ -43,6 +43,7 @@ const PREAD_DEFAULT: bool = cfg!(unix);
 /// doesn't keep the risky mode.
 const TEXT_VIEW_KEY: &str = "text_view";
 const INLINE_KEY: &str = "text_inline";
+const MINIMAP_OFF_KEY: &str = "minimap_off";
 const PREAD_KEY: &str = if cfg!(unix) { "pread_unix" } else { "pread" };
 
 const MMAP_HELP: &str = if cfg!(unix) {
@@ -274,6 +275,9 @@ pub struct App {
     pub text_view: bool,
     /// Text view: short leaf containers on one line (persisted, on by default).
     pub inline: bool,
+    /// Text view: the minimap hidden (its context menu; persisted, shown by default). Every
+    /// document's text view follows it.
+    pub minimap_off: bool,
     /// User setting: pread mode instead of mmap (persisted; default per platform, see
     /// [`PREAD_DEFAULT`]). `--no-mmap` / `--mmap` override it for one run.
     pub prefer_pread: bool,
@@ -352,6 +356,10 @@ impl App {
                 .storage
                 .and_then(|s| eframe::get_value::<bool>(s, INLINE_KEY))
                 .unwrap_or(true),
+            minimap_off: cc
+                .storage
+                .and_then(|s| eframe::get_value::<bool>(s, MINIMAP_OFF_KEY))
+                .unwrap_or(false),
             prefer_pread: cc
                 .storage
                 .and_then(|s| eframe::get_value::<bool>(s, PREAD_KEY))
@@ -2632,7 +2640,13 @@ impl eframe::App for App {
                     Some(d) if self.text_view => {
                         self.was_text = true;
                         let layout = jv_core::nav::lines::Layout { inline: self.inline };
-                        actions = d.show_text(ui, &pal, keyboard, editing, layout);
+                        d.text.minimap.off = self.minimap_off;
+                        let hits = crate::search_marks::Hits {
+                            all: if self.search.stale { &[] } else { &self.search.hits },
+                            current: self.search.current,
+                        };
+                        actions = d.show_text(ui, &pal, keyboard, editing, layout, hits);
+                        self.minimap_off = d.text.minimap.off;
                     }
                     Some(d) => {
                         // Back from the text view: the tree opens at the text cursor's node.
@@ -2690,6 +2704,7 @@ impl eframe::App for App {
         eframe::set_value(storage, PREAD_KEY, &self.prefer_pread);
         eframe::set_value(storage, TEXT_VIEW_KEY, &self.text_view);
         eframe::set_value(storage, INLINE_KEY, &self.inline);
+        eframe::set_value(storage, MINIMAP_OFF_KEY, &self.minimap_off);
     }
 
     /// The window clear color follows the theme (fixed dark by default).

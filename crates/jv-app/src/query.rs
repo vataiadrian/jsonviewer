@@ -391,6 +391,30 @@ pub struct QueryUi {
     detail: Option<(usize, String, bool)>,
 }
 
+/// The `--jq-worker` executable: this program itself.
+#[cfg(not(test))]
+fn worker_exe() -> std::io::Result<PathBuf> {
+    std::env::current_exe()
+}
+
+/// In a unit-test binary (which is not the app): the app built next to it, in the same target
+/// directory (`cargo test` builds it for the integration tests), so the jq panel runs headless.
+#[cfg(test)]
+fn worker_exe() -> std::io::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    let name = format!("jsonviewer{}", std::env::consts::EXE_SUFFIX);
+    exe.ancestors()
+        .skip(1)
+        .map(|d| d.join(&name))
+        .find(|p| p.is_file())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("no {name} above {} (run cargo test)", exe.display()),
+            )
+        })
+}
+
 /// Result of drawing the panel: what the app should do.
 #[derive(Default)]
 pub struct PanelAction {
@@ -606,8 +630,7 @@ impl QueryUi {
             outputs: MAX_OUTPUTS,
             text_bytes: TEXT_CAP,
         };
-        let spawned =
-            std::env::current_exe().and_then(|exe| client::spawn(&exe, job, caps, None, notify));
+        let spawned = worker_exe().and_then(|exe| client::spawn(&exe, job, caps, None, notify));
         match spawned {
             Ok(h) => {
                 self.handle = Some(h);
@@ -686,8 +709,8 @@ impl QueryUi {
             outputs: MAX_OUTPUTS,
             text_bytes: TEXT_CAP,
         };
-        let spawned = std::env::current_exe()
-            .and_then(|exe| client::spawn(&exe, job, caps, Some(path.clone()), notify));
+        let spawned =
+            worker_exe().and_then(|exe| client::spawn(&exe, job, caps, Some(path.clone()), notify));
         match spawned {
             Ok(h) => {
                 self.handle = Some(h);
@@ -791,8 +814,8 @@ impl QueryUi {
             outputs: MAX_OUTPUTS,
             text_bytes: TEXT_CAP,
         };
-        let spawned = std::env::current_exe()
-            .and_then(|exe| client::spawn(&exe, job, caps, export.clone(), notify));
+        let spawned =
+            worker_exe().and_then(|exe| client::spawn(&exe, job, caps, export.clone(), notify));
         match spawned {
             Ok(h) => {
                 self.handle = Some(h);
