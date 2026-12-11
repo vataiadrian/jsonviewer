@@ -307,7 +307,8 @@ impl<S: ByteSource + ?Sized> Doc<'_, S> {
     }
 
     /// First line of the node at `path` (its `Open` or `Leaf` line); with `close`, the line of
-    /// its `Close` (or its only line).
+    /// its `Close` (or its only line). A node inside a container shown on one line is on that
+    /// line.
     pub fn text_line_of(&self, path: &[u64], close: bool, l: Layout) -> Option<u64> {
         if !self.text_supported() || path.is_empty() {
             return None;
@@ -316,15 +317,17 @@ impl<S: ByteSource + ?Sized> Doc<'_, S> {
         let mut line = 0u64;
         for (d, &ord) in path.iter().enumerate() {
             line += self.lines_before(node, ord, l)?;
+            let kid = self.kids(node, ord, 1, l).into_iter().next()?;
             if d + 1 == path.len() {
                 if close {
-                    let kid = self.kids(node, ord, 1, l).into_iter().next()?;
                     line += kid.lines - 1;
                 }
                 return Some(line);
             }
-            let info = self.child(node, ord)?;
-            node = info.node_ref()?;
+            if kid.lines == 1 {
+                return Some(line); // a one-line container: its members are on its line
+            }
+            node = kid.info.node_ref()?;
             line += 1; // the container's opening line
         }
         Some(line)
