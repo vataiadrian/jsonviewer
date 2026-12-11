@@ -1131,3 +1131,349 @@ fn one_limit_for_every_copy_a_12_mib_node_copies_a_17_mib_selection_does_not() {
         "{msg}"
     );
 }
+
+// ---------------- v0.5: unsaved changes, save, restore, formatted view ----------------
+
+/// The window's close button, as the platform reports it (one frame).
+fn request_close(h: &mut Harness<'_, App>) {
+    h.input_mut()
+        .viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default()
+        .events
+        .push(egui::ViewportEvent::Close);
+    h.run_steps(3);
+}
+
+/// A file with one unsaved edit (`"a": 1` → `"a": 5`), open in a harness.
+fn dirty(name: &str) -> (Harness<'static, App>, PathBuf, &'static str) {
+    let body = r#"{"a": 1, "b": 2}"#;
+    let f = fixture(name, body);
+    let mut h = harness(Some(f.clone()));
+    settle(&mut h, "index finished", indexed);
+    edit_value(&mut h, 1, "5");
+    assert_eq!(pending(h.state()), 1, "{}", dump(&h));
+    (h, f, body)
+}
+
+#[test]
+fn the_title_dot_shows_unsaved_changes_and_goes_with_them() {
+    let f = fixture("dot.json", r#"{"a": 1, "b": 2}"#);
+    let mut h = harness(Some(f));
+    settle(&mut h, "index finished", indexed);
+    assert_eq!(h.state().title_text(), "dot.json — jsonviewer");
+    edit_value(&mut h, 1, "5");
+    assert_eq!(h.state().title_text(), "● dot.json — jsonviewer");
+    assert!(shows(&h, "Unsaved changes"), "{}", dump(&h));
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    settle(&mut h, "undone", |a| pending(a) == 0);
+    assert_eq!(h.state().title_text(), "dot.json — jsonviewer");
+}
+
+#[test]
+fn closing_with_unsaved_changes_and_cancel_keeps_everything() {
+    let (mut h, f, body) = dirty("close-cancel.json");
+    request_close(&mut h);
+    assert_eq!(h.state().unsaved_prompt, Some(After::Close));
+    assert!(
+        shows(&h, "Save changes to close-cancel.json?"),
+        "{}",
+        dump(&h)
+    );
+    h.get_by_label("Cancel").click();
+    h.run_steps(3);
+    assert!(h.state().unsaved_prompt.is_none());
+    assert!(!h.state().closing);
+    assert_eq!(pending(h.state()), 1);
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), body);
+}
+
+#[test]
+fn closing_with_unsaved_changes_and_dont_save_drops_them() {
+    let (mut h, f, body) = dirty("close-drop.json");
+    request_close(&mut h);
+    h.get_by_label("Don't save").click();
+    h.run_steps(3);
+    assert!(h.state().closing, "the window closes");
+    assert_eq!(pending(h.state()), 0);
+    assert!(!sidecar_of(&f).exists(), "no crash-recovery journal left");
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), body);
+}
+
+#[test]
+fn closing_with_unsaved_changes_and_save_writes_then_closes() {
+    let (mut h, f, _) = dirty("close-save.json");
+    request_close(&mut h);
+    // The prompt's button, not the one on the unsaved-changes bar at the top.
+    h.query_all_by_label("Save")
+        .max_by(|a, b| {
+            let y = |n: &egui_kittest::Node<'_>| {
+                n.accesskit_node().bounding_box().map_or(0.0, |r| r.y0)
+            };
+            y(a).total_cmp(&y(b))
+        })
+        .unwrap()
+        .click();
+    settle(&mut h, "saved and closing", |a| a.closing);
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), r#"{"a": 5, "b": 2}"#);
+    assert!(!sidecar_of(&f).exists());
+}
+
+/// A file dropped on the window.
+#[derive(Debug)]
+struct Dropped(PathBuf);
+
+impl egui::DroppedFile for Dropped {
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        std::fs::read(&self.0).map_err(|e| e.to_string())
+    }
+}
+
+/// Drag and drop and F5 ask too: Cancel stays, "Don't save" goes on with the new file.
+#[test]
+fn dropping_another_file_or_reloading_asks_first() {
+    let (mut h, f, body) = dirty("drop-a.json");
+    let other = fixture("drop-b.json", "[1, 2]");
+    h.key_press(Key::F5);
+    h.run_steps(3);
+    assert_eq!(h.state().unsaved_prompt, Some(After::Reload));
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    assert!(h.state().unsaved_prompt.is_none());
+    assert_eq!(pending(h.state()), 1, "Esc cancels");
+
+    h.input_mut()
+        .dropped_files
+        .push(Arc::new(Dropped(other.clone())));
+    h.run_steps(3);
+    assert_eq!(h.state().unsaved_prompt, Some(After::Open(other.clone())));
+    h.get_by_label("Don't save").click();
+    settle(&mut h, "the other file is open", |a| {
+        a.doc.as_ref().is_some_and(|d| d.path == other)
+    });
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), body);
+    assert!(!sidecar_of(&f).exists());
+}
+
+/// A crash leaves the sidecar behind: reopening restores the changes and asks.
+fn crashed(name: &str) -> (Harness<'static, App>, PathBuf, &'static str) {
+    let (h, f, body) = dirty(name);
+    // Dropping the app without the close prompt is what a crash leaves behind.
+    drop(h);
+    assert!(sidecar_of(&f).exists());
+    let mut h = harness(Some(f.clone()));
+    settle(&mut h, "reopened", indexed);
+    assert!(h.state().restored.is_some(), "restore bar\n{}", dump(&h));
+    assert!(shows(&h, "Unsaved changes restored"), "{}", dump(&h));
+    assert_eq!(pending(h.state()), 1);
+    (h, f, body)
+}
+
+#[test]
+fn restored_changes_can_be_kept() {
+    let (mut h, f, body) = crashed("restore-keep.json");
+    h.get_by_label("Keep").click();
+    h.run_steps(3);
+    assert!(h.state().restored.is_none());
+    assert_eq!(pending(h.state()), 1, "still unsaved");
+    assert_eq!(h.state().title_text(), "● restore-keep.json — jsonviewer");
+    assert_eq!(
+        std::fs::read_to_string(&f).unwrap(),
+        body,
+        ".json untouched"
+    );
+}
+
+#[test]
+fn restored_changes_can_be_discarded() {
+    let (mut h, f, body) = crashed("restore-drop.json");
+    h.get_by_label("Discard").click();
+    settle(&mut h, "reloaded clean", |a| {
+        a.restored.is_none() && pending(a) == 0 && indexed(a)
+    });
+    assert!(!sidecar_of(&f).exists());
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), body);
+    assert_eq!(h.state().title_text(), "restore-drop.json — jsonviewer");
+}
+
+#[test]
+fn a_one_line_file_opens_formatted_and_typing_there_offers_the_real_bytes() {
+    let f = fixture("minified.json", r#"{"a":[1,2,3],"b":{"c":"d"}}"#);
+    let mut h = harness(Some(f));
+    settle(&mut h, "index finished", indexed);
+    assert!(h.state().text_view);
+    assert!(h.state().formatted.is_none(), "automatic");
+    assert!(h.state().formatted_on(), "one line: formatted");
+    h.get_by_label("Formatted");
+
+    h.event(egui::Event::Text("x".into()));
+    h.run_steps(3);
+    assert!(h.state().formatted_hint, "{}", dump(&h));
+    assert!(shows(&h, "The formatted view is read-only"), "{}", dump(&h));
+    h.get_by_label("Show real bytes").click();
+    h.run_steps(3);
+    assert_eq!(h.state().formatted, Some(false));
+    assert!(!h.state().formatted_hint);
+
+    let g = fixture("pretty.json", "{\n  \"a\": 1\n}\n");
+    let mut h = harness(Some(g));
+    settle(&mut h, "index finished", indexed);
+    assert!(!h.state().formatted_on(), "several lines: the real bytes");
+}
+
+/// No action is bound to Ctrl+E any more.
+fn ctrl_e_is_unbound() -> bool {
+    crate::actions::ACTIONS
+        .iter()
+        .flat_map(|a| a.keys.iter())
+        .all(|k| !(k.logical_key == Key::E && k.modifiers.command))
+}
+
+/// The editor-mode switch is gone: Ctrl+E does nothing, and F2 edits right away.
+#[test]
+fn ctrl_e_no_longer_toggles_anything() {
+    assert!(ctrl_e_is_unbound());
+    let f = fixture("ctrl-e.json", "{\n  \"a\": 1\n}\n");
+    let mut h = harness(Some(f));
+    settle(&mut h, "index finished", indexed);
+    let (view, formatted) = (h.state().text_view, h.state().formatted);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::E);
+    h.run_steps(3);
+    assert!(h.state().status.is_none(), "{}", status(h.state()));
+    assert_eq!(h.state().text_view, view);
+    assert_eq!(h.state().formatted, formatted);
+    assert!(h.state().dialog.is_none());
+    assert!(h.state().edit_refusal().is_none(), "editing needs no mode");
+    edit_value(&mut h, 1, "2");
+    assert_eq!(pending(h.state()), 1);
+}
+
+/// The status bar's Cancel button.
+fn cancel_button<'a>(h: &'a Harness<'_, App>) -> egui_kittest::Node<'a> {
+    h.get_by(|n| {
+        n.label().as_deref() == Some("Cancel") && n.role() == egui::accesskit::Role::Button
+    })
+}
+
+/// A save driven by hand: Cancel is enabled only while the engine says so, editing is off
+/// meanwhile, and a cancel reopens the file unchanged.
+#[test]
+fn the_save_progress_offers_cancel_only_while_the_engine_allows_it() {
+    use crate::save_ui::engine::{Progress, SaveError, SaveOutcome};
+    let f = fixture("progress.json", r#"{"a": 1}"#);
+    let mut h = harness(Some(f.clone()));
+    settle(&mut h, "index finished", indexed);
+    let (tx, rx) = std::sync::mpsc::channel::<Progress>();
+    let ctx = h.ctx.clone();
+    let job = SaveJob::spawn_with(
+        f.clone(),
+        1000,
+        After::Nothing,
+        None,
+        None,
+        ctx,
+        move |progress, cancel| {
+            for p in rx {
+                progress(p);
+            }
+            if cancel.load(Ordering::Relaxed) {
+                Err(SaveError::Cancelled)
+            } else {
+                Ok(SaveOutcome {
+                    new_len: 8,
+                    undo_stash: None,
+                })
+            }
+        },
+    )
+    .unwrap();
+    h.state_mut().doc = None;
+    h.state_mut().save = Some(job);
+    let at = |a: &App, n: u64| {
+        a.save
+            .as_ref()
+            .is_some_and(|j| j.done.load(Ordering::Relaxed) == n)
+    };
+    tx.send(Progress {
+        done: 100,
+        total: 1000,
+        cancellable: true,
+    })
+    .unwrap();
+    settle(&mut h, "10%", |a| at(a, 100));
+    assert!(shows(&h, "Saving 10%"), "{}", dump(&h));
+    assert!(
+        !cancel_button(&h).accesskit_node().is_disabled(),
+        "{}",
+        dump(&h)
+    );
+    assert_eq!(h.state().title_text(), "● progress.json — jsonviewer");
+    assert!(
+        h.state().edit_refusal().is_some(),
+        "no editing while saving"
+    );
+
+    tx.send(Progress {
+        done: 500,
+        total: 1000,
+        cancellable: false,
+    })
+    .unwrap();
+    settle(&mut h, "50%", |a| {
+        at(a, 500)
+            && a.save
+                .as_ref()
+                .is_some_and(|j| !j.cancellable.load(Ordering::Relaxed))
+    });
+    assert!(
+        cancel_button(&h).accesskit_node().is_disabled(),
+        "past the point of no return\n{}",
+        dump(&h)
+    );
+
+    // Cancellable again (only a test engine does that), and the user cancels.
+    tx.send(Progress {
+        done: 600,
+        total: 1000,
+        cancellable: true,
+    })
+    .unwrap();
+    settle(&mut h, "60%", |a| at(a, 600));
+    cancel_button(&h).click();
+    h.run_steps(2);
+    assert!(
+        h.state()
+            .save
+            .as_ref()
+            .is_some_and(|j| j.cancel.load(Ordering::Relaxed))
+    );
+    drop(tx);
+    settle(&mut h, "reopened after the cancel", |a| {
+        a.save.is_none() && a.doc.is_some()
+    });
+    assert!(
+        status(h.state()).starts_with("Save cancelled"),
+        "{}",
+        status(h.state())
+    );
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), r#"{"a": 1}"#);
+}
+
+/// A save that would drop the undo history asks first; "Save anyway" saves.
+#[test]
+fn a_save_that_drops_the_undo_history_asks_first() {
+    let (mut h, f, body) = dirty("undo-drop.json");
+    let input = crate::editing::save_input(h.state().doc.as_ref().unwrap());
+    let mut plan = crate::save_ui::engine::plan(&input, false).unwrap();
+    plan.undo_dropped = true;
+    h.state_mut().undo_warning = Some((input, plan, After::Nothing));
+    h.run_steps(3);
+    assert!(shows(&h, "Save and drop the undo history?"), "{}", dump(&h));
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), body, "nothing yet");
+    h.get_by_label("Save anyway").click();
+    settle(&mut h, "saved", saved);
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), r#"{"a": 5, "b": 2}"#);
+}
