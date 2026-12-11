@@ -85,8 +85,14 @@ details in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)):
 | Ctrl+Enter (edit dialog) | Save the draft to the sidecar |
 | Ctrl+Z / Ctrl+Y (or Ctrl+Shift+Z) | Undo / redo |
 | Ctrl+S | Flush the sidecar and write what fits in place into the .json |
+| Ctrl+← / → (text view) | Move by word (Option+← / → on macOS); add Shift to select |
+| Double / triple click (text view) | Select the token / the line; Esc clears the selection |
 
 On macOS use Cmd instead of Ctrl.
+
+The tree and the text view are exposed to screen readers (Narrator, NVDA, Orca, VoiceOver): the
+tree as a tree with the selected row announced, the text view as a read-only text field with the
+lines on screen, the caret and the selection.
 
 ## Download and run
 
