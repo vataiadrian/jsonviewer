@@ -22,6 +22,55 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+/// Unsaved changes: the document differs from the file on disk.
+///
+/// TODO(v0.5 integration): `d.src.map.is_dirty()` once the editing core has it (dirty tied to
+/// the undo position, so undoing back to the saved state clears it). Until then: any pending
+/// modification.
+pub fn is_dirty(d: &OpenDoc) -> bool {
+    d.src.map.pending() > 0
+}
+
+/// Whether the tree (and folds, breadcrumb, the formatted view) still matches the text.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Structure {
+    Clean,
+    /// Text edits made everything from `from` on stale until the re-index finishes.
+    Stale {
+        from: u64,
+    },
+}
+
+/// TODO(v0.5 integration): `d.src.map.structure()` from the editing core. Text edits do not
+/// exist yet, so the structure is always clean.
+pub fn structure(d: &OpenDoc) -> Structure {
+    let _ = d;
+    Structure::Clean
+}
+
+/// The save engine's input: the logical document as pieces over the file, and the add bytes.
+pub fn save_input(d: &OpenDoc) -> crate::save_ui::engine::SaveInput {
+    let (pieces, add) = d.src.snapshot(0, d.src.len());
+    crate::save_ui::engine::SaveInput {
+        path: d.path.clone(),
+        base_len: d.src.base.len(),
+        pieces,
+        add: add.into(),
+        // TODO(v0.5 integration): the old-file ranges the undo history references, from the
+        // editing core.
+        preserve: Vec::new(),
+    }
+}
+
+/// After a successful save and reopen: the undo history moves onto the new file.
+///
+/// TODO(v0.5 integration): `d.src.map.rebase_after_save(stash)`. Until then the document is
+/// reopened clean and the history before the save is gone.
+pub fn rebase_after_save(d: &mut OpenDoc, stash: Option<crate::save_ui::engine::UndoStash>) {
+    let _ = (d, stash);
+}
+
 /// Work done on another thread: a planned batch ([`OpenDoc::plan_batch`]) or a mutation
 /// with its preview ([`OpenDoc::plan_mutation_preview`]).
 pub struct Pending<T> {
@@ -91,6 +140,7 @@ pub struct EditState {
 }
 
 /// Summary of an in-place commit (E2).
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub struct CommitSummary {
     pub written: usize,
@@ -102,6 +152,7 @@ pub struct CommitSummary {
 }
 
 /// How many remaining spans of a commit get a JSON Path (the note shows the first five).
+#[cfg_attr(not(test), allow(dead_code))]
 pub const LABELLED: usize = 16;
 
 /// At open time, BEFORE the `Source` (and the mapping): if the sidecar ends with the intent record
@@ -654,6 +705,7 @@ impl OpenDoc {
     }
 
     /// Ctrl+S: makes the sidecar durable (`FlushFileBuffers`).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn flush_sidecar(&self) -> Result<bool, String> {
         match &self.edit.writer {
             Some(w) => w.sync().map(|()| true).map_err(|e| e.to_string()),
@@ -685,6 +737,7 @@ impl OpenDoc {
     }
 
     /// Why an in-place commit is not possible right now (`None`: go ahead).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn commit_blocker(&self) -> Option<&'static str> {
         if let Some(b) = self.edit_blocker() {
             return Some(b);
@@ -703,6 +756,7 @@ impl OpenDoc {
 
     /// E2: writes the in-place-writable (class A / D) spans into the .json, with an undo journal.
     /// Spans that grew stay in the sidecar (E3); they are reported by JSON Path.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn commit_in_place(&mut self) -> Result<CommitSummary, String> {
         if let Some(b) = self.commit_blocker() {
             return Err(b.into());
@@ -786,7 +840,7 @@ impl OpenDoc {
         if self.edit.read_only {
             return Some(
                 "the file is read-only — clear its read-only attribute (or get write \
-                 permission), then turn editor mode on again",
+                 permission), then try again",
             );
         }
         None

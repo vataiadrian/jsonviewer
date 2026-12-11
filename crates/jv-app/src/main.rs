@@ -22,6 +22,7 @@ mod minimap;
 mod mutate;
 mod query;
 mod restore;
+mod save_ui;
 mod textview;
 mod tree;
 mod ui_map;
