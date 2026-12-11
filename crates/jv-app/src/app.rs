@@ -319,6 +319,8 @@ pub struct App {
     )>,
     /// The last save failed: shown until dismissed.
     pub save_error: Option<String>,
+    /// The document's edit history while a save runs (moved onto the new file afterwards).
+    save_history: Option<jv_core::edit::EditMap>,
     /// Crash recovery: unsaved changes were restored from the sidecar at open (Keep / Discard).
     pub restored: Option<Restored>,
     /// The next open is a reopen of our own (after a save or a cancelled save): a sidecar it
@@ -440,6 +442,7 @@ impl App {
             save: None,
             undo_warning: None,
             save_error: None,
+            save_history: None,
             restored: None,
             quiet_reopen: false,
             closing: false,
@@ -1315,8 +1318,7 @@ impl App {
         let Some(d) = &mut self.doc else { return };
         let msg = match d.undo_edit() {
             Some(l) => {
-                let left = d.src.map.pending();
-                let tail = if left == 0 {
+                let tail = if !d.src.map.is_dirty() {
                     " — no unsaved changes left".to_owned()
                 } else {
                     String::new()
@@ -1404,10 +1406,17 @@ impl App {
         self.dialog = None;
         self.formatted_hint = false;
         let path = input.path.clone();
+        if let Some(d) = &mut self.doc {
+            self.save_history = Some(std::mem::replace(
+                &mut d.src.map,
+                jv_core::edit::EditMap::new(0),
+            ));
+        }
         self.doc = None;
         match SaveJob::spawn(input, plan, after, snap, sidecar, self.ctx.clone()) {
             Ok(j) => self.save = Some(j),
             Err(e) => {
+                self.save_history = None;
                 self.quiet_reopen = true;
                 self.open_with(path, None);
                 self.save_error = Some(e);
@@ -1430,21 +1439,32 @@ impl App {
                 if let Some(side) = &job.sidecar {
                     let _ = std::fs::remove_file(side);
                 }
+                let history = self.save_history.take();
                 if self.open_with(job.path.clone(), job.snap) {
-                    if let Some(d) = &mut self.doc {
-                        crate::editing::rebase_after_save(d, out.undo_stash);
-                    }
+                    let kept = match (&mut self.doc, history) {
+                        (Some(d), Some(h)) => crate::editing::rebase_after_save(d, h, &out),
+                        _ => false,
+                    };
                     self.commit_note = None;
                     self.flash(format!(
-                        "Saved {name} ({}, {})",
+                        "Saved {name} ({}, {}){}",
                         human_bytes(out.new_len),
-                        crate::finalize::secs(secs)
+                        crate::finalize::secs(secs),
+                        if kept {
+                            ""
+                        } else {
+                            " — changes from before the save can no longer be undone"
+                        }
                     ));
+                } else if let Some(s) = &out.undo_stash {
+                    let _ = std::fs::remove_file(&s.path);
                 }
                 // The changes are in the file: what waited for the save goes on either way.
                 self.perform(job.after);
             }
             Err(e) => {
+                // The sidecar replay restores the changes; the history before them goes.
+                self.save_history = None;
                 self.open_with(job.path.clone(), job.snap);
                 match crate::save_ui::describe_error(&e) {
                     None => self.flash("Save cancelled — the file on disk is unchanged"),

@@ -22,34 +22,21 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-/// Unsaved changes: the document differs from the file on disk.
-///
-/// TODO(v0.5 integration): `d.src.map.is_dirty()` once the editing core has it (dirty tied to
-/// the undo position, so undoing back to the saved state clears it). Until then: any pending
-/// modification.
+/// Unsaved changes: the document differs from the file on disk (tied to the undo position:
+/// undoing back to the saved state clears it).
 pub fn is_dirty(d: &OpenDoc) -> bool {
-    d.src.map.pending() > 0
+    d.src.map.is_dirty()
 }
 
 /// Whether the tree (and folds, breadcrumb, the formatted view) still matches the text.
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Structure {
-    Clean,
-    /// Text edits made everything from `from` on stale until the re-index finishes.
-    Stale {
-        from: u64,
-    },
-}
+pub use jv_core::edit::map::Structure;
 
-/// TODO(v0.5 integration): `d.src.map.structure()` from the editing core. Text edits do not
-/// exist yet, so the structure is always clean.
 pub fn structure(d: &OpenDoc) -> Structure {
-    let _ = d;
-    Structure::Clean
+    d.src.map.structure()
 }
 
-/// The save engine's input: the logical document as pieces over the file, and the add bytes.
+/// The save engine's input: the logical document as pieces over the file, the add bytes, and
+/// the old-file ranges the undo history needs after the save.
 pub fn save_input(d: &OpenDoc) -> crate::save_ui::engine::SaveInput {
     let (pieces, add) = d.src.snapshot(0, d.src.len());
     crate::save_ui::engine::SaveInput {
@@ -57,18 +44,24 @@ pub fn save_input(d: &OpenDoc) -> crate::save_ui::engine::SaveInput {
         base_len: d.src.base.len(),
         pieces,
         add: add.into(),
-        // TODO(v0.5 integration): the old-file ranges the undo history references, from the
-        // editing core.
-        preserve: Vec::new(),
+        preserve: d.src.map.preserve_ranges(),
     }
 }
 
-/// After a successful save and reopen: the undo history moves onto the new file.
-///
-/// TODO(v0.5 integration): `d.src.map.rebase_after_save(stash)`. Until then the document is
-/// reopened clean and the history before the save is gone.
-pub fn rebase_after_save(d: &mut OpenDoc, stash: Option<crate::save_ui::engine::UndoStash>) {
-    let _ = (d, stash);
+/// After a successful save and reopen: the undo history taken from the document before the
+/// save moves onto the new file and the undo stash. `false`: the history is gone (no stash).
+pub fn rebase_after_save(
+    d: &mut OpenDoc,
+    history: jv_core::edit::EditMap,
+    out: &crate::save_ui::engine::SaveOutcome,
+) -> bool {
+    use jv_core::edit::map::{Rebased, SavedStash};
+    d.src.map = history;
+    let stash = out.undo_stash.as_ref().map(|s| SavedStash {
+        path: s.path.clone(),
+        ranges: s.ranges.iter().map(|r| (r.old, r.len, r.at)).collect(),
+    });
+    d.src.map.rebase_after_save(out.new_len, stash) == Rebased::Kept
 }
 
 /// Work done on another thread: a planned batch ([`OpenDoc::plan_batch`]) or a mutation

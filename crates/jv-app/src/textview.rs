@@ -1295,7 +1295,7 @@ fn show(
     let full_rect = ui.available_rect_before_wrap();
     if !cx.doc.text_supported() {
         cx.st.status = None;
-        let saved = cx.doc.src.map.pending() == 0;
+        let saved = !cx.doc.src.map.is_dirty();
         let msg = if saved {
             "Saved. The text view needs the file indexed again."
         } else if indexing {

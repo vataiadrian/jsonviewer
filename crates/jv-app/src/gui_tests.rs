@@ -223,7 +223,7 @@ fn sidecar_of(f: &std::path::Path) -> PathBuf {
 
 /// A save has finished and the file is open again.
 fn saved(a: &App) -> bool {
-    a.save.is_none() && a.doc.is_some() && pending(a) == 0
+    a.save.is_none() && a.doc.as_ref().is_some_and(|d| !d.src.map.is_dirty())
 }
 
 /// Retest "edit + save": tree, F2 on a value, new value, Apply, Ctrl+S; the file on disk has
@@ -249,6 +249,20 @@ fn editing_a_value_and_saving_writes_the_file() {
         "the sidecar is removed after the save"
     );
     assert_eq!(h.state().title_text(), "edit.json — jsonviewer");
+
+    // The undo history survives the save: Ctrl+Z goes back to 41, saving again writes it.
+    settle(&mut h, "reindexed", indexed);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    settle(&mut h, "undone past the save", |a| {
+        a.doc.as_ref().is_some_and(|d| d.src.map.is_dirty())
+    });
+    assert_eq!(h.state().title_text(), "● edit.json — jsonviewer");
+    h.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    settle(&mut h, "saved again", saved);
+    assert_eq!(
+        std::fs::read_to_string(&f).unwrap(),
+        r#"{"version": 41, "name": "x"}"#
+    );
 }
 
 /// Steps until the UI map file contains every one of `needles` (it is rewritten at most every
