@@ -101,7 +101,6 @@ impl Measure {
             if let Some(d) = &app.doc
                 && d.edit_blocker().is_none()
             {
-                app.editing = true;
                 app.query.open = true;
                 app.query.text = filter.clone();
                 let c = ctx.clone();

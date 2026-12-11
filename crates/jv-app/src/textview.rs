@@ -787,8 +787,7 @@ impl Ctx<'_, '_> {
         if self.editing {
             let (edit, ins_after, ins_into, del) = ui.input_mut(|i| {
                 (
-                    i.consume_key(Modifiers::NONE, Key::Enter)
-                        || i.consume_key(Modifiers::NONE, Key::F2),
+                    i.consume_key(Modifiers::NONE, Key::F2),
                     i.consume_key(Modifiers::NONE, Key::Insert),
                     i.consume_key(Modifiers::SHIFT, Key::Insert),
                     i.consume_key(Modifiers::NONE, Key::Delete),

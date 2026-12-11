@@ -30,7 +30,7 @@ pub enum Cmd {
     Query,
     JqHelp,
     JqManual,
-    Editing,
+    Formatted,
     Undo,
     Redo,
     Save,
@@ -167,7 +167,7 @@ pub static ACTIONS: &[Action] = &[
     // ---- Tree
     local(Group::Tree, "Move the selection", "↑ ↓ PgUp PgDn Home End", "Also in the text view, where it moves the cursor"),
     local(Group::Tree, "Expand / collapse", "→ / ←", "← on a collapsed row jumps to the parent"),
-    local(Group::Tree, "Toggle the node", "Enter / Space", "In viewer mode; in editor mode Enter edits"),
+    local(Group::Tree, "Toggle the node", "Enter / Space", "Expand or collapse the selected container"),
     act(Some(Cmd::ExpandAll), Group::Tree, "Expand under the selection", &[], false,
         "Up to 10,000 containers / 5 levels under the selection (or the root)"),
     act(Some(Cmd::CollapseAll), Group::Tree, "Collapse all", &[], false,
@@ -182,6 +182,8 @@ pub static ACTIONS: &[Action] = &[
     // ---- Text
     act(Some(Cmd::GoToLine), Group::Text, "Go to line…", &[ks(CMD, Key::G)], false,
         "Jump to a line, or line:column"),
+    act(Some(Cmd::Formatted), Group::Text, "Formatted", &[], false,
+        "On: the document pretty-printed and read-only. Off: the file's real bytes, editable. A one-line (minified) file opens formatted"),
     act(None, Group::Text, "Fold / unfold", &[ks(CMD_SHIFT, Key::OpenBracket), ks(CMD_SHIFT, Key::CloseBracket)], false,
         "The container at the cursor; the arrows in the margin fold too"),
     act(None, Group::Text, "Select all", &[ks(CMD, Key::A)], false, "The whole document"),
@@ -206,18 +208,17 @@ pub static ACTIONS: &[Action] = &[
         "The manual of jaq, the jq engine of this app (in the browser)"),
     local(Group::Query, "Close the panel", "Esc", "While the filter field has the focus"),
     // ---- Edit
-    act(Some(Cmd::Editing), Group::Edit, "Editor mode", &[ks(CMD, Key::E)], true,
-        "Turn editing on / off. Modifications go into the <file>.jvedit sidecar; the .json stays untouched until Ctrl+S"),
-    act(None, Group::Edit, "Edit the selected value", &[ks(NONE, Key::Enter), ks(NONE, Key::F2)], false, "Editor mode"),
-    act(None, Group::Edit, "New item after the selection", &[ks(NONE, Key::Insert)], false, "Editor mode"),
-    act(None, Group::Edit, "New item at the start of the container", &[ks(SHIFT, Key::Insert)], false, "Editor mode"),
-    act(None, Group::Edit, "Delete the selected value", &[ks(NONE, Key::Delete)], false, "Editor mode"),
-    act(None, Group::Edit, "Save the edit dialog", &[ks(CMD, Key::Enter)], false, "Esc cancels"),
+    act(None, Group::Edit, "Edit the selected value", &[ks(NONE, Key::F2)], false,
+        "Tree, or the cursor's node in the text view; double-clicking a value works too"),
+    act(None, Group::Edit, "New item after the selection", &[ks(NONE, Key::Insert)], false, "Tree, or the cursor's node in the text view"),
+    act(None, Group::Edit, "New item at the start of the container", &[ks(SHIFT, Key::Insert)], false, "Tree, or the cursor's node in the text view"),
+    act(None, Group::Edit, "Delete the selected value", &[ks(NONE, Key::Delete)], false, "Tree, or a whole node selected in the text view"),
+    act(None, Group::Edit, "Apply the edit dialog", &[ks(CMD, Key::Enter)], false, "Esc cancels"),
     // Ctrl+Shift+Z first: Ctrl+Z also matches it (egui ignores an extra Shift).
-    act(Some(Cmd::Redo), Group::Edit, "Redo", &[ks(CMD, Key::Y), ks(CMD_SHIFT, Key::Z)], true, "Editor mode"),
-    act(Some(Cmd::Undo), Group::Edit, "Undo", &[ks(CMD, Key::Z)], true, "Editor mode"),
+    act(Some(Cmd::Redo), Group::Edit, "Redo", &[ks(CMD, Key::Y), ks(CMD_SHIFT, Key::Z)], true, "Redo the last undone change"),
+    act(Some(Cmd::Undo), Group::Edit, "Undo", &[ks(CMD, Key::Z)], true, "Undo the last change"),
     act(Some(Cmd::Save), Group::Edit, "Save", &[ks(CMD, Key::S)], true,
-        "Flush the sidecar and write what fits in place into the .json"),
+        "Write every unsaved change into the file. Until then the file on disk is unchanged; closing or opening another file asks first"),
     // ---- Help
     act(Some(Cmd::Palette), Group::Help, "Command palette", &[ks(CMD_SHIFT, Key::P)], true,
         "Every command, searchable by name"),
@@ -327,19 +328,6 @@ pub fn fold_keys() -> String {
         .iter()
         .find(|a| a.group == Group::Text && a.name == "Fold / unfold")
         .map_or_else(String::new, Action::keys_text)
-}
-
-/// One line per keyed action of `group` (except `skip`): "Enter / F2: Edit the selected value".
-pub fn group_keys(group: Group, skip: Cmd) -> String {
-    ACTIONS
-        .iter()
-        .filter(|a| a.group == group && a.cmd != Some(skip))
-        .filter_map(|a| {
-            let k = a.keys_text();
-            (!k.is_empty()).then(|| format!("{k}: {}", a.name))
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 /// Tooltip text: "Ctrl+J — help".

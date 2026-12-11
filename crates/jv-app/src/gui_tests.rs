@@ -184,22 +184,12 @@ fn a_missing_file_shows_an_error_not_a_panic() {
     assert!(e.starts_with("Could not open"), "{e}");
 }
 
-/// Tree view, editor mode, select the `row`-th row (1 = first child of the root) and edit its
-/// value to `value` through F2 and the dialog's "Save to sidecar", as a user would.
+/// Tree view, select the `row`-th row (1 = first child of the root) and edit its value to
+/// `value` through F2 and the dialog's "Apply", as a user would (no mode to switch on).
 #[track_caller]
 fn edit_value(h: &mut Harness<'_, App>, row: usize, value: &str) {
     h.key_press_modifiers(Modifiers::COMMAND, Key::Num1);
     h.run_steps(2);
-    if !h.state().editing {
-        h.key_press_modifiers(Modifiers::COMMAND, Key::E);
-        h.run_steps(3);
-    }
-    assert!(
-        h.state().editing,
-        "Ctrl+E: editor mode
-{}",
-        dump(h)
-    );
     // The first Down selects the root row, each further one the next row.
     for _ in 0..=row {
         h.key_press(Key::ArrowDown);
@@ -218,7 +208,7 @@ fn edit_value(h: &mut Harness<'_, App>, row: usize, value: &str) {
     h.get_by(|n| n.role() == egui::accesskit::Role::MultilineTextInput || n.is_focused())
         .type_text(value);
     h.run_steps(2);
-    h.get_by_label("Save to sidecar").click();
+    h.get_by_label("Apply").click();
     h.run_steps(3);
     assert!(h.state().dialog.is_none(), "{}", dump(h));
 }
@@ -231,27 +221,34 @@ fn sidecar_of(f: &std::path::Path) -> PathBuf {
     jv_core::edit::sidecar::beside(f)
 }
 
-/// Retest "edit + commit": tree, editor mode, F2 on a value, new value, save to the sidecar,
-/// Commit to .json; the file on disk has the new value and the sidecar is gone.
+/// A save has finished and the file is open again.
+fn saved(a: &App) -> bool {
+    a.save.is_none() && a.doc.is_some() && pending(a) == 0
+}
+
+/// Retest "edit + save": tree, F2 on a value, new value, Apply, Ctrl+S; the file on disk has
+/// exactly the new bytes and the crash-recovery sidecar is gone.
 #[test]
-fn editing_a_value_and_committing_writes_the_file() {
+fn editing_a_value_and_saving_writes_the_file() {
     let f = fixture("edit.json", r#"{"version": 41, "name": "x"}"#);
     let mut h = harness(Some(f.clone()));
     settle(&mut h, "index finished", indexed);
     edit_value(&mut h, 1, "42");
     assert_eq!(pending(h.state()), 1);
-    assert!(sidecar_of(&f).exists(), "the edit is kept in the sidecar");
+    assert!(
+        sidecar_of(&f).exists(),
+        "the edit is journalled for crash recovery"
+    );
 
-    h.get_by_label("Commit to .json").click();
-    settle(&mut h, "commit finished", |a| pending(a) == 0);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    settle(&mut h, "save finished", saved);
     let on_disk = std::fs::read_to_string(&f).unwrap();
-    let v: serde_json::Value = serde_json::from_str(&on_disk).unwrap();
-    assert_eq!(v["version"], 42, "{on_disk}");
-    assert_eq!(v["name"], "x");
+    assert_eq!(on_disk, r#"{"version": 42, "name": "x"}"#, "byte-exact");
     assert!(
         !sidecar_of(&f).exists(),
-        "the sidecar is removed after the commit"
+        "the sidecar is removed after the save"
     );
+    assert_eq!(h.state().title_text(), "edit.json — jsonviewer");
 }
 
 /// Steps until the UI map file contains every one of `needles` (it is rewritten at most every
@@ -341,7 +338,7 @@ fn clickables(h: &Harness<'_, App>) -> Vec<(String, Rect)> {
 }
 
 /// Retest "toolbar at 840 px": no two buttons of the toolbar or the search bar overlap or
-/// stick out of the window, in either view, editor mode on or off.
+/// stick out of the window, in either view, formatted or not.
 #[test]
 fn toolbar_buttons_never_overlap_in_a_narrow_window() {
     let f = fixture("narrow.json", r#"{"a":[1,2,3],"b":{"c":"d"}}"#);
@@ -351,7 +348,7 @@ fn toolbar_buttons_never_overlap_in_a_narrow_window() {
     h.run_steps(3);
     for width in [1100.0, 840.0] {
         h.set_size(egui::vec2(width, 760.0));
-        for (view, editing) in [
+        for (view, formatted) in [
             (Key::Num1, false),
             (Key::Num2, false),
             (Key::Num1, true),
@@ -359,9 +356,7 @@ fn toolbar_buttons_never_overlap_in_a_narrow_window() {
         ] {
             h.key_press_modifiers(Modifiers::COMMAND, view);
             h.run_steps(2);
-            if h.state().editing != editing {
-                h.key_press_modifiers(Modifiers::COMMAND, Key::E);
-            }
+            h.state_mut().formatted = Some(formatted);
             h.run_steps(4);
             let bars: Vec<(String, Rect)> = clickables(&h)
                 .into_iter()
@@ -371,14 +366,14 @@ fn toolbar_buttons_never_overlap_in_a_narrow_window() {
             for (i, (an, a)) in bars.iter().enumerate() {
                 assert!(
                     a.right() <= width + 0.5,
-                    "{width} px, {view:?}, editing {editing}: {an:?} sticks out ({a:?})\n{}",
+                    "{width} px, {view:?}, formatted {formatted}: {an:?} sticks out ({a:?})\n{}",
                     dump(&h)
                 );
                 for (bn, b) in &bars[i + 1..] {
                     let o = a.intersect(*b);
                     assert!(
                         !(o.width() > 1.0 && o.height() > 1.0),
-                        "{width} px, {view:?}, editing {editing}: {an:?} {a:?} overlaps {bn:?} {b:?}"
+                        "{width} px, {view:?}, formatted {formatted}: {an:?} {a:?} overlaps {bn:?} {b:?}"
                     );
                 }
             }
@@ -410,30 +405,42 @@ fn a_second_window_on_the_same_file_leaves_the_first_ones_edits_alone() {
         b.query_by_label("Set sidecar aside (.bak)").is_none(),
         "a live sidecar is never set aside"
     );
-    b.key_press_modifiers(Modifiers::COMMAND, Key::E);
+    // F2 in B: refused, with the reason.
+    b.key_press_modifiers(Modifiers::COMMAND, Key::Num1);
+    b.run_steps(2);
+    b.key_press(Key::ArrowDown);
+    b.key_press(Key::ArrowDown);
+    b.run_steps(2);
+    b.key_press(Key::F2);
     b.run_steps(3);
-    assert!(!b.state().editing, "{:?}", b.state().status);
+    assert!(b.state().dialog.is_none(), "{:?}", b.state().status);
+    assert_eq!(pending(b.state()), 0);
     drop(b);
 
-    a.get_by_label("Commit to .json").click();
-    settle(&mut a, "A committed", |s| pending(s) == 0);
+    a.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    settle(&mut a, "A saved", saved);
     let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
     assert_eq!(v["v"], 11);
     assert_eq!(v["w"], 2);
 }
 
-/// New-user test: a read-only file refuses editor mode up front, with the reason on screen.
+/// New-user test: a read-only file refuses editing up front, with the reason on screen.
 #[test]
-fn a_read_only_file_refuses_editor_mode_with_the_reason() {
+fn a_read_only_file_refuses_editing_with_the_reason() {
     let f = fixture("ro.json", r#"{"a": 1}"#);
     let mut perm = std::fs::metadata(&f).unwrap().permissions();
     perm.set_readonly(true);
     std::fs::set_permissions(&f, perm.clone()).unwrap();
     let mut h = harness(Some(f.clone()));
     settle(&mut h, "index finished", indexed);
-    h.key_press_modifiers(Modifiers::COMMAND, Key::E);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Num1);
+    h.run_steps(2);
+    h.key_press(Key::ArrowDown);
+    h.key_press(Key::ArrowDown);
+    h.run_steps(2);
+    h.key_press(Key::F2);
     h.run_steps(3);
-    let editing = h.state().editing;
+    let editing = h.state().dialog.is_some();
     let on_screen = shows(&h, "read-only");
     let tree = dump(&h);
     #[allow(clippy::permissions_set_readonly_false)]
@@ -443,7 +450,7 @@ fn a_read_only_file_refuses_editor_mode_with_the_reason() {
     if editing && std::fs::OpenOptions::new().write(true).open(&f).is_ok() && cfg!(unix) {
         return;
     }
-    assert!(!editing, "editor mode refused");
+    assert!(!editing, "editing refused");
     assert!(on_screen, "the reason is on screen\n{tree}");
 }
 
@@ -456,11 +463,11 @@ fn undoing_the_only_edit_removes_the_sidecar() {
     settle(&mut h, "index finished", indexed);
     edit_value(&mut h, 2, "3");
     assert_eq!(pending(h.state()), 1);
-    assert!(shows(&h, "uncommitted modification"), "{}", dump(&h));
+    assert!(shows(&h, "Unsaved changes"), "{}", dump(&h));
     h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
     settle(&mut h, "undone", |a| pending(a) == 0);
     assert!(!sidecar_of(&f).exists());
-    assert!(!shows(&h, "uncommitted modification"), "{}", dump(&h));
+    assert!(!shows(&h, "Unsaved changes"), "{}", dump(&h));
     assert_eq!(std::fs::read_to_string(&f).unwrap(), body);
 }
 
@@ -475,6 +482,8 @@ fn ctrl_g_then_ctrl_1_selects_the_text_cursors_node_in_the_tree() {
     let mut h = harness(Some(f));
     settle(&mut h, "index finished", indexed);
     h.key_press_modifiers(Modifiers::COMMAND, Key::Num2);
+    // The pretty-printed layout (a multi-line file opens with its real bytes).
+    h.state_mut().formatted = Some(true);
     h.run_steps(3);
     // Every value on its own line, as in the file (the default puts {"c": 2, "d": 3} on one).
     if h.state().inline {
@@ -567,10 +576,7 @@ fn the_palette_greys_out_what_cannot_run_and_says_why() {
     h.run_steps(3);
     assert!(!h.state().palette.open);
     let status = h.state().status.as_ref().map(|(m, _)| m.clone());
-    assert_eq!(
-        status.as_deref(),
-        Some("Turn on editor mode first (Ctrl+E)")
-    );
+    assert_eq!(status.as_deref(), Some("Open a file first"));
 }
 
 #[test]
@@ -762,9 +768,9 @@ fn delete_in_the_text_view_removes_the_cursors_value() {
     let mut h = harness(Some(f));
     settle(&mut h, "index finished", indexed);
     assert!(h.state().text_view);
-    h.key_press_modifiers(Modifiers::COMMAND, Key::E);
-    h.run_steps(3);
-    assert!(h.state().editing, "{}", status(h.state()));
+    // Node deletion from the text view (the formatted layout).
+    h.state_mut().formatted = Some(true);
+    h.run_steps(2);
     if h.state().inline {
         h.get_by_label("Short arrays on one line").click();
         h.run_steps(3);
@@ -880,14 +886,12 @@ fn a_380_px_window_keeps_the_toolbar_status_bar_and_jq_help_usable() {
     settle(&mut h, "index finished", indexed);
     let (width, height) = (380.0, 700.0);
     h.set_size(egui::vec2(width, height));
-    for (view, editing) in [(Key::Num2, false), (Key::Num1, false), (Key::Num2, true)] {
+    for (view, formatted) in [(Key::Num2, true), (Key::Num1, true), (Key::Num2, false)] {
         h.key_press_modifiers(Modifiers::COMMAND, view);
         h.run_steps(2);
-        if h.state().editing != editing {
-            h.key_press_modifiers(Modifiers::COMMAND, Key::E);
-        }
+        h.state_mut().formatted = Some(formatted);
         h.run_steps(4);
-        let what = format!("{view:?}, editing {editing}");
+        let what = format!("{view:?}, formatted {formatted}");
         // Every toolbar button there and inside the window (on a second row if need be).
         let bar: Vec<_> = clickables(&h)
             .into_iter()
@@ -897,7 +901,7 @@ fn a_380_px_window_keeps_the_toolbar_status_bar_and_jq_help_usable() {
             "Open…",
             "Search",
             "Query (jq)",
-            "Edit",
+            "Undo",
             "Light theme",
             "No mmap",
         ] {
@@ -973,6 +977,8 @@ fn a_search_hit_is_selected_in_its_line() {
     let mut h = harness(Some(f));
     settle(&mut h, "index finished", indexed);
     assert!(h.state().text_view);
+    // The pretty-printed layout (a multi-line file opens with its real bytes).
+    h.state_mut().formatted = Some(true);
     h.key_press_modifiers(Modifiers::COMMAND, Key::F);
     h.run_steps(3);
     h.get_by_role(egui::accesskit::Role::TextInput)

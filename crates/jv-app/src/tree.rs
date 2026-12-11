@@ -302,14 +302,11 @@ impl OpenDoc {
             .selected
             .as_ref()
             .and_then(|p| self.rows.row_of(p));
-        // In editor mode Enter / F2 edits and Insert / Delete modify; in viewer mode they do
-        // nothing
-        // (Enter toggles), so nothing gets modified by accident.
+        // F2 edits and Insert / Delete modify (when the view allows editing); Enter toggles.
         let (edit, ins_after, ins_into, del) = if editing {
             ui.input_mut(|i| {
                 (
-                    i.consume_key(Modifiers::NONE, Key::Enter)
-                        || i.consume_key(Modifiers::NONE, Key::F2),
+                    i.consume_key(Modifiers::NONE, Key::F2),
                     i.consume_key(Modifiers::NONE, Key::Insert),
                     i.consume_key(Modifiers::SHIFT, Key::Insert),
                     i.consume_key(Modifiers::NONE, Key::Delete),
@@ -589,7 +586,7 @@ impl OpenDoc {
             }
             if editing {
                 ui.separator();
-                if ui.button("Edit (Enter / F2)").clicked() {
+                if ui.button("Edit (F2)").clicked() {
                     actions.push(TreeAction::Edit(path.clone()));
                     ui.close();
                 }

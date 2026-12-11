@@ -248,8 +248,8 @@ impl EditDialog {
                 ui.horizontal(|ui| {
                     let ok = self.error.is_none() || self.value.is_empty() && too_big;
                     save = ui
-                        .add_enabled(ok, egui::Button::new("Save to sidecar"))
-                        .on_hover_text("Ctrl+Enter — the .json stays untouched")
+                        .add_enabled(ok, egui::Button::new("Apply"))
+                        .on_hover_text("Ctrl+Enter — the file on disk changes only when you save (Ctrl+S)")
                         .clicked();
                     cancel = ui.button("Cancel").on_hover_text("Esc").clicked();
                 });

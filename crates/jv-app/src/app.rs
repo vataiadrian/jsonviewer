@@ -1,10 +1,12 @@
 use crate::actions::{Cmd, tip};
 use crate::doc::{CLIPBOARD_LIMIT, OpenDoc};
 use crate::edit_ui::{DialogResult, EditDialog};
+use crate::editing::{Structure, is_dirty, structure};
 use crate::finalize::{OfferChoice, ShiftJob, ShiftOffer};
 use crate::measure::Measure;
 use crate::query::{Planning, Purpose, QueryUi, ReadyMutation, Replacement, edit_key};
 use crate::restore::Snapshot;
+use crate::save_ui::{After, Choice, SaveJob};
 use crate::tree::{TreeAction, palette};
 use crate::util::{count, group, human_bytes, memory};
 use crate::watch::{FileState, FileWatch, WATCH_INTERVAL};
@@ -21,7 +23,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-/// Orange: marks uncommitted modifications (those living only in the sidecar).
+/// Orange: marks unsaved changes.
 const PENDING: egui::Color32 = egui::Color32::from_rgb(0xF0, 0x8C, 0x1A);
 
 /// State of a background export ("Save as").
@@ -298,9 +300,32 @@ pub struct App {
     /// "Hide": a notice of that kind does not come back until the next open (with an
     /// active log it would otherwise return every 1.5 s).
     muted: Vec<NoticeKind>,
-    /// Editor mode (Ctrl+E). Viewer mode by default: Enter navigates, nothing is modified, the file
-    /// is not locked.
-    pub editing: bool,
+    /// The text view's "Formatted" mode: pretty-printed and read-only. `None`: automatic (on
+    /// for a one-line, minified file, see [`Self::one_line`]). Reset when another file opens.
+    pub formatted: Option<bool>,
+    /// The open file is one long line (minified): the automatic choice for `formatted`.
+    one_line: bool,
+    /// Something was typed into the formatted (read-only) view: offer the real bytes.
+    pub formatted_hint: bool,
+    /// "Save changes to X?" is open, with what runs after the answer.
+    pub unsaved_prompt: Option<After>,
+    /// The running save (the document is closed meanwhile).
+    pub save: Option<SaveJob>,
+    /// A planned save waits for "drop the undo history?" to be answered.
+    undo_warning: Option<(
+        crate::save_ui::engine::SaveInput,
+        crate::save_ui::engine::SavePlan,
+        After,
+    )>,
+    /// The last save failed: shown until dismissed.
+    pub save_error: Option<String>,
+    /// Crash recovery: unsaved changes were restored from the sidecar at open (Keep / Discard).
+    pub restored: Option<Restored>,
+    /// The next open is a reopen of our own (after a save or a cancelled save): a sidecar it
+    /// finds holds this session's changes, not a crash's.
+    quiet_reopen: bool,
+    /// A window close was sent (after the unsaved changes were dealt with).
+    pub closing: bool,
     dialog: Option<EditDialog>,
     confirm_discard: bool,
     /// The inapplicable-sidecar bar is hidden ("Open without it").
@@ -321,6 +346,29 @@ pub struct App {
     pub palette: crate::actions::Palette,
     /// The keyboard shortcut sheet (F1).
     pub shortcuts_open: bool,
+}
+
+/// The restore bar's content.
+#[derive(Clone, Debug)]
+pub struct Restored {
+    /// "5 min ago": when the sidecar was last written.
+    pub when: String,
+    pub torn: bool,
+}
+
+/// One long line (a minified file): no line break in the first 64 KiB, other than a final one.
+fn one_line(d: &OpenDoc) -> bool {
+    const PROBE: u64 = 1 << 16;
+    let len = d.src.base.len();
+    let w = jv_core::bytes::ByteSource::window(
+        &d.src.base,
+        0,
+        usize::try_from(PROBE.min(len)).unwrap_or(0),
+    );
+    let b = w.bytes();
+    let b = b.range(..).unwrap_or_default();
+    let b = if len <= PROBE { b.trim_ascii_end() } else { b };
+    !b.is_empty() && !b.contains(&b'\n')
 }
 
 impl App {
@@ -384,7 +432,16 @@ impl App {
             },
             notice: None,
             muted: Vec::new(),
-            editing: false,
+            formatted: None,
+            one_line: false,
+            formatted_hint: false,
+            unsaved_prompt: None,
+            save: None,
+            undo_warning: None,
+            save_error: None,
+            restored: None,
+            quiet_reopen: false,
+            closing: false,
             dialog: None,
             confirm_discard: false,
             conflict_hidden: false,
@@ -403,7 +460,13 @@ impl App {
         app
     }
 
+    /// Opens `path`, asking first if the open document has unsaved changes.
     pub fn open(&mut self, path: PathBuf) {
+        self.request(After::Open(path));
+    }
+
+    fn open_now(&mut self, path: PathBuf) {
+        self.formatted = None;
         self.search = SearchUi {
             case_insensitive: self.search.case_insensitive,
             scope: self.search.scope,
@@ -422,6 +485,14 @@ impl App {
             self.flash("Tail shift in progress — wait for it to finish");
             return false;
         }
+        if self.save.is_some() {
+            self.flash("Saving — wait for it to finish");
+            return false;
+        }
+        let quiet = std::mem::take(&mut self.quiet_reopen);
+        self.restored = None;
+        self.formatted_hint = false;
+        self.unsaved_prompt = None;
         self.shift_offer = None;
         self.search.handle = None; // Drop → cancel
         self.query.reset(); // Drop → the worker is killed
@@ -447,6 +518,20 @@ impl App {
             self.pending_snapshot = snap;
             return false;
         }
+        // An interrupted save is finished (or rolled back) before the file is mapped.
+        let recovered = match crate::save_ui::engine::recover(&path) {
+            Ok(crate::save_ui::engine::Recovered::Nothing) => None,
+            Ok(crate::save_ui::engine::Recovered::RolledForward) => {
+                Some("An interrupted save was completed from its journal".to_owned())
+            }
+            Ok(crate::save_ui::engine::Recovered::Discarded) => Some(
+                "An interrupted save was rolled back — the file is as it was before it".to_owned(),
+            ),
+            Err(e) => Some(format!(
+                "An interrupted save could not be recovered: {}",
+                crate::save_ui::describe_error(&e).unwrap_or_default()
+            )),
+        };
         let ctx = self.ctx.clone();
         let pread =
             self.session_pread || (!self.force_mmap && (self.force_pread || self.prefer_pread));
@@ -462,23 +547,25 @@ impl App {
                 let loaded = d.edit.loaded;
                 let conflict = d.edit.conflict.is_some();
                 self.commit_note = d.edit.recovered.clone();
+                self.one_line = one_line(&d);
+                // A sidecar at open: only a crash leaves one behind now (a close asks to save or
+                // drop the changes). Ask whether to keep what it restored.
+                if !conflict
+                    && !quiet
+                    && let Some((_, torn)) = loaded
+                {
+                    let when = d
+                        .edit
+                        .sidecar_path()
+                        .and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+                        .map_or_else(|| "earlier".to_owned(), crate::save_ui::ago);
+                    self.restored = Some(Restored { when, torn });
+                }
                 self.doc = Some(d);
                 self.error = None;
                 self.pending_snapshot = None;
-                if conflict {
-                    self.editing = false;
-                } else if let Some((n, torn)) = loaded {
-                    // Existing sidecar: switch to editor mode automatically.
-                    self.editing = true;
-                    self.flash(format!(
-                        "Sidecar loaded: {} — editor mode{}",
-                        count(n as u64, "uncommitted modification"),
-                        if torn {
-                            " (corrupted journal tail truncated)"
-                        } else {
-                            ""
-                        }
-                    ));
+                if let Some(m) = recovered {
+                    self.flash(m);
                 }
                 true
             }
@@ -494,8 +581,50 @@ impl App {
         }
     }
 
-    /// F5: re-reads the file, keeping the view (expanded branches, selection, position).
+    /// F5: re-reads the file, keeping the view, asking first if there are unsaved changes.
     pub fn reload(&mut self) {
+        self.request(After::Reload);
+    }
+
+    /// Runs `after` now, or asks "Save changes?" first if the document has unsaved changes.
+    pub fn request(&mut self, after: After) {
+        if after == After::Nothing {
+            return;
+        }
+        if self.save.is_some() {
+            if after == After::Close {
+                if let Some(j) = &mut self.save {
+                    j.after = After::Close;
+                }
+                self.flash("Saving — the window closes when the save finishes");
+            } else {
+                self.flash("Saving — wait for it to finish");
+            }
+            return;
+        }
+        if self.doc.as_ref().is_some_and(is_dirty) {
+            self.unsaved_prompt = Some(after);
+            return;
+        }
+        self.perform(after);
+    }
+
+    /// Runs a pending action once the unsaved changes are dealt with.
+    fn perform(&mut self, after: After) {
+        match after {
+            After::Nothing => {}
+            After::Close => {
+                self.allow_close = true;
+                self.closing = true;
+                self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            After::Open(p) => self.open_now(p),
+            After::Reload => self.reload_now(),
+        }
+    }
+
+    /// [`Self::reload`] without the question.
+    fn reload_now(&mut self) {
         let Some(path) = self
             .doc
             .as_ref()
@@ -547,7 +676,7 @@ impl App {
             && matches!(&st, FileState::Modified(s) if s.len < d.stamp.len)
         {
             self.session_pread = true;
-            self.reload();
+            self.reload_now();
             self.flash(
                 "The file shrank on disk — the memory mapping was released, reopened in pread mode",
             );
@@ -730,7 +859,6 @@ impl App {
             Cmd::Shortcuts => !dialogs && !self.palette.open,
             // The palette's text field keeps Ctrl+Z etc.
             _ if overlay => false,
-            Cmd::Editing => !dialogs,
             Cmd::Undo | Cmd::Redo | Cmd::Save => !dialogs && !fields,
             Cmd::NextHit => self.search.open && !fields,
             _ => true,
@@ -768,16 +896,16 @@ impl App {
                     Ok(())
                 }
             }
-            Cmd::Editing => need_doc(),
+            Cmd::Formatted => need_doc(),
             Cmd::Undo => match doc {
-                Some(d) if self.editing && d.src.map.pending() > 0 => Ok(()),
-                Some(_) if self.editing => Err("Nothing to undo"),
-                _ => Err("Turn on editor mode first (Ctrl+E)"),
+                Some(d) if d.src.map.pending() > 0 => Ok(()),
+                Some(_) => Err("Nothing to undo"),
+                None => Err("Open a file first"),
             },
             Cmd::Redo => match doc {
-                Some(d) if self.editing && d.src.map.can_redo() => Ok(()),
-                Some(_) if self.editing => Err("Nothing to redo"),
-                _ => Err("Turn on editor mode first (Ctrl+E)"),
+                Some(d) if d.src.map.can_redo() => Ok(()),
+                Some(_) => Err("Nothing to redo"),
+                None => Err("Open a file first"),
             },
             Cmd::Save => need_doc(),
         }
@@ -844,10 +972,10 @@ impl App {
                 self.query.help = true;
             }
             Cmd::JqManual => ctx.open_url(egui::OpenUrl::new_tab(crate::actions::JQ_MANUAL)),
-            Cmd::Editing => self.toggle_editing(),
+            Cmd::Formatted => self.set_formatted(!self.formatted_on()),
             Cmd::Undo => self.undo(),
             Cmd::Redo => self.redo(),
-            Cmd::Save => self.save_sidecar(),
+            Cmd::Save => self.request_save(After::Nothing),
             Cmd::Palette => self.palette.toggle(),
             Cmd::Shortcuts => self.shortcuts_open = !self.shortcuts_open,
         }
@@ -863,23 +991,18 @@ impl App {
     }
 
     fn query_panel(&mut self, ui: &mut egui::Ui) {
+        let refusal = self.edit_refusal();
         let Some(d) = &self.doc else { return };
         let target = QueryUi::target(d, self.query.scope);
-        let can_replace = if !self.editing {
-            Err("Turn on editing first (Ctrl+E)")
-        } else {
-            d.edit_blocker().map_or(Ok(()), Err)
-        };
-        let can_mutate = if !self.editing {
-            Err("Turn on editing first (Ctrl+E)")
-        } else if let Some(b) = d.edit_blocker() {
+        let can_replace = refusal.map_or(Ok(()), Err);
+        let can_mutate = if let Some(b) = refusal {
             Err(b)
         } else if d.indexing() || !d.skel.complete {
             Err("The document is still being indexed")
         } else {
             Ok(())
         };
-        // A transformed export leaves the document alone: no editing mode needed.
+        // A transformed export leaves the document alone.
         let can_mutate_export = if d.indexing() || !d.skel.complete {
             Err("The document is still being indexed")
         } else {
@@ -990,8 +1113,20 @@ impl App {
 
     fn handle_actions(&mut self, ctx: &egui::Context, actions: Vec<TreeAction>) {
         for a in actions {
+            let edit = matches!(
+                a,
+                TreeAction::Edit(_)
+                    | TreeAction::InsertAfter(_)
+                    | TreeAction::InsertInto(_)
+                    | TreeAction::Delete(_)
+            );
+            if edit && let Some(d) = &mut self.doc {
+                // The read-only attribute may have been cleared since the file was opened.
+                d.refresh_access();
+            }
+            let refusal = self.edit_refusal();
+            let editing = refusal.is_none();
             let Some(d) = &mut self.doc else { return };
-            let editing = self.editing && d.edit_blocker().is_none();
             match a {
                 TreeAction::Edit(p) if editing => {
                     self.dialog = EditDialog::edit(d, &p);
@@ -1022,7 +1157,11 @@ impl App {
                 TreeAction::Edit(_)
                 | TreeAction::InsertAfter(_)
                 | TreeAction::InsertInto(_)
-                | TreeAction::Delete(_) => {}
+                | TreeAction::Delete(_) => {
+                    if let Some(why) = refusal {
+                        self.flash(format!("Cannot edit: {why}"));
+                    }
+                }
                 TreeAction::CopyPath(p) => {
                     if let Some(s) = d.json_path(&p) {
                         ctx.copy_text(s.clone());
@@ -1135,28 +1274,39 @@ impl App {
 
     // ---------------- Editing (E1) ----------------
 
-    fn toggle_editing(&mut self) {
-        let Some(d) = &mut self.doc else { return };
-        if !self.editing {
-            // The read-only attribute may have been cleared since the file was opened.
-            d.refresh_access();
+    /// Why the document cannot be edited now (`None`: it can). Tree edits (F2 / Insert /
+    /// Delete) need a clean structure: after text edits the tree is stale until re-indexed.
+    pub fn edit_refusal(&self) -> Option<&'static str> {
+        if self.save.is_some() {
+            return Some("saving — wait for it to finish");
         }
-        let d = &*d;
-        if !self.editing
-            && let Some(why) = d.edit_blocker()
-        {
-            self.flash(format!("Cannot enable editor mode: {why}"));
-            return;
+        let Some(d) = &self.doc else {
+            return Some("open a file first");
+        };
+        if let Some(b) = d.edit_blocker() {
+            return Some(b);
         }
-        self.editing = !self.editing;
-        let pending = d.src.map.pending();
-        self.flash(match (self.editing, pending) {
-            (true, _) => "Editor mode (Enter: edit)".to_owned(),
-            (false, 0) => "Viewer mode".to_owned(),
-            (false, n) => format!(
-                "Viewer mode ({} in the sidecar)",
-                count(n as u64, "modification")
-            ),
+        match structure(d) {
+            Structure::Clean => None,
+            Structure::Stale { .. } => {
+                Some("the tree is being updated after the text edits — try again in a moment")
+            }
+        }
+    }
+
+    /// Whether the text view shows the formatted (pretty-printed, read-only) layout.
+    pub fn formatted_on(&self) -> bool {
+        self.formatted.unwrap_or(self.one_line)
+    }
+
+    fn set_formatted(&mut self, on: bool) {
+        self.formatted = Some(on);
+        self.formatted_hint = false;
+        self.text_view = true;
+        self.flash(if on {
+            "Formatted: pretty-printed and read-only"
+        } else {
+            "Real bytes: the file's own text, editable"
         });
     }
 
@@ -1166,15 +1316,15 @@ impl App {
             Some(l) => {
                 let left = d.src.map.pending();
                 let tail = if left == 0 {
-                    " — no modifications left, sidecar deleted, file unlocked".to_owned()
+                    " — no unsaved changes left".to_owned()
                 } else {
                     String::new()
                 };
                 format!("Undone: {l}{tail}")
             }
             None if d.src.map.pending() > 0 => {
-                "Modifications from before the last commit can no longer be undone one by one \
-                 (\"Discard sidecar…\" drops them all)"
+                "Changes from before the last save can no longer be undone one by one \
+                 (\"Discard changes…\" drops them all)"
                     .to_owned()
             }
             None => "Nothing to undo".to_owned(),
@@ -1193,189 +1343,115 @@ impl App {
         self.flash(msg);
     }
 
-    /// Ctrl+S: makes the sidecar durable, then (in editor mode, with a finished index) writes the
-    /// in-place-writable modifications into the .json (E2).
-    fn save_sidecar(&mut self) {
-        let Some(d) = &self.doc else { return };
-        let t = Instant::now();
-        let flushed = d.flush_sidecar();
-        if self.editing && d.commit_blocker().is_none() && self.export.is_none() {
-            self.commit_in_place();
+    // ---------------- Saving ----------------
+
+    /// Ctrl+S: writes every change into the file on a background thread, then runs `after` (a
+    /// close or open that asked first). Nothing to save: `after` runs right away.
+    pub fn request_save(&mut self, after: After) {
+        if self.save.is_some() {
+            self.flash("Already saving");
             return;
         }
-        let msg = match flushed {
-            Ok(true) => format!(
-                "Sidecar written to disk ({:.1} ms) — the .json is unchanged{}",
-                t.elapsed().as_secs_f64() * 1000.0,
-                d.commit_blocker()
-                    .map_or(String::new(), |b| format!(" ({b})"))
-            ),
-            Ok(false) => "No uncommitted modifications".to_owned(),
-            Err(e) => format!("Cannot write the sidecar: {e}"),
-        };
-        self.flash(msg);
-    }
-
-    /// "Commit to .json" (E2): classes A / D in place, with an undo
-    /// journal.
-    /// The change watcher does not report our own write as an external change (detached before,
-    /// re-armed with the new fingerprint afterwards).
-    fn commit_in_place(&mut self) -> bool {
+        let Some(d) = &mut self.doc else { return };
+        if !is_dirty(d) {
+            self.flash("No unsaved changes");
+            self.perform(after);
+            return;
+        }
         if self.export.is_some() {
-            self.flash("Not writing to the .json during an export — wait for it to finish");
-            return false;
+            self.flash("Not saving during an export — wait for it to finish");
+            return;
         }
-        // A running search would read the old bytes: stop it, the hits are stale.
+        d.refresh_access();
+        if d.edit.read_only {
+            self.save_error = Some(format!(
+                "{} is read-only, so it cannot be saved. Use \"Save as…\" to write the changes \
+                 to another file, or clear its read-only attribute and save again. Your changes \
+                 are kept.",
+                crate::save_ui::file_name(&d.path)
+            ));
+            return;
+        }
+        let input = crate::editing::save_input(d);
+        match crate::save_ui::engine::plan(&input, false) {
+            Err(e) => self.save_error = crate::save_ui::describe_error(&e),
+            Ok(plan) if plan.undo_dropped => self.undo_warning = Some((input, plan, after)),
+            Ok(plan) => self.run_save(input, plan, after),
+        }
+    }
+
+    /// Closes the document (mapping, lock, sidecar writer) and starts the save engine on it.
+    fn run_save(
+        &mut self,
+        input: crate::save_ui::engine::SaveInput,
+        plan: crate::save_ui::engine::SavePlan,
+        after: After,
+    ) {
+        let Some(d) = &mut self.doc else { return };
+        let snap = Some(d.snapshot());
+        let sidecar = d.edit.sidecar_path().map(std::path::Path::to_path_buf);
+        // A cancelled or failed save reopens the file with the changes from the sidecar.
+        if let Err(e) = d.flush_sidecar() {
+            self.save_error = Some(format!(
+                "The changes cannot be secured before saving ({e}) — nothing was written"
+            ));
+            return;
+        }
         self.search.handle = None;
         self.mark_search_stale();
-        let Some(d) = &mut self.doc else { return false };
         self.watch.unwatch();
-        let r = d.commit_in_place();
-        self.watch.watch(d.path.clone(), d.stamp);
-        let pending = d.src.map.pending();
+        self.dialog = None;
+        self.formatted_hint = false;
+        let path = input.path.clone();
+        self.doc = None;
+        match SaveJob::spawn(input, plan, after, snap, sidecar, self.ctx.clone()) {
+            Ok(j) => self.save = Some(j),
+            Err(e) => {
+                self.quiet_reopen = true;
+                self.open_with(path, None);
+                self.save_error = Some(e);
+            }
+        }
+    }
+
+    /// A finished save: reopen the file (view kept), then run what waited for it.
+    fn poll_save(&mut self) {
+        let Some(r) = self.save.as_ref().and_then(SaveJob::try_take) else {
+            return;
+        };
+        let Some(job) = self.save.take() else { return };
+        let secs = job.started.elapsed().as_secs_f64();
+        let name = job.name();
+        self.quiet_reopen = true;
         match r {
-            Ok(s) => {
-                let head = if s.written == 0 {
-                    "No modifications writable in place".to_owned()
-                } else {
-                    format!(
-                        "Saved in place ({:.1} ms, 0 GB copied): {}, {}",
-                        s.ms,
-                        count(s.written as u64, "section"),
-                        human_bytes(s.bytes)
-                    )
-                };
-                self.commit_note = (!s.remaining.is_empty()).then(|| {
-                    let mut lines: Vec<String> = s
-                        .remaining
-                        .iter()
-                        .take(5)
-                        .map(|(p, why)| format!("{p}: {why}"))
-                        .collect();
-                    if s.remaining.len() > 5 {
-                        lines.push(format!("… and {} more", s.remaining.len() - 5));
-                    }
-                    format!(
-                        "{} still in the sidecar (not yet in the .json): {}",
-                        count(s.remaining.len() as u64, "section"),
-                        lines.join(" · ")
-                    )
-                });
-                let tail = if pending == 0 {
-                    " — everything is in the .json, sidecar deleted, lock released".to_owned()
-                } else {
-                    format!(
-                        " — {} still in the sidecar",
-                        count(pending as u64, "section")
-                    )
-                };
-                self.flash(format!("{head}{tail}"));
-                // The text view's line counts come from the index, which the save does not
-                // update: read the saved file again (the selection is kept).
-                if pending == 0
-                    && self.text_view
-                    && self.doc.as_ref().is_some_and(|d| !d.src.map.is_identity())
-                {
-                    self.reload();
-                    self.flash(format!("{head}{tail}"));
+            Ok(out) => {
+                // The file holds the changes: the crash-recovery journal is obsolete.
+                if let Some(side) = &job.sidecar {
+                    let _ = std::fs::remove_file(side);
                 }
-                true
+                if self.open_with(job.path.clone(), job.snap) {
+                    if let Some(d) = &mut self.doc {
+                        crate::editing::rebase_after_save(d, out.undo_stash);
+                    }
+                    self.commit_note = None;
+                    self.flash(format!(
+                        "Saved {name} ({}, {})",
+                        human_bytes(out.new_len),
+                        crate::finalize::secs(secs)
+                    ));
+                }
+                // The changes are in the file: what waited for the save goes on either way.
+                self.perform(job.after);
             }
             Err(e) => {
-                self.flash(format!("Commit failed: {e}"));
-                false
+                self.open_with(job.path.clone(), job.snap);
+                match crate::save_ui::describe_error(&e) {
+                    None => self.flash("Save cancelled — the file on disk is unchanged"),
+                    Some(m) => self.save_error = Some(m),
+                }
             }
         }
-    }
-
-    /// "Commit to .json" button (E2 + E3): first everything writable in
-    /// place (classes A / D / B); for the remaining grown spans the reflink fast path (if the
-    /// volume
-    /// supports block cloning), otherwise the tail-shift confirmation dialog. Ctrl+S does only the
-    /// first step.
-    fn finalize(&mut self) {
-        if !self.commit_in_place() {
-            return;
-        }
-        let Some(d) = &self.doc else { return };
-        let left = d.src.map.pending();
-        if left == 0 {
-            return;
-        }
-        let Some(side) = d.edit.sidecar_path().map(std::path::Path::to_path_buf) else {
-            return;
-        };
-        let dir = d
-            .path
-            .parent()
-            .map_or_else(|| PathBuf::from("."), std::path::Path::to_path_buf);
-        if let Some(cluster) = jv_core::edit::reflink::probe(&dir)
-            && self.finalize_reflink(cluster, &side)
-        {
-            return;
-        }
-        let Some(d) = &self.doc else { return };
-        match jv_core::edit::shift::ShiftPlan::new(&d.src, jv_core::edit::shift::CHUNK) {
-            Ok(plan) => {
-                self.shift_offer = Some(ShiftOffer::new(
-                    d.path.clone(),
-                    side,
-                    plan,
-                    d.src.map.add.clone(),
-                    left,
-                ));
-            }
-            Err(e) => self.flash(format!(
-                "The rest cannot be written to the .json: {e} — save it via export"
-            )),
-        }
-    }
-
-    /// Class C fast path: `.jvnew` from clones + bridges → commit point in the sidecar → atomic
-    /// swap
-    /// → reopen (the view is kept). `false`: failed, the tail-shift offer may follow.
-    fn finalize_reflink(&mut self, cluster: u64, side: &std::path::Path) -> bool {
-        use jv_core::edit::reflink;
-        let Some(d) = &mut self.doc else { return false };
-        let path = d.path.clone();
-        let out = reflink::new_path(&path);
-        let t = Instant::now();
-        #[cfg(any(windows, target_os = "linux"))]
-        let st = reflink::splice(&d.src, &path, &out, cluster, &reflink::BlockClone);
-        #[cfg(not(any(windows, target_os = "linux")))]
-        let st: std::io::Result<reflink::SpliceStats> = {
-            let _ = cluster;
-            Err(std::io::Error::other("no block cloning"))
-        };
-        let st = match st {
-            Ok(st) => st,
-            Err(e) => {
-                let _ = std::fs::remove_file(&out);
-                self.flash(format!("Reflink failed ({e}) — tail shift needed"));
-                return false;
-            }
-        };
-        let snap = d.snapshot();
-        self.search.handle = None;
-        self.mark_search_stale();
-        self.watch.unwatch();
-        self.doc = None; // mapping, lock, sidecar writer gone — before the rename
-        let r = reflink::install(&path, side, st.new_len, false);
-        let ok = self.open_with(path, Some(snap));
-        match r {
-            Ok(()) if ok => {
-                self.commit_note = None;
-                self.flash(format!(
-                    "Reflink: {:.0} ms · {} written · {} cloned — .json done, sidecar deleted, lock released",
-                    t.elapsed().as_secs_f64() * 1000.0,
-                    human_bytes(st.written),
-                    human_bytes(st.cloned)
-                ));
-            }
-            Ok(()) => {}
-            Err(e) => self.flash(format!("Reflink swap failed: {e}")),
-        }
-        true
+        self.quiet_reopen = false;
     }
 
     /// Starts the confirmed tail shift: the document (mapping, lock, sidecar writer) is dropped and
@@ -1489,9 +1565,7 @@ impl App {
             return;
         };
         if jv_core::edit::target::same_file(&d.path, &target) {
-            self.flash(
-                "You cannot export onto the original file — use \"Commit to .json\" to write it in place",
-            );
+            self.flash("You cannot export onto the original file — save it with Ctrl+S instead");
             return;
         }
         if let Some(why) = jv_core::edit::target::export_refusal(&d.path, &target) {
@@ -1567,28 +1641,30 @@ impl App {
         self.flash(msg);
     }
 
-    /// Orange bar for uncommitted modifications; conflict and lock notices; export progress.
+    /// The bars above the view: unsaved changes (or the crash-recovery restore), the
+    /// formatted-view hint, the inapplicable-sidecar and lock notices, export progress.
     fn edit_banner(&mut self, ui: &mut egui::Ui) {
         let Some(d) = &self.doc else { return };
-        let pending = d.src.map.pending();
+        let dirty = is_dirty(d);
         let conflict = d.edit.conflict.clone().filter(|_| !self.conflict_hidden);
         let guard_error = d.edit.guard_error.clone();
         let sidecar = d.edit.sidecar_path().map(|p| p.display().to_string());
-        let can_commit = match (d.commit_blocker(), self.export.is_some()) {
-            (Some(b), _) => Some(b.to_owned()),
-            (None, true) => Some("export in progress".to_owned()),
-            (None, false) => None,
-        };
         let note = self.commit_note.clone();
-        if pending == 0 && conflict.is_none() && self.export.is_none() {
+        let restored = self.restored.clone().filter(|_| dirty);
+        let hint = self.formatted_hint && self.text_view && self.formatted_on();
+        if !dirty && conflict.is_none() && self.export.is_none() && !hint {
             return;
         }
         let mut export = false;
-        let mut commit = false;
+        let mut save = false;
         let mut discard = false;
         let mut set_aside = false;
         let mut load_anyway = false;
         let mut cancel_export = false;
+        let mut keep = false;
+        let mut drop_restored = false;
+        let mut show_real = false;
+        let mut hide_hint = false;
         egui::Panel::top("edits").show(ui, |ui| {
             ui.add_space(2.0);
             if let Some(c) = &conflict {
@@ -1608,7 +1684,7 @@ impl App {
                                 "Applies the modifications to the file as it is now. Choose this \
                                  only if no other program has edited the .json since (a backup or \
                                  sync tool that only touched its date is fine): edits applied to \
-                                 changed content would corrupt it at the commit",
+                                 changed content would corrupt it when saved",
                             )
                             .clicked();
                     }
@@ -1631,43 +1707,89 @@ impl App {
                     }
                 });
             }
-            if pending > 0 {
+            if let Some(r) = &restored {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(format!(
-                            "● {} (sidecar) — the .json on disk is still unchanged.",
-                            count(pending as u64, "uncommitted modification")
+                            "● Unsaved changes restored ({}){}",
+                            r.when,
+                            if r.torn {
+                                " — the journal's damaged tail was cut off"
+                            } else {
+                                ""
+                            }
                         ))
                         .color(PENDING)
                         .strong(),
                     )
-                    .on_hover_text(sidecar.unwrap_or_default());
-                    commit = ui
-                        .add_enabled(can_commit.is_none(), egui::Button::new("Commit to .json"))
+                    .on_hover_text(
+                        "jsonviewer did not close normally last time. These changes come from \
+                         its crash-recovery journal; the file on disk is unchanged.",
+                    );
+                    keep = ui
+                        .button("Keep")
                         .on_hover_text(
-                            "Same-length / shorter values, deletions, NDJSON lines appended at the end \
-                             of the file and longer values that fit into nearby whitespace are written \
-                             into the .json in place, with an undo journal (Ctrl+S: this step only). \
-                             The remaining longer values use reflink (ReFS / Dev Drive, XFS / Btrfs), otherwise a \
-                             tail shift after confirmation.",
+                            "Keep the changes: they stay unsaved until you save them (Ctrl+S); \
+                             the file on disk is not touched",
                         )
-                        .on_disabled_hover_text(can_commit.unwrap_or_default())
                         .clicked();
-                    export = ui
-                        .add_enabled(self.export.is_none(), egui::Button::new("Export…"))
-                        .on_hover_text("Write the modified content to a new file (Save as)")
-                        .clicked();
-                    discard = ui
-                        .button("Discard sidecar…")
-                        .on_hover_text("Drop all uncommitted modifications; the .json gets unlocked")
+                    drop_restored = ui
+                        .button("Discard")
+                        .on_hover_text(
+                            "Drop the restored changes and show the file as it is on disk",
+                        )
                         .clicked();
                 });
+            } else if dirty {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(
+                            "● Unsaved changes — the file on disk is unchanged until you save.",
+                        )
+                        .color(PENDING)
+                        .strong(),
+                    )
+                    .on_hover_text(match &sidecar {
+                        Some(p) => format!("Crash-recovery journal: {p}"),
+                        None => String::new(),
+                    });
+                    save = ui
+                        .add_enabled(self.export.is_none(), egui::Button::new("Save"))
+                        .on_hover_text(tip(Cmd::Save))
+                        .on_disabled_hover_text("Export in progress")
+                        .clicked();
+                    export = ui
+                        .add_enabled(self.export.is_none(), egui::Button::new("Save as…"))
+                        .on_hover_text(
+                            "Write the changed document to a new file; this one stays as it is",
+                        )
+                        .clicked();
+                    discard = ui
+                        .button("Discard changes…")
+                        .on_hover_text(
+                            "Drop every unsaved change and show the file as it is on disk",
+                        )
+                        .clicked();
+                });
+            }
+            if dirty {
                 if let Some(g) = &guard_error {
                     ui.colored_label(ui.visuals().warn_fg_color, format!("⚠ {g}"));
                 }
                 if let Some(n) = &note {
                     ui.label(RichText::new(n).color(PENDING));
                 }
+            }
+            if hint {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("The formatted view is read-only.").strong());
+                    ui.label("To type, switch to the file's real bytes.");
+                    show_real = ui
+                        .button("Show real bytes")
+                        .on_hover_text(tip(Cmd::Formatted))
+                        .clicked();
+                    hide_hint = ui.button("Dismiss").clicked();
+                });
             }
             if let Some(job) = &self.export {
                 ui.horizontal(|ui| {
@@ -1694,17 +1816,37 @@ impl App {
         if export {
             self.start_export();
         }
-        if commit {
-            self.finalize();
+        if save {
+            self.request_save(After::Nothing);
         }
         if discard {
             self.confirm_discard = true;
         }
+        if keep {
+            self.restored = None;
+            self.flash("Restored changes kept — save them with Ctrl+S");
+        }
+        if drop_restored && let Some(d) = &mut self.doc {
+            match d.discard_sidecar() {
+                Ok(()) => {
+                    self.reload_now();
+                    self.flash("Restored changes discarded — the file is shown as it is on disk");
+                }
+                Err(e) => self.flash(format!("Cannot discard the restored changes: {e}")),
+            }
+        }
+        if show_real {
+            self.set_formatted(false);
+        }
+        if hide_hint {
+            self.formatted_hint = false;
+        }
         if load_anyway && let Some(d) = &mut self.doc {
             match d.load_trusting_date() {
                 Ok(()) => {
+                    self.reload_now();
+                    self.restored = None;
                     self.flash("Sidecar re-anchored to the file's new date");
-                    self.reload();
                 }
                 Err(e) => self.flash(format!("Cannot load the sidecar: {e}")),
             }
@@ -1712,8 +1854,8 @@ impl App {
         if set_aside && let Some(d) = &mut self.doc {
             match d.discard_sidecar() {
                 Ok(()) => {
+                    self.reload_now();
                     self.flash("Sidecar set aside (.jvedit.bak)");
-                    self.reload();
                 }
                 Err(e) => self.flash(format!("Cannot set the sidecar aside: {e}")),
             }
@@ -1722,9 +1864,10 @@ impl App {
 
     /// Commits an approved jq replacement as one edit, unless the document changed since its run.
     fn apply_replacement(&mut self, r: Replacement) {
+        let refusal = self.edit_refusal();
         let Some(d) = &mut self.doc else { return };
-        let refused = if !self.editing || d.edit_blocker().is_some() {
-            "Not replaced: editing is off".to_owned()
+        let refused = if let Some(why) = refusal {
+            format!("Not replaced: {why}")
         } else if edit_key(d) != r.key {
             "Not replaced: the document changed since the run — run it again".to_owned()
         } else {
@@ -1771,10 +1914,11 @@ impl App {
     /// Commits an approved whole-file mutation as one transaction (one Ctrl+Z); refused if
     /// the document changed since it was planned. `Some(ms)`: applied in that time.
     pub fn apply_mutation(&mut self, m: ReadyMutation) -> Option<f64> {
+        let refusal = self.edit_refusal();
         let Some(d) = &mut self.doc else { return None };
         let edits = m.plan.preview.edits;
-        let refused = if !self.editing || d.edit_blocker().is_some() {
-            "Not changed: editing is off".to_owned()
+        let refused = if let Some(why) = refusal {
+            format!("Not changed: {why}")
         } else {
             let t = Instant::now();
             match d.commit_planned(m.plan.planned) {
@@ -1820,23 +1964,58 @@ impl App {
                 }
             }
         }
+        if let Some(after) = self.unsaved_prompt.clone() {
+            let name = self.doc.as_ref().map_or_else(
+                || "the file".to_owned(),
+                |d| crate::save_ui::file_name(&d.path),
+            );
+            match crate::save_ui::show_prompt(ctx, &name) {
+                None => {}
+                Some(Choice::Cancel) => self.unsaved_prompt = None,
+                Some(Choice::Save) => {
+                    self.unsaved_prompt = None;
+                    self.request_save(after);
+                }
+                Some(Choice::DontSave) => {
+                    self.unsaved_prompt = None;
+                    // The crash-recovery journal goes with the changes.
+                    match self.doc.as_mut().map(OpenDoc::discard_sidecar) {
+                        Some(Err(e)) => self.flash(format!("Cannot drop the changes: {e}")),
+                        _ => {
+                            self.restored = None;
+                            self.perform(after);
+                        }
+                    }
+                }
+            }
+        }
+        if self.undo_warning.is_some() {
+            match crate::save_ui::show_undo_warning(ctx) {
+                None => {}
+                Some(false) => self.undo_warning = None,
+                Some(true) => {
+                    if let Some((input, plan, after)) = self.undo_warning.take() {
+                        self.run_save(input, plan, after);
+                    }
+                }
+            }
+        }
+        if let Some(m) = &self.save_error
+            && crate::save_ui::show_error(ctx, m)
+        {
+            self.save_error = None;
+        }
         if self.confirm_discard {
             let n = self.doc.as_ref().map_or(0, |d| d.src.map.pending());
             let mut close = false;
             let mut go = false;
-            egui::Window::new("Discard sidecar")
+            egui::Window::new("Discard changes")
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.label(format!(
-                        "Discard {}?",
-                        count(n as u64, "uncommitted modification")
-                    ));
-                    ui.label(
-                        "The sidecar is deleted and the lock released. Modifications already written \
-                         (committed) to the .json are not affected.",
-                    );
+                    ui.label(format!("Discard {}?", count(n as u64, "unsaved change")));
+                    ui.label("The file on disk stays as it is.");
                     ui.label(RichText::new("This cannot be undone.").strong());
                     ui.horizontal(|ui| {
                         go = ui.button("Discard").clicked();
@@ -1853,11 +2032,8 @@ impl App {
                     Ok(()) => {
                         // The view (expanded branches, position) is kept; the content is the
                         // original.
-                        self.reload();
-                        self.flash(format!(
-                            "{} discarded — sidecar deleted",
-                            count(n as u64, "modification")
-                        ));
+                        self.reload_now();
+                        self.flash(format!("{} discarded", count(n as u64, "change")));
                     }
                     Err(e) => self.flash(format!("Discard failed: {e}")),
                 }
@@ -1920,7 +2096,17 @@ impl App {
         {
             self.text_view = true;
         }
-        if self.text_view {
+        if self.text_view && has_doc {
+            let on = self.formatted_on();
+            if ui
+                .selectable_label(on, "Formatted")
+                .on_hover_text(tip(Cmd::Formatted))
+                .clicked()
+            {
+                self.set_formatted(!on);
+            }
+        }
+        if self.text_view && (self.formatted_on() || !has_doc) {
             ui.checkbox(&mut self.inline, "Short arrays on one line")
                 .on_hover_text(
                     "Arrays and objects of a few plain values (up to 120 bytes) on one line, e.g. [x, y, z]. Off: every value on its own line, like a formatter would print it.",
@@ -1968,20 +2154,7 @@ impl App {
             self.toggle_query();
         }
         ui.separator();
-        if ui
-            .add_enabled(has_doc, egui::Button::selectable(self.editing, "Edit"))
-            .on_hover_text(format!(
-                "{}.\n{}\nIn viewer mode nothing is modified and the file is not locked.",
-                tip(Cmd::Editing),
-                crate::actions::group_keys(crate::actions::Group::Edit, Cmd::Editing),
-            ))
-            .clicked()
-        {
-            self.toggle_editing();
-        }
-        if self.editing
-            && let Some(d) = &self.doc
-        {
+        if let Some(d) = &self.doc {
             let (u, r) = (d.src.map.pending() > 0, d.src.map.can_redo());
             let undo = ui
                 .add_enabled(u, egui::Button::new("↶"))
@@ -2214,20 +2387,24 @@ impl App {
         }
     }
 
-    /// Window title: the open file, with `●` while it has uncommitted modifications (like an
-    /// editor tab).
-    fn sync_title(&mut self, ctx: &egui::Context) {
-        let title = self.doc.as_ref().map_or_else(
+    /// Window title: the open file, with `●` while it has unsaved changes (like an editor tab).
+    pub fn title_text(&self) -> String {
+        if let Some(j) = &self.save {
+            // Unsaved until the save finishes.
+            return format!("● {} — jsonviewer", j.name());
+        }
+        self.doc.as_ref().map_or_else(
             || "jsonviewer".to_owned(),
             |d| {
-                let name = d.path.file_name().map_or_else(
-                    || d.path.display().to_string(),
-                    |n| n.to_string_lossy().into_owned(),
-                );
-                let dot = if d.src.map.pending() > 0 { "● " } else { "" };
+                let name = crate::save_ui::file_name(&d.path);
+                let dot = if is_dirty(d) { "● " } else { "" };
                 format!("{dot}{name} — jsonviewer")
             },
-        );
+        )
+    }
+
+    fn sync_title(&mut self, ctx: &egui::Context) {
+        let title = self.title_text();
         if self.title != title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.title = title;
@@ -2289,12 +2466,9 @@ impl App {
             ui.add(egui::Label::new(RichText::new(&name).strong()).truncate())
                 .on_hover_text(d.path.display().to_string());
         });
-        let pending = d.src.map.pending();
-        if pending > 0 {
-            ui.label(RichText::new("●").strong()).on_hover_text(format!(
-                "{} not saved yet",
-                count(pending as u64, "modification")
-            ));
+        if is_dirty(d) {
+            ui.label(RichText::new("●").strong())
+                .on_hover_text("Unsaved changes (Ctrl+S saves)");
         }
         // Parse errors before the metrics: the button stays reachable in a narrow window.
         if d.skel.error_count > 0 {
@@ -2402,6 +2576,35 @@ impl App {
         jump
     }
 
+    /// The running save in the status bar: progress, rate, time left, and Cancel while the
+    /// engine still allows it (it no longer does once the original file is being rewritten).
+    fn save_progress(&self, ui: &mut egui::Ui) {
+        let Some(job) = &self.save else { return };
+        ui.label(RichText::new(job.name()).strong());
+        ui.label(RichText::new("●").strong());
+        ui.add(
+            egui::ProgressBar::new(job.fraction())
+                .desired_width(160.0)
+                .text(format!("{:.0}%", job.fraction() * 100.0)),
+        );
+        ui.label(job.progress_text());
+        let cancellable = job.cancellable.load(Ordering::Relaxed);
+        let cancelling = job.cancel.load(Ordering::Relaxed);
+        if ui
+            .add_enabled(cancellable && !cancelling, egui::Button::new("Cancel"))
+            .on_hover_text("Stop saving; the file stays as it was")
+            .on_disabled_hover_text(if cancelling {
+                "Cancelling…"
+            } else {
+                "The file is being rewritten now: stopping halfway would leave it broken, so the \
+                 save runs to the end"
+            })
+            .clicked()
+        {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         let mem = self.sample_memory(false);
         let peak = self.peak_ws;
@@ -2440,7 +2643,11 @@ impl App {
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     let clip = ui.clip_rect().intersect(ui.max_rect());
                     ui.set_clip_rect(clip);
-                    jump_error = self.status_left(ui);
+                    if self.save.is_some() {
+                        self.save_progress(ui);
+                    } else {
+                        jump_error = self.status_left(ui);
+                    }
                 });
             });
         });
@@ -2469,10 +2676,23 @@ impl eframe::App for App {
         if let Some(p) = dropped {
             self.open(p);
         }
+        // Closing with unsaved changes asks first (or waits for a running save).
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.allow_close
+            && self.shift_job.is_none()
+            && (self.save.is_some() || self.doc.as_ref().is_some_and(is_dirty))
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.request(After::Close);
+        }
         let dialogs = self.dialog.is_some()
             || self.query.replacement.is_some()
             || self.query.mutation.is_some()
             || self.confirm_discard
+            || self.unsaved_prompt.is_some()
+            || self.undo_warning.is_some()
+            || self.save_error.is_some()
+            || self.save.is_some()
             || self.shift_offer.is_some()
             || self.shift_job.is_some();
         // App-wide shortcuts, from the action table (src/actions.rs).
@@ -2497,6 +2717,7 @@ impl eframe::App for App {
         let modal = dialogs || self.palette.open || self.shortcuts_open;
         self.poll_export();
         self.poll_shift();
+        self.poll_save();
         // Change watching: the thread checks every 1.5 s while focused and wakes us only on change;
         // without focus it sleeps. Here we only report focus and pick up the result.
         self.watch.set_focused(ctx.input(|i| i.focused));
@@ -2519,6 +2740,7 @@ impl eframe::App for App {
             || self.query.running()
             || self.query.planning.is_some()
             || self.export.is_some()
+            || self.save.is_some()
             || self.shift_job.is_some();
 
         egui::Panel::top("toolbar").show(ui, |ui| {
@@ -2585,7 +2807,9 @@ impl eframe::App for App {
         }
         let pal = palette(ui.visuals().dark_mode);
         let keyboard = !self.search.has_focus && !self.query.has_focus && !modal;
-        let editing = self.editing;
+        // Tree edits are always offered; `handle_actions` says why one cannot run now.
+        let editing = true;
+        let formatted = self.formatted_on();
         let mut actions = Vec::new();
         let mut welcome_cmd = None;
         egui::CentralPanel::default()
@@ -2632,6 +2856,10 @@ impl eframe::App for App {
                     Some(d) if self.text_view => {
                         self.was_text = true;
                         let layout = jv_core::nav::lines::Layout { inline: self.inline };
+                        // TODO(v0.5 integration): with `formatted` off, the editing core's raw
+                        // view (`rawview.rs`: the file's real bytes, editable) draws here. Until
+                        // it lands both modes show the formatted layout.
+                        let _ = formatted;
                         actions = d.show_text(ui, &pal, keyboard, editing, layout);
                     }
                     Some(d) => {
@@ -2645,6 +2873,14 @@ impl eframe::App for App {
                         }
                         actions = d.show_tree(ui, &pal, keyboard, editing);
                     }
+                    None if self.save.is_some() => {
+                        let name = self.save.as_ref().map(SaveJob::name).unwrap_or_default();
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(ui.available_height() / 3.0);
+                            ui.heading(format!("Saving {name}…"));
+                            ui.label("The file opens again when the save is done.");
+                        });
+                    }
                     None => {
                         if let Some(cmd) = welcome(ui, pal.dim) {
                             welcome_cmd = Some(cmd);
@@ -2652,6 +2888,26 @@ impl eframe::App for App {
                     }
                 }
             });
+        // Typing into the formatted (read-only) view: offer the real bytes.
+        if self.text_view
+            && formatted
+            && keyboard
+            // The text view holds the focus itself; its "Go to line" field takes typing.
+            && self.doc.as_ref().is_some_and(|d| d.text.goto.is_none())
+            && ctx.input(|i| {
+                i.events.iter().any(|e| match e {
+                    egui::Event::Text(t) => !t.is_empty(),
+                    egui::Event::Key {
+                        key: Key::Backspace,
+                        pressed: true,
+                        ..
+                    } => true,
+                    _ => false,
+                })
+            })
+        {
+            self.formatted_hint = true;
+        }
         self.handle_actions(&ctx, actions);
         if let Some(cmd) = welcome_cmd {
             match self.cmd_available(cmd) {
