@@ -1054,6 +1054,16 @@ fn ctrl_c_on_a_node_over_the_limit_says_so_in_the_tree_and_the_text_view() {
     // The exact repro: tree view, the "users" row selected, Ctrl+C.
     h.key_press_modifiers(Modifiers::COMMAND, Key::Num1);
     h.run_steps(3);
+    // Nothing selected yet: a reason, not silence.
+    h.state_mut().doc.as_mut().unwrap().view.selected = None;
+    h.run_steps(1);
+    h.event(egui::Event::Copy);
+    h.run_steps(1);
+    assert!(
+        status(h.state()).starts_with("Nothing copied"),
+        "{}",
+        status(h.state())
+    );
     h.state_mut().doc.as_mut().unwrap().view.selected = Some(vec![0, 0]);
     h.run_steps(2);
     h.event(egui::Event::Copy);

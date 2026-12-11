@@ -362,6 +362,11 @@ impl OpenDoc {
             if ins_after && editing && self.rows.row_count() == 0 {
                 actions.push(TreeAction::InsertInto(Vec::new()));
             }
+            if copy {
+                actions.push(TreeAction::Notice(
+                    "Nothing copied: select a row first".into(),
+                ));
+            }
             return;
         };
         if edit {
