@@ -12,6 +12,7 @@ use crate::util::{count, group, human_bytes, memory};
 use crate::watch::{FileState, FileWatch, WATCH_INTERVAL};
 use eframe::egui::{self, Key, Modifiers, RichText, ThemePreference};
 use jv_core::CoreError;
+use jv_core::edit::format::{FormatError, FormatOptions, FormatStats};
 use jv_core::edit::ops::Op;
 use jv_core::jq::proto::Mode as JqMode;
 use jv_core::search::{
@@ -34,6 +35,29 @@ struct ExportJob {
     cancel: Arc<AtomicBool>,
     rx: std::sync::mpsc::Receiver<Result<u64, String>>,
     started: Instant,
+}
+
+/// Format Document builds its result in memory, up to this size. It goes into the add buffer
+/// and into the sidecar as one text record, whose recovery limit is 64 MiB.
+pub const FORMAT_LIMIT: u64 = 32 * 1024 * 1024;
+
+/// State of a background Format Document.
+struct FormatJob {
+    /// The document it formats (`opened_at` of [`OpenDoc`]): another one gets nothing.
+    doc: Instant,
+    total: u64,
+    done: Arc<AtomicU64>,
+    cancel: Arc<AtomicBool>,
+    rx: std::sync::mpsc::Receiver<Result<(Vec<u8>, FormatStats), FormatError>>,
+    started: Instant,
+}
+
+/// Whether the document's first line break is CRLF (Format Document keeps the file's line ends).
+fn crlf_document(d: &OpenDoc) -> bool {
+    let head = d.src.read_range(0, d.src.len().min(1 << 20));
+    head.iter()
+        .position(|&b| b == b'\n')
+        .is_some_and(|i| i > 0 && head.get(i - 1) == Some(&b'\r'))
 }
 
 /// Default read mode. Unix: pread — a file truncated by another program while it is mapped
@@ -333,6 +357,7 @@ pub struct App {
     /// The inapplicable-sidecar bar is hidden ("Open without it").
     conflict_hidden: bool,
     export: Option<ExportJob>,
+    format_job: Option<FormatJob>,
     /// Note from the last commit (or recovery) shown in the orange bar: what stayed in the sidecar
     /// and why.
     commit_note: Option<String>,
@@ -450,6 +475,7 @@ impl App {
             confirm_discard: false,
             conflict_hidden: false,
             export: None,
+            format_job: None,
             commit_note: None,
             shift_offer: None,
             shift_job: None,
@@ -863,7 +889,7 @@ impl App {
             Cmd::Shortcuts => !dialogs && !self.palette.open,
             // The palette's text field keeps Ctrl+Z etc.
             _ if overlay => false,
-            Cmd::Undo | Cmd::Redo | Cmd::Save => !dialogs && !fields,
+            Cmd::Undo | Cmd::Redo | Cmd::Save | Cmd::FormatDocument => !dialogs && !fields,
             Cmd::NextHit => self.search.open && !fields,
             _ => true,
         }
@@ -901,6 +927,9 @@ impl App {
                 }
             }
             Cmd::Formatted => need_doc(),
+            Cmd::Undo | Cmd::Redo if self.format_job.is_some() => {
+                Err("Format Document runs — wait for it, or abort it")
+            }
             Cmd::Undo => match doc {
                 Some(d) if d.src.map.pending() > 0 => Ok(()),
                 Some(_) => Err("Nothing to undo"),
@@ -912,6 +941,9 @@ impl App {
                 None => Err("Open a file first"),
             },
             Cmd::Save => need_doc(),
+            // Why it cannot run (read-only, saving, …) is flashed by the command itself.
+            Cmd::FormatDocument if self.format_job.is_some() => Err("Formatting already runs"),
+            Cmd::FormatDocument => need_doc(),
         }
     }
 
@@ -980,6 +1012,7 @@ impl App {
             Cmd::Undo => self.undo(),
             Cmd::Redo => self.redo(),
             Cmd::Save => self.request_save(After::Nothing),
+            Cmd::FormatDocument => self.start_format(),
             Cmd::Palette => self.palette.toggle(),
             Cmd::Shortcuts => self.shortcuts_open = !self.shortcuts_open,
         }
@@ -1365,6 +1398,10 @@ impl App {
             self.flash("Not saving during an export — wait for it to finish");
             return;
         }
+        if self.format_job.is_some() {
+            self.flash("Not saving while Format Document runs — wait for it, or abort it");
+            return;
+        }
         d.refresh_access();
         if d.edit.read_only {
             self.save_error = Some(format!(
@@ -1684,6 +1721,133 @@ impl App {
         }
     }
 
+    /// Format Document: pretty-prints the logical content on a background thread, then applies
+    /// it as one text edit (one Ctrl+Z). The file changes only on Ctrl+S.
+    fn start_format(&mut self) {
+        let Some(d) = &mut self.doc else { return };
+        if self.format_job.is_some() {
+            return;
+        }
+        if self.save.is_some() {
+            self.flash("Not formatting while saving — wait for it to finish");
+            return;
+        }
+        if let Some(why) = d.edit_blocker() {
+            self.flash(format!("Cannot format: {why}"));
+            return;
+        }
+        let total = d.src.len();
+        if total == 0 {
+            self.flash("Nothing to format: the document is empty");
+            return;
+        }
+        let reader = match d.src.reader(&d.path) {
+            Ok(r) => r,
+            Err(e) => {
+                self.flash(format!("Cannot format: {e}"));
+                return;
+            }
+        };
+        let opts = FormatOptions {
+            crlf: crlf_document(d),
+            ..FormatOptions::default()
+        };
+        let done = Arc::new(AtomicU64::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (done2, cancel2, ctx) = (Arc::clone(&done), Arc::clone(&cancel), self.ctx.clone());
+        let spawned = std::thread::Builder::new()
+            .name("jv-format".into())
+            .spawn(move || {
+                let mut last = Instant::now();
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut out = Vec::new();
+                    let stats = jv_core::edit::format::format(
+                        reader,
+                        &mut out,
+                        opts,
+                        FORMAT_LIMIT,
+                        &cancel2,
+                        |n| {
+                            done2.store(n, Ordering::Relaxed);
+                            if last.elapsed() > Duration::from_millis(100) {
+                                last = Instant::now();
+                                ctx.request_repaint();
+                            }
+                        },
+                    )?;
+                    Ok((out, stats))
+                }));
+                let r = r.unwrap_or_else(|_| {
+                    Err(FormatError::Io(std::io::Error::other(
+                        "the format thread panicked",
+                    )))
+                });
+                let _ = tx.send(r);
+                ctx.request_repaint();
+            });
+        match spawned {
+            Ok(_) => {
+                d.edit.formatting = true;
+                self.format_job = Some(FormatJob {
+                    doc: d.opened_at,
+                    total,
+                    done,
+                    cancel,
+                    rx,
+                    started: Instant::now(),
+                });
+            }
+            Err(e) => self.flash(format!("Cannot format: {e}")),
+        }
+    }
+
+    fn poll_format(&mut self) {
+        let Some(job) = &self.format_job else { return };
+        let Ok(r) = job.rx.try_recv() else { return };
+        let job = self.format_job.take();
+        let Some(d) = self
+            .doc
+            .as_mut()
+            .filter(|d| job.as_ref().is_some_and(|j| j.doc == d.opened_at))
+        else {
+            return;
+        };
+        d.edit.formatting = false;
+        let msg = match r {
+            Ok((_, stats)) if stats.unchanged => "Already formatted — nothing changed".to_owned(),
+            Ok((bytes, stats)) => {
+                let len = d.src.len();
+                match d.commit_text(0, len, &bytes, jv_core::edit::map::Group::New) {
+                    Ok(_) => {
+                        // The result is the document's own text now: show it as it is.
+                        self.formatted = Some(false);
+                        self.formatted_hint = false;
+                        self.text_view = true;
+                        d.text.cursor = Default::default();
+                        d.text.anchor = None;
+                        d.text.top = 0;
+                        self.mark_search_stale();
+                        format!(
+                            "Formatted ({} → {}) — Ctrl+Z undoes it, Ctrl+S writes it into the file",
+                            human_bytes(stats.read),
+                            human_bytes(stats.written)
+                        )
+                    }
+                    Err(e) => format!("Not formatted: {e}"),
+                }
+            }
+            Err(FormatError::Cancelled) => "Format Document aborted — nothing changed".to_owned(),
+            Err(FormatError::TooLarge(n)) => format!(
+                "Not formatted: the result would be over {} — Format Document does not \
+                 handle documents this large yet",
+                human_bytes(n)
+            ),
+            Err(e) => format!("Not formatted: {e}"),
+        };
+        self.flash(msg);
+    }
+
     fn poll_export(&mut self) {
         let Some(job) = &self.export else { return };
         let Ok(r) = job.rx.try_recv() else { return };
@@ -1711,7 +1875,12 @@ impl App {
         let note = self.commit_note.clone();
         let restored = self.restored.clone().filter(|_| dirty);
         let hint = self.formatted_hint && self.text_view && self.formatted_on();
-        if !dirty && conflict.is_none() && self.export.is_none() && !hint {
+        if !dirty
+            && conflict.is_none()
+            && self.export.is_none()
+            && self.format_job.is_none()
+            && !hint
+        {
             return;
         }
         let mut export = false;
@@ -1720,6 +1889,7 @@ impl App {
         let mut set_aside = false;
         let mut load_anyway = false;
         let mut cancel_export = false;
+        let mut cancel_format = false;
         let mut keep = false;
         let mut drop_restored = false;
         let mut show_real = false;
@@ -1867,9 +2037,29 @@ impl App {
                     cancel_export = ui.button("Abort").clicked();
                 });
             }
+            if let Some(job) = &self.format_job {
+                ui.horizontal(|ui| {
+                    let n = job.done.load(Ordering::Relaxed);
+                    let frac = n as f32 / job.total.max(1) as f32;
+                    let secs = job.started.elapsed().as_secs_f64().max(0.001);
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .desired_width(240.0)
+                            .text(format!(
+                                "Formatting: {:.0}% · {:.0} MB/s",
+                                frac * 100.0,
+                                n as f64 / secs / 1e6
+                            )),
+                    );
+                    cancel_format = ui.button("Abort").clicked();
+                });
+            }
             ui.add_space(2.0);
         });
         if cancel_export && let Some(j) = &self.export {
+            j.cancel.store(true, Ordering::Relaxed);
+        }
+        if cancel_format && let Some(j) = &self.format_job {
             j.cancel.store(true, Ordering::Relaxed);
         }
         if export {
@@ -2779,6 +2969,7 @@ impl eframe::App for App {
         }
         let modal = dialogs || self.palette.open || self.shortcuts_open;
         self.poll_export();
+        self.poll_format();
         self.poll_shift();
         self.poll_save();
         // Change watching: the thread checks every 1.5 s while focused and wakes us only on change;
@@ -2803,6 +2994,7 @@ impl eframe::App for App {
             || self.query.running()
             || self.query.planning.is_some()
             || self.export.is_some()
+            || self.format_job.is_some()
             || self.save.is_some()
             || self.shift_job.is_some();
 

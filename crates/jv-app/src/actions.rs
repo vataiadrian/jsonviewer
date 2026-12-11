@@ -34,6 +34,7 @@ pub enum Cmd {
     Undo,
     Redo,
     Save,
+    FormatDocument,
     Palette,
     Shortcuts,
 }
@@ -102,6 +103,7 @@ const CMD: Modifiers = Modifiers::COMMAND;
 const CMD_SHIFT: Modifiers = Modifiers::COMMAND.plus(Modifiers::SHIFT);
 const NONE: Modifiers = Modifiers::NONE;
 const SHIFT: Modifiers = Modifiers::SHIFT;
+const SHIFT_ALT: Modifiers = Modifiers::SHIFT.plus(Modifiers::ALT);
 
 const WORD_MOVE: &str = if cfg!(target_os = "macos") {
     "Option+← / →"
@@ -219,6 +221,8 @@ pub static ACTIONS: &[Action] = &[
     act(Some(Cmd::Undo), Group::Edit, "Undo", &[ks(CMD, Key::Z)], true, "Undo the last change"),
     act(Some(Cmd::Save), Group::Edit, "Save", &[ks(CMD, Key::S)], true,
         "Write every unsaved change into the file. Until then the file on disk is unchanged; closing or opening another file asks first"),
+    act(Some(Cmd::FormatDocument), Group::Edit, "Format Document", &[ks(SHIFT_ALT, Key::F)], true,
+        "Pretty-print the whole document (2-space indent, the file's own line ends) as one edit: Ctrl+Z undoes it, Ctrl+S writes it into the file"),
     // ---- Help
     act(Some(Cmd::Palette), Group::Help, "Command palette", &[ks(CMD_SHIFT, Key::P)], true,
         "Every command, searchable by name"),
@@ -658,7 +662,7 @@ mod tests {
         }
         assert_eq!(
             seen.len(),
-            24,
+            25,
             "a Cmd variant without a row (or a new one: update the count)"
         );
     }
@@ -687,6 +691,12 @@ mod tests {
             Some(&*format!("{cmd}+Shift+P"))
         );
         assert_eq!(shortcut(Cmd::Shortcuts).as_deref(), Some("F1"));
+        if !cfg!(target_os = "macos") {
+            assert_eq!(
+                shortcut(Cmd::FormatDocument).as_deref(),
+                Some("Alt+Shift+F")
+            );
+        }
         assert_eq!(
             shortcut(Cmd::TextView).as_deref(),
             Some(&*format!("{cmd}+2"))

@@ -129,6 +129,8 @@ pub struct EditState {
     pub read_only: bool,
     /// A save of this document runs: it is read-only until the save ends.
     pub saving: bool,
+    /// Format Document runs on this document: it is read-only until the result is applied.
+    pub formatting: bool,
     /// The user chose to load a sidecar whose base file differs in its mtime only and cannot be
     /// verified further ([`SidecarConflict::unverified`]). Consumed by the next load.
     trust_date: bool,
@@ -866,6 +868,9 @@ impl OpenDoc {
         }
         if self.edit.saving {
             return Some("saving — wait for it to finish");
+        }
+        if self.edit.formatting {
+            return Some("formatting — wait for it to finish (or abort it)");
         }
         if self.edit.read_only {
             return Some(

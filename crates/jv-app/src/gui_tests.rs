@@ -1550,3 +1550,100 @@ fn the_document_stays_visible_until_the_save_needs_the_file() {
         status(h.state())
     );
 }
+
+fn format_done(a: &App) -> bool {
+    a.format_job.is_none() && a.doc.as_ref().is_some_and(|d| !d.edit.formatting)
+}
+
+fn press_format(h: &mut Harness<'_, App>) {
+    h.state_mut().status = None;
+    h.key_press_modifiers(Modifiers::SHIFT | Modifiers::ALT, Key::F);
+    settle(h, "Format Document finished", |a| format_done(a) && a.status.is_some());
+}
+
+/// Shift+Alt+F pretty-prints a minified file as one edit: the file stays as it was until
+/// Ctrl+S, Ctrl+Z restores the original text, and saving writes the formatted bytes.
+#[test]
+fn format_document_is_one_edit_saved_by_ctrl_s() {
+    let original = r#"{"a":[1,2,{}],"b":{"c":"x y"}}"#;
+    let f = fixture("format.json", original);
+    let mut h = harness(Some(f.clone()));
+    settle(&mut h, "index finished", indexed);
+
+    press_format(&mut h);
+    assert!(
+        status(h.state()).starts_with("Formatted"),
+        "{}",
+        status(h.state())
+    );
+    let pretty =
+        "{NL  \"a\": [NL    1,NL    2,NL    {}NL  ],NL  \"b\": {NL    \"c\": \"x y\"NL  }NL}"
+            .replace("NL", "\n");
+    let d = h.state().doc.as_ref().unwrap();
+    assert_eq!(d.src.read_range(0, d.src.len()), pretty.as_bytes());
+    assert_eq!(
+        h.state().formatted,
+        Some(false),
+        "the real bytes are shown, editable"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&f).unwrap(),
+        original,
+        "not written before Ctrl+S"
+    );
+    assert_eq!(h.state().title_text(), "● format.json — jsonviewer");
+
+    // Formatting again changes nothing.
+    press_format(&mut h);
+    assert!(
+        status(h.state()).starts_with("Already formatted"),
+        "{}",
+        status(h.state())
+    );
+
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    settle(&mut h, "undone", |a| {
+        a.doc.as_ref().is_some_and(|d| !d.src.map.is_dirty())
+    });
+    let d = h.state().doc.as_ref().unwrap();
+    assert_eq!(
+        d.src.read_range(0, d.src.len()),
+        original.as_bytes(),
+        "one Ctrl+Z"
+    );
+
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Y);
+    settle(&mut h, "redone", |a| {
+        a.doc.as_ref().is_some_and(|d| d.src.map.is_dirty())
+    });
+    h.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    settle(&mut h, "save finished", saved);
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), pretty, "byte-exact");
+}
+
+/// A CRLF file keeps its line ends; an invalid document is refused and left alone.
+#[test]
+fn format_document_keeps_crlf_and_refuses_invalid_json() {
+    let f = fixture("format-crlf.json", "{\r\n\"a\":1,\"b\":[]}\r\n");
+    let mut h = harness(Some(f.clone()));
+    settle(&mut h, "index finished", indexed);
+    press_format(&mut h);
+    let d = h.state().doc.as_ref().unwrap();
+    assert_eq!(
+        &*d.src.read_range(0, d.src.len()),
+        &b"{\r\n  \"a\": 1,\r\n  \"b\": []\r\n}\r\n"[..]
+    );
+
+    let bad = r#"{"a": [1, 2}"#;
+    let g = fixture("format-bad.json", bad);
+    let mut h = harness(Some(g.clone()));
+    settle(&mut h, "index finished", indexed);
+    press_format(&mut h);
+    assert!(
+        status(h.state()).starts_with("Not formatted"),
+        "{}",
+        status(h.state())
+    );
+    let d = h.state().doc.as_ref().unwrap();
+    assert!(!d.src.map.is_dirty());
+}
