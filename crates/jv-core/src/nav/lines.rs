@@ -8,13 +8,18 @@
 //! checkpoints and inside small containers they are counted from the window tape. The tape
 //! counts follow the same rules as the indexer, so both agree.
 //!
-//! Not available for an edited document yet: the counts do not follow edits.
+//! An edited document is shown through [`edited_index`]: the logical index with the counts
+//! brought up to date.
 
 use super::{ChildInfo, Doc, NodeRef};
 use crate::bytes::{ByteSource, Bytes};
-use crate::index::{INLINE_MAX_SPAN, OPEN_END};
+use crate::config::IndexConfig;
+use crate::edit::pieces::{Buf, Piece};
+use crate::edit::{EditedSource, IndexView};
+use crate::index::{BigContainer, INLINE_MAX_SPAN, LineCkpt, OPEN_END, PrettyLines, Skeleton};
 use crate::text::value_after_key;
 use crate::window::{Kind, Tape};
+use std::collections::HashMap;
 
 /// Lines of a big container still open during indexing: unknown, and everything after it is
 /// not indexed yet, so it is treated as reaching past any line asked for.
@@ -632,6 +637,234 @@ impl<S: ByteSource + ?Sized> Iterator for TextLines<'_, '_, S> {
             last: f.last,
         })
     }
+}
+
+/// Text-view index of an edited document: the logical index ([`IndexView::flatten`]) with
+/// the pretty line counts of every big container, so the text view navigates it like a plain
+/// one (over the logical bytes of `src`).
+///
+/// The counts are not recomputed from scratch: between two checkpoints the indexer's counts
+/// still hold where no edit touched the bytes in between, and only the touched stretches (at
+/// most a checkpoint distance each, plus the edited values) are counted again from the tape.
+/// Containers are done from the last (innermost) one up, so a stretch counted again finds the
+/// counts of the big containers inside it ready.
+///
+/// `None` if the document has no edits (use the plain index), is still being indexed, or has
+/// edits already written in place in this session (the Skeleton is stale there; a reindex
+/// brings the counts back).
+pub fn edited_index(src: &EditedSource, skel: &Skeleton, cfg: &IndexConfig) -> Option<Skeleton> {
+    edited_index_with(src, skel, cfg, true)
+}
+
+/// [`edited_index`]; without `reuse`, every container is counted again in full (tests).
+pub(crate) fn edited_index_with(
+    src: &EditedSource,
+    skel: &Skeleton,
+    cfg: &IndexConfig,
+    reuse: bool,
+) -> Option<Skeleton> {
+    let ix = src.index(skel);
+    let m = ix.edit_map()?;
+    let p = &m.patch;
+    let committed = !(p.epochs.is_empty()
+        && p.committed_deltas.is_empty()
+        && p.committed_extras.is_empty()
+        && p.frozen.is_empty());
+    if committed || !skel.complete {
+        return None;
+    }
+    let mut flat = ix.flatten(src.len());
+    let sites = edit_sites(m.pieces.pieces(), m.pieces.base_len());
+    // Base containers still live as themselves, by logical start.
+    let mut base: HashMap<u64, u32> = HashMap::new();
+    for code in 1..u32::try_from(skel.containers.len()).ok()? {
+        if let Some(c) = ix.container(code)
+            && ix.big_at(c.start) == Some(code)
+        {
+            base.insert(c.start, code);
+        }
+    }
+    for i in (0..flat.containers.len()).rev() {
+        let idx = u32::try_from(i).ok()?;
+        let pretty = {
+            let doc = Doc::with_index(src, IndexView::plain(&flat), cfg);
+            let c = flat.containers.get(i)?;
+            let orig = if !reuse {
+                None
+            } else if i == 0 {
+                skel.container(0)
+            } else {
+                base.get(&c.start).and_then(|&k| skel.container(k))
+            };
+            container_pretty(&doc, &ix, idx, c, orig, &sites)?
+        };
+        flat.containers.get_mut(i)?.pretty = pretty;
+    }
+    Some(flat)
+}
+
+/// Logical ranges `[a, b]` (inclusive) where the edited document differs from the original:
+/// inserted bytes, and the points where original bytes were removed. Sorted, disjoint.
+fn edit_sites(pieces: &[Piece], base_len: u64) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    let mut push = |a: u64, b: u64| match out.last_mut() {
+        Some(l) if a <= l.1 + 1 => l.1 = l.1.max(b),
+        _ => out.push((a, b)),
+    };
+    let (mut l, mut next) = (0u64, Some(0u64));
+    for p in pieces {
+        match p.buf {
+            Buf::Orig => {
+                if next.is_some_and(|n| n != p.start) {
+                    push(l, l);
+                }
+                next = Some(p.end());
+            }
+            Buf::Add => {
+                push(l, l + p.len);
+                next = None;
+            }
+        }
+        l += p.len;
+    }
+    if next.is_some_and(|n| n != base_len) {
+        push(l, l);
+    }
+    out
+}
+
+/// Whether an edit site touches `[lo, hi]`.
+fn touched(sites: &[(u64, u64)], lo: u64, hi: u64) -> bool {
+    let k = sites.partition_point(|s| s.1 < lo);
+    sites.get(k).is_some_and(|s| s.0 <= hi)
+}
+
+const FULL: Layout = Layout { inline: false };
+const SHORT: Layout = Layout { inline: true };
+
+/// Pretty counts of flat container `idx` (`c`); `orig`: the same container in the Skeleton
+/// (with the indexer's counts), if it is still there.
+fn container_pretty(
+    doc: &Doc<'_, EditedSource>,
+    ix: &IndexView<'_>,
+    idx: u32,
+    c: &BigContainer,
+    orig: Option<&BigContainer>,
+    sites: &[(u64, u64)],
+) -> Option<PrettyLines> {
+    let node = NodeRef::Big(idx);
+    let root = idx == 0;
+    // (full lines, saved lines) of the children with ordinals in [from, to).
+    let count = |from: u64, to: u64| -> Option<(u64, u64)> {
+        let (mut ord, mut full, mut short) = (from, 0u64, 0u64);
+        while ord < to {
+            let want = usize::try_from(to - ord)
+                .unwrap_or(usize::MAX)
+                .min(BATCH * 8);
+            let a = doc.kids(node, ord, want, FULL);
+            if a.is_empty() {
+                return None;
+            }
+            let b = doc.kids(node, ord, a.len(), SHORT);
+            full += a.iter().map(|k| k.lines).sum::<u64>();
+            short += b.iter().map(|k| k.lines).sum::<u64>();
+            ord += a.len() as u64;
+        }
+        Some((full, full.checked_sub(short)?))
+    };
+    // The indexer's marks at checkpoints that are still live, by logical offset.
+    let anchors: Vec<(u64, LineCkpt)> = orig.map_or_else(Vec::new, |o| {
+        o.checkpoints
+            .iter()
+            .zip(&o.pretty.marks)
+            .filter_map(|(ck, mk)| Some((ix.live(ck.offset)?, *mk)))
+            .collect()
+    });
+    let anchor = |pos: u64, ord: u64| -> Option<LineCkpt> {
+        if ord == 0 {
+            return Some(LineCkpt::default());
+        }
+        let k = anchors.binary_search_by_key(&pos, |a| a.0).ok()?;
+        anchors.get(k).map(|a| a.1)
+    };
+    let between = |a: Option<LineCkpt>, b: Option<LineCkpt>, lo: u64, hi: u64| {
+        let (a, b) = (a?, b?);
+        if touched(sites, lo, hi) {
+            return None;
+        }
+        Some((
+            b.lines_before.checked_sub(a.lines_before)?,
+            b.saved_before.checked_sub(a.saved_before)?,
+        ))
+    };
+    let mut marks = Vec::with_capacity(c.checkpoints.len());
+    let (mut lines, mut saved) = (0u64, 0u64);
+    let mut prev: Option<(u64, u64, Option<LineCkpt>)> = None;
+    for ck in &c.checkpoints {
+        let here = anchor(ck.offset, ck.ordinal);
+        if let Some((pos, ord, a)) = prev {
+            let (l, s) = match between(a, here, pos, ck.offset) {
+                Some(d) => d,
+                None => count(ord, ck.ordinal)?,
+            };
+            lines += l;
+            saved += s;
+        }
+        marks.push(LineCkpt {
+            lines_before: lines,
+            saved_before: saved,
+        });
+        prev = Some((ck.offset, ck.ordinal, here));
+    }
+    // From the last checkpoint to the end.
+    let n = c.child_count;
+    let (pos, ord, a) = prev.unwrap_or((c.start, 0, Some(LineCkpt::default())));
+    // The indexer's counts of all the children (without the brackets' lines and, for a
+    // container shown on one line, the lines that saves).
+    let end = orig.and_then(|o| {
+        if root {
+            return Some(LineCkpt {
+                lines_before: o.pretty.lines,
+                saved_before: o.pretty.saved,
+            });
+        }
+        if o.child_count == 0 {
+            return Some(LineCkpt {
+                lines_before: 0,
+                saved_before: o.pretty.saved,
+            });
+        }
+        let children = o.pretty.lines.checked_sub(2)?;
+        let inline = !o.truncated
+            && children == o.child_count
+            && o.end.saturating_sub(o.start) <= INLINE_MAX_SPAN;
+        let own = if inline { o.pretty.lines - 1 } else { 0 };
+        Some(LineCkpt {
+            lines_before: children,
+            saved_before: o.pretty.saved.checked_sub(own)?,
+        })
+    });
+    let (l, s) = match between(a, end, pos, c.end.max(pos)) {
+        Some(d) => d,
+        None => count(ord, n)?,
+    };
+    lines += l;
+    saved += s;
+    let (lines, saved) = if root {
+        (lines, saved)
+    } else if n == 0 {
+        (1, saved)
+    } else {
+        // A leaf container short enough is shown on one line (the indexer's rule).
+        let total = lines + 2;
+        let inline = !c.truncated && lines == n && c.end.saturating_sub(c.start) <= INLINE_MAX_SPAN;
+        (total, if inline { saved + total - 1 } else { saved })
+    };
+    Some(PrettyLines {
+        lines,
+        saved,
+        marks,
+    })
 }
 
 #[cfg(test)]
