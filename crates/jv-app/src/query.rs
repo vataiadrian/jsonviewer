@@ -1247,16 +1247,16 @@ impl QueryUi {
                     Scope::Node => "— the input is the selected node",
                     Scope::Stream => "— the filter runs once per record",
                 });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Hide").clicked() {
-                        self.help = false;
-                    }
-                    ui.hyperlink_to("jq manual", crate::actions::JQ_MANUAL)
-                        .on_hover_text(
-                            "The manual of jaq, the jq engine of this app; it marks where jaq \
-                             differs from jq",
-                        );
-                });
+                // Left to right: the panel's button row can be wider than the window, and a
+                // right-aligned link would end up off-screen with it.
+                ui.hyperlink_to("jq manual", crate::actions::JQ_MANUAL)
+                    .on_hover_text(
+                        "The manual of jaq, the jq engine of this app; it marks where jaq \
+                         differs from jq",
+                    );
+                if ui.small_button("Hide").clicked() {
+                    self.help = false;
+                }
             });
             egui::Grid::new("jv-jq-syntax")
                 .num_columns(2)
