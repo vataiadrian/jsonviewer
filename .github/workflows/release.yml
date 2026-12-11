@@ -94,10 +94,39 @@ jobs:
           name: jsonviewer-linux-x86_64
           path: dist/*
 
+  # SHA256SUMS for every binary, plus a signed SLSA build-provenance attestation per file
+  # (verify with `gh attestation verify FILE --repo vataiadrian/jsonviewer`). Runs on manual
+  # dispatch too, so the step is exercised without tagging.
+  provenance:
+    name: Checksums and provenance
+    needs: [windows, linux]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: SHA256SUMS
+        working-directory: dist
+        run: |
+          sha256sum jsonviewer-* > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/attest@v4
+        with:
+          subject-checksums: dist/SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: SHA256SUMS
+          path: dist/SHA256SUMS
+
   release:
     name: GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [windows, linux]
+    needs: [provenance]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/download-artifact@v8
