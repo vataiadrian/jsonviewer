@@ -1,0 +1,926 @@
+//! Raw text view: the file's real bytes, editable like a code editor. Positions are logical
+//! byte offsets of the edited document; lines come from `jv_core::nav::raw` (line index over the
+//! piece table), so only the rows on screen are ever read. Lines longer than `LONG_LINE` are
+//! wrapped at a byte width; shorter ones scroll horizontally.
+
+use crate::doc::OpenDoc;
+use crate::tree::{Palette, TreeAction};
+use eframe::egui::{
+    self, Align2, Color32, Event, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, Ui, Vec2,
+    text::{LayoutJob, TextFormat},
+};
+use jv_core::edit::{EditedSource, Group};
+use jv_core::nav::lines::Tok;
+use jv_core::nav::raw::{PieceLines, RawText, Row, Rows, lex, row_of_offset, rows_from};
+use std::sync::Arc;
+
+const ROW_H: f32 = 18.0;
+const FONT: f32 = 13.0;
+const SCROLLBAR_W: f32 = 12.0;
+const GUTTER_PAD: f32 = 10.0;
+
+/// What the current typing run is made of: a new kind starts a new undo step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RunKind {
+    Type,
+    Delete,
+}
+
+/// Cache key of the line index: edit version, index progress.
+type LinesKey = (u64, u64, bool);
+
+#[derive(Default)]
+pub struct RawState {
+    /// Caret and the other end of the selection (logical byte offsets).
+    pub caret: u64,
+    pub anchor: Option<u64>,
+    /// First row on screen.
+    pub top: u64,
+    frac: f32,
+    hscroll: f32,
+    /// Column that vertical moves aim for.
+    goal: Option<usize>,
+    lines: Option<(LinesKey, Option<Arc<PieceLines>>)>,
+    rows: Option<((LinesKey, u64), Rows)>,
+    next_group: u64,
+    run: Option<(RunKind, u64)>,
+    drag: bool,
+    /// (edit version, top undo seq, top redo seq) last seen: a change by someone else (undo /
+    /// redo from the app) moves the caret to it.
+    seen: Option<(u64, u64, Option<u64>)>,
+    /// Where the text was drawn last frame (tests aim the pointer with it).
+    pub text_rect: Option<Rect>,
+    /// Status bar text (`Ln …, Col …`).
+    pub status: Option<String>,
+    /// This frame's work, when it handled input: (inputs, edit, line index, paint) in µs.
+    timing: Option<(usize, u128, u128, u128)>,
+}
+
+impl RawState {
+    pub fn selection(&self) -> Option<(u64, u64)> {
+        self.anchor
+            .filter(|&a| a != self.caret)
+            .map(|a| (a.min(self.caret), a.max(self.caret)))
+    }
+
+    fn move_to(&mut self, off: u64, extend: bool) {
+        if extend {
+            self.anchor.get_or_insert(self.caret);
+        } else {
+            self.anchor = None;
+        }
+        self.caret = off;
+        self.run = None;
+    }
+
+    fn group(&mut self, kind: RunKind, fresh: bool) -> Group {
+        match self.run {
+            Some((k, g)) if k == kind && !fresh => Group::Typing(g),
+            _ => {
+                self.next_group += 1;
+                self.run = Some((kind, self.next_group));
+                Group::Typing(self.next_group)
+            }
+        }
+    }
+}
+
+/// One input the view handles.
+enum In {
+    Text(String),
+    Paste(String),
+    Copy,
+    Cut,
+    Key(Key, Modifiers),
+}
+
+fn handled(key: Key, m: Modifiers) -> bool {
+    use Key::*;
+    match key {
+        ArrowLeft | ArrowRight | ArrowUp | ArrowDown | Home | End | PageUp | PageDown => !m.alt,
+        Backspace | Delete | Enter => !m.alt && !m.command,
+        A => m.command && !m.shift && !m.alt,
+        Escape => m.is_none(),
+        _ => false,
+    }
+}
+
+/// Characters of a row's bytes: (byte offset, char shown). Invalid UTF-8 is one replacement
+/// cell per byte; control characters show as `·`.
+fn cells(bytes: &[u8]) -> Vec<(u32, char)> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0u32;
+    for chunk in bytes.utf8_chunks() {
+        for (i, c) in chunk.valid().char_indices() {
+            let shown = if c == '\t' {
+                ' '
+            } else if c.is_control() {
+                '·'
+            } else {
+                c
+            };
+            out.push((at + i as u32, shown));
+        }
+        at += chunk.valid().len() as u32;
+        for _ in chunk.invalid() {
+            out.push((at, '\u{FFFD}'));
+            at += 1;
+        }
+    }
+    out
+}
+
+/// End of the row's visible content: a line's last row stops before a `\r` of its `\r\n`.
+fn content_end(src: &EditedSource, row: &Row) -> u64 {
+    if row.last
+        && row.end > row.start
+        && row.end == row.line_end
+        && src.read_range(row.end - 1, row.end).first() == Some(&b'\r')
+    {
+        row.end - 1
+    } else {
+        row.end
+    }
+}
+
+fn row_cells(src: &EditedSource, row: &Row) -> (Vec<(u32, char)>, u64) {
+    let end = content_end(src, row);
+    (cells(&src.read_range(row.start, end)), end)
+}
+
+/// Column of offset `off` in `row`.
+fn col_of(src: &EditedSource, row: &Row, off: u64) -> usize {
+    let (c, _) = row_cells(src, row);
+    let rel = off.saturating_sub(row.start);
+    c.partition_point(|&(b, _)| u64::from(b) < rel)
+}
+
+/// Offset at column `col` of `row` (past its end: its content end).
+fn off_at(src: &EditedSource, row: &Row, col: usize) -> u64 {
+    let (c, end) = row_cells(src, row);
+    match c.get(col) {
+        Some(&(b, _)) => row.start + u64::from(b),
+        None if row.last => end,
+        // A wrapped row continues on the next one: its end is the next row's start.
+        None => c
+            .last()
+            .map_or(row.start, |&(b, _)| row.start + u64::from(b)),
+    }
+}
+
+/// The next character boundary after `off` (`\r\n` is one step).
+fn next_char(src: &EditedSource, off: u64) -> u64 {
+    let len = src.len();
+    if off >= len {
+        return len;
+    }
+    let b = src.read_range(off, (off + 4).min(len));
+    if b.starts_with(b"\r\n") {
+        return off + 2;
+    }
+    let cont = b.iter().skip(1).take_while(|&&c| c & 0xC0 == 0x80).count();
+    let lead = b.first().copied().unwrap_or(0);
+    let want = match lead {
+        0xC0..=0xDF => 1,
+        0xE0..=0xEF => 2,
+        0xF0..=0xF7 => 3,
+        _ => 0,
+    };
+    off + 1 + cont.min(want) as u64
+}
+
+/// The character boundary before `off` (`\r\n` is one step).
+fn prev_char(src: &EditedSource, off: u64) -> u64 {
+    if off == 0 {
+        return 0;
+    }
+    let from = off.saturating_sub(4);
+    let b = src.read_range(from, off);
+    let mut i = b.len();
+    let mut steps = 0;
+    while i > 1 && steps < 3 && b.get(i - 1).is_some_and(|&c| c & 0xC0 == 0x80) {
+        i -= 1;
+        steps += 1;
+    }
+    let mut p = from + i as u64 - 1;
+    if b.get(i - 1) == Some(&b'\n') && p > 0 && src.read_range(p - 1, p).first() == Some(&b'\r') {
+        p -= 1;
+    }
+    p
+}
+
+fn color_of(t: Tok, pal: &Palette) -> Color32 {
+    match t {
+        Tok::Key => pal.key,
+        Tok::Str => pal.string,
+        Tok::Num => pal.number,
+        Tok::Lit => pal.literal,
+        Tok::Punct | Tok::More => pal.text,
+        Tok::Invalid => pal.error,
+    }
+}
+
+impl OpenDoc {
+    fn raw_lines_key(&self) -> LinesKey {
+        (
+            self.src.map.version,
+            self.skel.indexed_until,
+            self.skel.complete,
+        )
+    }
+
+    /// Brings the line index and the row layout up to date. `false`: the document has edits but
+    /// its lines are not known yet (indexing still running).
+    fn raw_prepare(&mut self, wb: u64) -> bool {
+        let key = self.raw_lines_key();
+        if self.raw.lines.as_ref().is_none_or(|l| l.0 != key) {
+            let pl = if self.src.map.pieces.is_identity() {
+                None
+            } else {
+                match PieceLines::build(&self.src, &self.skel) {
+                    Some(p) => Some(Arc::new(p)),
+                    None => {
+                        self.raw.lines = None;
+                        self.raw.rows = None;
+                        return false;
+                    }
+                }
+            };
+            self.raw.lines = Some((key, pl));
+        }
+        if self.raw.rows.as_ref().is_none_or(|r| r.0 != (key, wb)) {
+            let rows = Rows::new(&self.raw_text(), wb);
+            self.raw.rows = Some(((key, wb), rows));
+        }
+        true
+    }
+
+    fn raw_text(&self) -> RawText<'_> {
+        let pl = self.raw.lines.as_ref().and_then(|l| l.1.as_deref());
+        RawText::new(&self.src, &self.skel, pl)
+    }
+
+    /// The row at row number `r` (clamped to the document).
+    fn raw_row(&self, r: u64) -> Option<Row> {
+        let rows = &self.raw.rows.as_ref()?.1;
+        let r = r.min(rows.total().saturating_sub(1));
+        rows_from(self.raw_text(), rows, r).next()
+    }
+
+    fn raw_row_of(&self, off: u64) -> Option<u64> {
+        let rows = &self.raw.rows.as_ref()?.1;
+        row_of_offset(&self.raw_text(), rows, off)
+    }
+
+    /// The selected bytes for the clipboard; `Err(bytes)` above the clipboard limit.
+    pub fn raw_selection_text(&self) -> Option<Result<String, u64>> {
+        let (a, b) = self.raw.selection()?;
+        if b - a > crate::doc::CLIPBOARD_LIMIT {
+            return Some(Err(b - a));
+        }
+        Some(Ok(
+            String::from_utf8_lossy(&self.src.read_range(a, b)).into_owned()
+        ))
+    }
+
+    /// Replaces the selection (or inserts at the caret) through the journaled text edit.
+    fn raw_edit(
+        &mut self,
+        at: u64,
+        remove: u64,
+        bytes: &[u8],
+        group: Group,
+        actions: &mut Vec<TreeAction>,
+    ) -> bool {
+        if !self.skel.complete {
+            actions.push(TreeAction::Notice(
+                "The text can be edited once indexing has finished".into(),
+            ));
+            return false;
+        }
+        match self.commit_text(at, remove, bytes, group) {
+            Ok(ch) => {
+                self.raw.caret = ch.at + ch.inserted;
+                self.raw.anchor = None;
+                self.raw.goal = None;
+                self.raw.seen = Some(self.raw_seen());
+                true
+            }
+            Err(e) => {
+                self.raw.run = None;
+                actions.push(TreeAction::Notice(format!("Cannot edit: {e}")));
+                false
+            }
+        }
+    }
+
+    fn raw_seen(&self) -> (u64, u64, Option<u64>) {
+        let m = &self.src.map;
+        (
+            m.version,
+            m.applied().last().map_or(0, |t| t.seq),
+            m.last_undone().map(|t| t.seq),
+        )
+    }
+
+    /// An undo / redo made elsewhere: put the caret on what it changed. `true`: it moved.
+    fn raw_follow_external(&mut self) -> bool {
+        let now = self.raw_seen();
+        let Some(was) = self.raw.seen.replace(now) else {
+            return false;
+        };
+        if was.0 == now.0 {
+            return false;
+        }
+        self.raw.run = None;
+        self.raw.goal = None;
+        let m = &self.src.map;
+        let undone = now.2.is_some() && now.2 == Some(was.1);
+        let redone = now.1 != 0 && was.2 == Some(now.1);
+        let pick = if undone {
+            m.last_undone().and_then(|t| {
+                let s = t.splices.last()?;
+                Some((s.at, s.at + s.removed_len()))
+            })
+        } else if redone {
+            m.applied().last().and_then(|t| {
+                let s = t.splices.last()?;
+                Some((s.at + s.inserted_len(), s.at + s.inserted_len()))
+            })
+        } else {
+            None
+        };
+        let len = self.src.len();
+        match pick {
+            Some((a, b)) => {
+                self.raw.caret = b.min(len);
+                self.raw.anchor = (a < b).then_some(a.min(len));
+            }
+            None => {
+                self.raw.caret = self.raw.caret.min(len);
+                self.raw.anchor = self.raw.anchor.map(|a| a.min(len));
+            }
+        }
+        pick.is_some()
+    }
+
+    /// Draws the raw text view and handles its input.
+    pub fn show_raw(&mut self, ui: &mut Ui, pal: &Palette, keyboard: bool) -> Vec<TreeAction> {
+        let mut actions = Vec::new();
+        let full = ui.available_rect_before_wrap();
+        let font = FontId::monospace(FONT);
+        let cw = ui.ctx().fonts_mut(|f| f.glyph_width(&font, 'x')).max(1.0);
+        let digits = (self.src.len() / 40 + 1).to_string().len().max(3) as f32;
+        let gutter_w = digits * cw + GUTTER_PAD;
+        let text_rect = Rect::from_min_max(
+            Pos2::new(full.min.x + gutter_w, full.min.y),
+            Pos2::new(full.max.x - SCROLLBAR_W, full.max.y),
+        );
+        let sb_rect = Rect::from_min_max(Pos2::new(full.max.x - SCROLLBAR_W, full.min.y), full.max);
+        self.raw.text_rect = Some(text_rect);
+        // A fixed id: a banner appearing above the view after the first edit must not move the
+        // keyboard focus off it (an automatic id would change with the widgets before it).
+        let area = Rect::from_min_max(full.min, text_rect.max);
+        ui.allocate_rect(area, Sense::hover());
+        let resp = ui.interact(
+            area,
+            ui.scope_id().with("jv-raw-text"),
+            Sense::click_and_drag(),
+        );
+        crate::a11y::hold_focus(ui, resp.id, keyboard);
+        let sb = ui.interact(
+            sb_rect,
+            ui.scope_id().with("jv-raw-sb"),
+            Sense::click_and_drag(),
+        );
+        let ncols = ((text_rect.width() / cw).floor() as u64).max(16);
+        let full_rows = ((text_rect.height() / ROW_H).floor() as u64).max(1);
+        let t_prep = std::time::Instant::now();
+        let ready = self.raw_prepare(ncols);
+        let mut prep_us = t_prep.elapsed().as_micros();
+        if !ready {
+            self.raw.status = None;
+            ui.painter().text(
+                full.center(),
+                Align2::CENTER_CENTER,
+                "Indexing…",
+                FontId::proportional(14.0),
+                pal.dim,
+            );
+            return actions;
+        }
+        let followed = self.raw_follow_external();
+        let len = self.src.len();
+        self.raw.caret = self.raw.caret.min(len);
+
+        // Scrolling: wheel, scrollbar.
+        let total = self.raw.rows.as_ref().map_or(1, |r| r.1.total());
+        let max_top = total.saturating_sub(full_rows);
+        if resp.hovered() {
+            let (dx, dy, shift) = ui.input(|i| {
+                (
+                    i.smooth_scroll_delta.x,
+                    i.smooth_scroll_delta.y,
+                    i.modifiers.shift,
+                )
+            });
+            let (dx, dy) = if shift && dx == 0.0 {
+                (dy, 0.0)
+            } else {
+                (dx, dy)
+            };
+            if dy != 0.0 {
+                let pos = self.raw.top as f32 + self.raw.frac - dy / ROW_H;
+                let pos = pos.clamp(0.0, max_top as f32);
+                self.raw.top = pos.floor() as u64;
+                self.raw.frac = pos - pos.floor();
+            }
+            if dx != 0.0 {
+                self.raw.hscroll = (self.raw.hscroll - dx).max(0.0);
+            }
+        }
+        if (sb.dragged() || sb.clicked())
+            && let Some(p) = sb.interact_pointer_pos()
+        {
+            let t = ((p.y - sb_rect.top()) / sb_rect.height()).clamp(0.0, 1.0);
+            self.raw.top = ((t * total as f32) as u64).min(max_top);
+            self.raw.frac = 0.0;
+        }
+
+        // Mouse: place the caret, drag a selection.
+        let rows_on_screen = |d: &Self| -> Vec<Row> {
+            match d.raw.rows.as_ref() {
+                Some((_, rows)) => rows_from(d.raw_text(), rows, d.raw.top)
+                    .take(full_rows as usize + 2)
+                    .collect(),
+                None => Vec::new(),
+            }
+        };
+        let off_at_pos = |d: &Self, vis: &[Row], p: Pos2| -> Option<u64> {
+            let i = ((p.y - text_rect.top()) / ROW_H + d.raw.frac)
+                .floor()
+                .max(0.0) as usize;
+            let row = vis.get(i).or(vis.last())?;
+            let col = ((p.x - text_rect.left() + d.raw.hscroll) / cw)
+                .round()
+                .max(0.0) as usize;
+            Some(off_at(&d.src, row, col))
+        };
+        let (pressed, down, shift_held) = ui.input(|i| {
+            (
+                i.pointer.primary_pressed(),
+                i.pointer.primary_down(),
+                i.modifiers.shift,
+            )
+        });
+        if pressed && resp.hovered() {
+            resp.request_focus();
+            let vis = rows_on_screen(self);
+            if let Some(off) = ui
+                .input(|i| i.pointer.interact_pos())
+                .and_then(|p| off_at_pos(self, &vis, p))
+            {
+                self.raw.move_to(off, shift_held);
+                if !shift_held {
+                    self.raw.anchor = Some(off);
+                }
+                self.raw.goal = None;
+                self.raw.drag = true;
+            }
+        } else if self.raw.drag && down {
+            let vis = rows_on_screen(self);
+            if let Some(off) = ui
+                .input(|i| i.pointer.interact_pos())
+                .and_then(|p| off_at_pos(self, &vis, p))
+            {
+                self.raw.caret = off;
+            }
+        } else if self.raw.drag {
+            self.raw.drag = false;
+        }
+
+        // Keyboard and text input.
+        // Like the formatted view: the keys are ours whenever no text field has them (a toolbar
+        // button keeping the focus after a click must not take typing away).
+        let focused = keyboard;
+        let inputs: Vec<In> = if focused {
+            ui.input_mut(|i| {
+                let mut out = Vec::new();
+                i.events.retain(|e| match e {
+                    Event::Text(t) => {
+                        out.push(In::Text(t.clone()));
+                        false
+                    }
+                    Event::Paste(t) => {
+                        out.push(In::Paste(t.clone()));
+                        false
+                    }
+                    Event::Copy => {
+                        out.push(In::Copy);
+                        false
+                    }
+                    Event::Cut => {
+                        out.push(In::Cut);
+                        false
+                    }
+                    Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if handled(*key, *modifiers) => {
+                        out.push(In::Key(*key, *modifiers));
+                        false
+                    }
+                    Event::Key {
+                        key,
+                        pressed: false,
+                        modifiers,
+                        ..
+                    } if handled(*key, *modifiers) => false,
+                    _ => true,
+                });
+                out
+            })
+        } else {
+            Vec::new()
+        };
+        let mut moved = followed;
+        let n_inputs = inputs.len();
+        let mut edit_us = 0u128;
+        for input in inputs {
+            let t = std::time::Instant::now();
+            moved |= self.raw_input(input, full_rows, &mut actions, ui.ctx());
+            edit_us += t.elapsed().as_micros();
+            let t = std::time::Instant::now();
+            self.raw_prepare(ncols);
+            prep_us += t.elapsed().as_micros();
+        }
+        if moved {
+            self.raw_reveal(full_rows, text_rect.width(), cw);
+        }
+
+        // Paint.
+        let t_paint = std::time::Instant::now();
+        let painter = ui.painter_at(full);
+        let vis = rows_on_screen(self);
+        let caret = self.raw.caret;
+        let sel = self.raw.selection();
+        let col0 = (self.raw.hscroll / cw).floor() as usize;
+        let x0 = text_rect.left() - (self.raw.hscroll - col0 as f32 * cw);
+        let mut in_string = false;
+        let mut prev_line = None;
+        let mut caret_col = None;
+        for (i, row) in vis.iter().enumerate() {
+            let y = text_rect.top() + (i as f32 - self.raw.frac) * ROW_H;
+            if y > full.bottom() {
+                break;
+            }
+            if row.k == 0 {
+                in_string = false;
+                painter.text(
+                    Pos2::new(full.left() + gutter_w - GUTTER_PAD / 2.0, y + ROW_H / 2.0),
+                    Align2::RIGHT_CENTER,
+                    (row.line + 1).to_string(),
+                    font.clone(),
+                    pal.dim,
+                );
+            } else if prev_line != Some(row.line) {
+                in_string = false;
+            }
+            prev_line = Some(row.line);
+            let end = content_end(&self.src, row);
+            let bytes = self.src.read_range(row.start, end);
+            let cs = cells(&bytes);
+            let (spans, open) = lex(&bytes, in_string);
+            in_string = open;
+            // Selection background (the line break counts as one cell past the end).
+            if let Some((a, b)) = sel {
+                let row_end = if row.last { row.line_end + 1 } else { row.end };
+                if a < row_end && b > row.start {
+                    let ca = cs.partition_point(|&(o, _)| row.start + u64::from(o) < a);
+                    let cb = cs.partition_point(|&(o, _)| row.start + u64::from(o) < b);
+                    let extra = if row.last && b > end { 1 } else { 0 };
+                    let xa = x0 + (ca as f32 - col0 as f32) * cw;
+                    let xb = x0 + ((cb + extra) as f32 - col0 as f32) * cw;
+                    let r = Rect::from_min_max(
+                        Pos2::new(xa.max(text_rect.left()), y),
+                        Pos2::new(xb.min(text_rect.right()), y + ROW_H),
+                    );
+                    if r.width() > 0.0 {
+                        painter.rect_filled(r, 0.0, pal.selected);
+                    }
+                }
+            }
+            // Text: only the columns on screen.
+            let mut job = LayoutJob::default();
+            let mut si = 0usize;
+            let mut run = String::new();
+            let mut run_color = None;
+            for &(o, c) in cs.iter().skip(col0).take(ncols as usize + 2) {
+                let o = o as usize;
+                while spans.get(si).is_some_and(|s| s.1.end <= o) {
+                    si += 1;
+                }
+                let color = match spans.get(si) {
+                    Some((t, r)) if r.start <= o => color_of(*t, pal),
+                    _ => pal.text,
+                };
+                if run_color.is_some_and(|rc| rc != color) {
+                    job.append(
+                        &std::mem::take(&mut run),
+                        0.0,
+                        TextFormat::simple(font.clone(), run_color.unwrap_or(pal.text)),
+                    );
+                }
+                run_color = Some(color);
+                run.push(c);
+            }
+            if !run.is_empty() {
+                job.append(
+                    &run,
+                    0.0,
+                    TextFormat::simple(font.clone(), run_color.unwrap_or(pal.text)),
+                );
+            }
+            let g = painter.layout_job(job);
+            painter.galley(Pos2::new(x0, y + (ROW_H - g.size().y) / 2.0), g, pal.text);
+            // Caret: on this row if it lies in it (a wrapped row's end belongs to the next).
+            let here =
+                caret >= row.start && (caret < row.end || (row.last && caret <= row.line_end));
+            if here && caret_col.is_none() {
+                let col = cs.partition_point(|&(o, _)| row.start + u64::from(o) < caret);
+                caret_col = Some((row.line, col));
+                let x = x0 + (col as f32 - col0 as f32) * cw;
+                if focused && x >= text_rect.left() - 1.0 && x <= text_rect.right() {
+                    painter.line_segment(
+                        [Pos2::new(x, y + 1.0), Pos2::new(x, y + ROW_H - 1.0)],
+                        Stroke::new(1.5, pal.text),
+                    );
+                }
+            }
+        }
+        // Scrollbar thumb.
+        if total > full_rows {
+            let h = (sb_rect.height() * full_rows as f32 / total as f32).max(16.0);
+            let t = self.raw.top as f32 / max_top.max(1) as f32;
+            let y = sb_rect.top() + t * (sb_rect.height() - h);
+            painter.rect_filled(
+                Rect::from_min_size(
+                    Pos2::new(sb_rect.left() + 2.0, y),
+                    Vec2::new(SCROLLBAR_W - 4.0, h),
+                ),
+                3.0,
+                pal.dim.gamma_multiply(0.5),
+            );
+        }
+        if n_inputs > 0 || moved {
+            self.raw.timing = Some((n_inputs, edit_us, prep_us, t_paint.elapsed().as_micros()));
+        }
+        self.raw.status = Some(match caret_col {
+            Some((line, col)) => {
+                let mut s = format!("Ln {}, Col {}", line + 1, col + 1);
+                if let Some((a, b)) = sel {
+                    s.push_str(&format!(" ({} selected)", b - a));
+                }
+                s
+            }
+            // Off screen (scrolled away): the line from the index, no column.
+            None => self
+                .raw_text()
+                .line_of(caret)
+                .map_or_else(String::new, |l| format!("Ln {}", l + 1)),
+        });
+        actions
+    }
+
+    /// Keeps the caret on screen.
+    fn raw_reveal(&mut self, full_rows: u64, width: f32, cw: f32) {
+        let Some(r) = self.raw_row_of(self.raw.caret) else {
+            return;
+        };
+        if r < self.raw.top {
+            self.raw.top = r;
+            self.raw.frac = 0.0;
+        } else if r >= self.raw.top + full_rows {
+            self.raw.top = r + 1 - full_rows;
+            self.raw.frac = 0.0;
+        }
+        if let Some(row) = self.raw_row(r) {
+            let x = col_of(&self.src, &row, self.raw.caret) as f32 * cw;
+            if x < self.raw.hscroll {
+                self.raw.hscroll = (x - 4.0 * cw).max(0.0);
+            } else if x > self.raw.hscroll + width - 2.0 * cw {
+                self.raw.hscroll = x - width + 4.0 * cw;
+            }
+        }
+    }
+
+    /// One input; `true` if the caret moved (to be revealed).
+    fn raw_input(
+        &mut self,
+        input: In,
+        page: u64,
+        actions: &mut Vec<TreeAction>,
+        ctx: &egui::Context,
+    ) -> bool {
+        let caret = self.raw.caret;
+        let sel = self.raw.selection();
+        let len = self.src.len();
+        match input {
+            In::Text(t) => {
+                if t.is_empty() || t.chars().any(char::is_control) {
+                    return false;
+                }
+                let (at, rem) = sel.map_or((caret, 0), |(a, b)| (a, b - a));
+                let g = self.raw.group(RunKind::Type, sel.is_some());
+                self.raw_edit(at, rem, t.as_bytes(), g, actions)
+            }
+            In::Paste(t) => {
+                let (at, rem) = sel.map_or((caret, 0), |(a, b)| (a, b - a));
+                self.raw.run = None;
+                self.raw_edit(at, rem, t.as_bytes(), Group::New, actions)
+            }
+            In::Copy | In::Cut => {
+                match self.raw_selection_text() {
+                    Some(Ok(t)) => {
+                        let n = t.len();
+                        ctx.copy_text(t);
+                        if matches!(input, In::Cut) {
+                            if let Some((a, b)) = sel {
+                                self.raw.run = None;
+                                return self.raw_edit(a, b - a, b"", Group::New, actions);
+                            }
+                        } else {
+                            actions.push(TreeAction::Notice(format!(
+                                "Copied to clipboard ({n} bytes)"
+                            )));
+                        }
+                    }
+                    Some(Err(n)) => actions.push(TreeAction::Notice(format!(
+                        "Not copied: the selection is {n} bytes, over the clipboard limit"
+                    ))),
+                    None => {}
+                }
+                false
+            }
+            In::Key(key, m) => {
+                let extend = m.shift;
+                match key {
+                    Key::Escape => {
+                        self.raw.anchor = None;
+                        false
+                    }
+                    Key::A => {
+                        self.raw.anchor = Some(0);
+                        self.raw.caret = len;
+                        self.raw.run = None;
+                        false
+                    }
+                    Key::ArrowLeft | Key::ArrowRight => {
+                        self.raw.goal = None;
+                        let to = match (sel, extend, key == Key::ArrowLeft) {
+                            (Some((a, _)), false, true) => a,
+                            (Some((_, b)), false, false) => b,
+                            (_, _, true) => prev_char(&self.src, caret),
+                            (_, _, false) => next_char(&self.src, caret),
+                        };
+                        self.raw.move_to(to, extend);
+                        true
+                    }
+                    Key::ArrowUp | Key::ArrowDown | Key::PageUp | Key::PageDown => {
+                        let n = if matches!(key, Key::PageUp | Key::PageDown) {
+                            page.saturating_sub(1).max(1)
+                        } else {
+                            1
+                        };
+                        let up = matches!(key, Key::ArrowUp | Key::PageUp);
+                        let Some(r) = self.raw_row_of(caret) else {
+                            return false;
+                        };
+                        let goal = match self.raw.goal {
+                            Some(g) => g,
+                            None => self
+                                .raw_row(r)
+                                .map_or(0, |row| col_of(&self.src, &row, caret)),
+                        };
+                        let to = if up && r == 0 {
+                            0
+                        } else if !up
+                            && self.raw.rows.as_ref().is_some_and(|x| r + 1 >= x.1.total())
+                        {
+                            len
+                        } else {
+                            let r2 = if up { r.saturating_sub(n) } else { r + n };
+                            match self.raw_row(r2) {
+                                Some(row) => off_at(&self.src, &row, goal),
+                                None => caret,
+                            }
+                        };
+                        if matches!(key, Key::PageUp | Key::PageDown) {
+                            self.raw.top = if up {
+                                self.raw.top.saturating_sub(n)
+                            } else {
+                                self.raw.top + n
+                            };
+                        }
+                        self.raw.move_to(to, extend);
+                        self.raw.goal = Some(goal);
+                        true
+                    }
+                    Key::Home | Key::End => {
+                        self.raw.goal = None;
+                        let to = if m.command {
+                            if key == Key::Home { 0 } else { len }
+                        } else {
+                            let row = self.raw_row_of(caret).and_then(|r| self.raw_row(r));
+                            match row {
+                                Some(row) if key == Key::Home => row.start,
+                                Some(row) if row.last => content_end(&self.src, &row),
+                                Some(row) => off_at(&self.src, &row, usize::MAX),
+                                None => caret,
+                            }
+                        };
+                        self.raw.move_to(to, extend);
+                        true
+                    }
+                    Key::Backspace | Key::Delete => {
+                        let (at, rem, g) = match sel {
+                            Some((a, b)) => {
+                                self.raw.run = None;
+                                (a, b - a, Group::New)
+                            }
+                            None if key == Key::Backspace => {
+                                let p = prev_char(&self.src, caret);
+                                (p, caret - p, self.raw.group(RunKind::Delete, false))
+                            }
+                            None => {
+                                let n = next_char(&self.src, caret);
+                                (caret, n - caret, self.raw.group(RunKind::Delete, false))
+                            }
+                        };
+                        if rem == 0 {
+                            return false;
+                        }
+                        self.raw_edit(at, rem, b"", g, actions)
+                    }
+                    Key::Enter => {
+                        let eol: &[u8] = if self.raw_crlf_at(caret) {
+                            b"\r\n"
+                        } else {
+                            b"\n"
+                        };
+                        let (at, rem) = sel.map_or((caret, 0), |(a, b)| (a, b - a));
+                        self.raw.run = None;
+                        self.raw_edit(at, rem, eol, Group::New, actions)
+                    }
+                    _ => false,
+                }
+            }
+        }
+    }
+
+    /// Whether the line of `off` ends with `\r\n` (Enter inserts the same).
+    fn raw_crlf_at(&self, off: u64) -> bool {
+        let Some(row) = self.raw_row_of(off).and_then(|r| self.raw_row(r)) else {
+            return false;
+        };
+        let e = row.line_end;
+        e > 0 && e < self.src.len() && self.src.read_range(e - 1, e).first() == Some(&b'\r')
+            || e == self.src.len() && row.line > 0 && {
+                // The last line has no break: look at the one before it.
+                let prev = row.line_start.saturating_sub(1);
+                prev > 0 && self.src.read_range(prev - 1, prev).first() == Some(&b'\r')
+            }
+    }
+}
+
+/// Temporary switch to the raw text view (`JV_RAW_VIEW=1`), until the Formatted toggle exists.
+pub(crate) fn raw_view_requested() -> bool {
+    static RAW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *RAW.get_or_init(|| std::env::var_os("JV_RAW_VIEW").is_some_and(|v| v == "1"))
+}
+
+/// `JV_FRAME_LOG=<file>`: one line per frame in which the raw view handled input, with the
+/// frame's CPU time and the view's share of it (µs): `frame inputs edit index paint`.
+pub(crate) fn log_frame(d: &mut OpenDoc, frame: std::time::Duration) {
+    use std::io::Write as _;
+    static LOG: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> =
+        std::sync::OnceLock::new();
+    let Some(t) = d.raw.timing.take() else {
+        return;
+    };
+    let log = LOG.get_or_init(|| {
+        let p = std::env::var_os("JV_FRAME_LOG")?;
+        std::fs::File::create(p).ok().map(std::sync::Mutex::new)
+    });
+    if let Some(f) = log
+        && let Ok(mut f) = f.lock()
+    {
+        let _ = writeln!(f, "{} {} {} {} {}", frame.as_micros(), t.0, t.1, t.2, t.3);
+    }
+}
+
+#[cfg(test)]
+#[path = "rawview_tests.rs"]
+mod tests;

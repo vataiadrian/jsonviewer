@@ -77,6 +77,8 @@ pub struct OpenDoc {
     pub(crate) edit: crate::editing::EditState,
     /// Text view state (position, folds, cursor).
     pub text: crate::textview::TextState,
+    /// Raw (editable) text view state: caret, selection, line index cache.
+    pub raw: crate::rawview::RawState,
 }
 
 /// On open, wait at most this long for the first index delta.
@@ -136,6 +138,7 @@ impl OpenDoc {
             restore: None,
             edit: crate::editing::EditState::default(),
             text: crate::textview::TextState::default(),
+            raw: crate::rawview::RawState::default(),
         };
         doc.edit.recovered = recovered;
         doc.edit.read_only = crate::editing::read_only(path);

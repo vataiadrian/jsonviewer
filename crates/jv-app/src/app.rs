@@ -432,7 +432,8 @@ impl App {
             },
             notice: None,
             muted: Vec::new(),
-            formatted: None,
+            // `JV_RAW_VIEW=1`: start in the real-bytes view.
+            formatted: crate::rawview::raw_view_requested().then_some(false),
             one_line: false,
             formatted_hint: false,
             unsaved_prompt: None,
@@ -2616,7 +2617,11 @@ impl App {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if self.text_view
                     && let Some(d) = &self.doc
-                    && let Some(pos) = &d.text.status
+                    && let Some(pos) = if !self.formatted_on() {
+                        &d.raw.status
+                    } else {
+                        &d.text.status
+                    }
                 {
                     // Like an editor's status bar: position, indentation, encoding, line ends.
                     if width > 640.0 {
@@ -2856,11 +2861,13 @@ impl eframe::App for App {
                     Some(d) if self.text_view => {
                         self.was_text = true;
                         let layout = jv_core::nav::lines::Layout { inline: self.inline };
-                        // TODO(v0.5 integration): with `formatted` off, the editing core's raw
-                        // view (`rawview.rs`: the file's real bytes, editable) draws here. Until
-                        // it lands both modes show the formatted layout.
-                        let _ = formatted;
-                        actions = d.show_text(ui, &pal, keyboard, editing, layout);
+                        // Formatted: the read-only pretty layout; off: the file's real bytes,
+                        // editable (the raw view).
+                        actions = if formatted {
+                            d.show_text(ui, &pal, keyboard, editing, layout)
+                        } else {
+                            d.show_raw(ui, &pal, keyboard)
+                        };
                     }
                     Some(d) => {
                         // Back from the text view: the tree opens at the text cursor's node.
@@ -2932,6 +2939,9 @@ impl eframe::App for App {
             m.end(&ctx);
         }
         self.last_frame_cpu = frame_start.elapsed();
+        if let Some(d) = &mut self.doc {
+            crate::rawview::log_frame(d, self.last_frame_cpu);
+        }
     }
 
     /// Scripted tests (JV_UI_MAP): see [`crate::ui_map::UiMap::filter_input`].

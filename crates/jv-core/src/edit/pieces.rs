@@ -44,8 +44,34 @@ impl Piece {
     }
 }
 
+/// The part `[a, b)` of a piece sequence (offsets relative to its start).
+pub(crate) fn cut(pieces: &[Piece], a: u64, b: u64) -> Vec<Piece> {
+    let mut out = Vec::new();
+    if a >= b {
+        return out;
+    }
+    let mut pos = 0u64;
+    for p in pieces {
+        let (ps, pe) = (pos, pos + p.len);
+        pos = pe;
+        if pe <= a {
+            continue;
+        }
+        if ps >= b {
+            break;
+        }
+        let (x, y) = (a.max(ps), b.min(pe));
+        out.push(Piece {
+            buf: p.buf,
+            start: p.start + (x - ps),
+            len: y - x,
+        });
+    }
+    out
+}
+
 /// Merge adjacent, concatenable pieces (so undo returns exactly to the identity).
-fn merged(pieces: impl IntoIterator<Item = Piece>) -> Vec<Piece> {
+pub(crate) fn merged(pieces: impl IntoIterator<Item = Piece>) -> Vec<Piece> {
     let mut out: Vec<Piece> = Vec::new();
     for p in pieces {
         if p.len == 0 {
@@ -209,6 +235,16 @@ impl PieceTable {
             return Some(0);
         }
         self.logical(Anchor::Orig(end - 1)).map(|l| l + 1)
+    }
+
+    /// The pieces of logical `[a, b)` (merged).
+    pub fn slice(&self, a: u64, b: u64) -> Vec<Piece> {
+        let b = b.min(self.len());
+        let Some((i, s)) = self.piece_at(a) else {
+            return Vec::new();
+        };
+        let tail = self.pieces.get(i..).unwrap_or(&[]);
+        merged(cut(tail, a - s, b.saturating_sub(s)))
     }
 
     /// Replace `[at, at + remove)` with the `insert` pieces; returns the removed pieces.

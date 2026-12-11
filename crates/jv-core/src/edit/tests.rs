@@ -2464,3 +2464,41 @@ fn insert_many_equals_inserts() {
     }
     let _ = std::fs::remove_file(&c.path);
 }
+
+#[test]
+fn text_edits_replay_from_the_sidecar() {
+    let base = br#"{"a": [1, 2, 3]}"#;
+    let path = tmp("text.json", base);
+    let side = path.with_extension("jvedit");
+    let mut w = SidecarWriter::create(&side, &header_for(&path, Format::Json)).unwrap();
+    let mut map = EditMap::new(base.len());
+    // A tree-free mix: a typing run (folded), an unrelated insert, a delete, undo and redo.
+    let edit = |map: &mut EditMap, w: &mut SidecarWriter, at, rem, b: &[u8], g| {
+        let ch = map.splice_text(at, rem, b, g).unwrap();
+        w.log_text(&map.add, at, rem, ch.inserted, g).unwrap();
+    };
+    for (i, c) in b"xyz".iter().enumerate() {
+        edit(&mut map, &mut w, 7 + i as u64, 0, &[*c], Group::Typing(1));
+    }
+    edit(&mut map, &mut w, 0, 0, b" ", Group::New);
+    edit(&mut map, &mut w, 3, 2, b"", Group::Typing(2));
+    let seq = map.undo().unwrap().seq;
+    w.log_undo(seq).unwrap();
+    let seq = map.redo().unwrap().seq;
+    w.log_redo(seq).unwrap();
+    let seq = map.undo().unwrap().seq;
+    w.log_undo(seq).unwrap();
+    drop(w);
+    let l = sidecar::read(&side).unwrap().unwrap();
+    assert!(sidecar::has_history(&l.records));
+    let mut fresh = EditMap::new(base.len());
+    let (n, err) = sidecar::replay(&mut fresh, &l.records);
+    assert_eq!((n, err), (l.records.len(), None));
+    assert_eq!(fresh.pieces.pieces(), map.pieces.pieces());
+    assert_eq!(fresh.add, map.add);
+    assert_eq!(fresh.applied(), map.applied());
+    assert_eq!(fresh.structure(), map.structure());
+    // The redo stack came back too.
+    assert_eq!(fresh.redo().map(|t| t.seq), map.redo().map(|t| t.seq));
+    assert_eq!(fresh.pieces.pieces(), map.pieces.pieces());
+}

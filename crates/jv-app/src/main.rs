@@ -21,6 +21,7 @@ mod measure;
 mod minimap;
 mod mutate;
 mod query;
+mod rawview;
 mod restore;
 mod save_ui;
 mod textview;

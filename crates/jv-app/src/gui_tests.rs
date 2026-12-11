@@ -917,7 +917,10 @@ fn a_380_px_window_keeps_the_toolbar_status_bar_and_jq_help_usable() {
         assert!(!status.is_empty(), "{what}: no status bar\n{}", dump(&h));
         assert_apart(&h, &format!("status bar, {what}"), width, &status);
     }
-    // A message in the status bar, then the jq panel and its help box.
+    // A message in the status bar, then the jq panel and its help box. (The formatted view
+    // copies the node at the caret; the raw view copies only a selection.)
+    h.state_mut().formatted = Some(true);
+    h.run_steps(2);
     h.event(egui::Event::Copy);
     h.run_steps(2);
     let status = widgets_in(&h, height - 26.0, height);
