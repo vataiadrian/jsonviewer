@@ -1915,7 +1915,7 @@ dependencies = [
 
 [[package]]
 name = "jv-app"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "crossbeam-channel",
  "eframe",
@@ -1928,7 +1928,7 @@ dependencies = [
 
 [[package]]
 name = "jv-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aho-corasick",
  "crc32fast",
