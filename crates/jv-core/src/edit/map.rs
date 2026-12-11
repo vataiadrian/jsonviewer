@@ -5,7 +5,7 @@
 use super::patch::{
     ChildDelta, ContainerId, Deltas, ExtraCheckpoint, OverlayContainer, Reloc, StructPatch,
 };
-use super::pieces::{Anchor, Buf, Piece, PieceTable};
+use super::pieces::{Anchor, Buf, Piece, PieceTable, cut, merged};
 use std::collections::HashMap;
 
 /// Row-model adjustment (applied to the jv-app `RowModel`).
@@ -47,6 +47,55 @@ pub struct Step {
     pub insert: Vec<Piece>,
 }
 
+/// How a text edit joins the previous one: a run of typing (same id, adjacent position) is one
+/// undo step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Group {
+    New,
+    Typing(u64),
+}
+
+/// The effect of a text edit, in logical coordinates: `[at, at + removed)` became `inserted`
+/// bytes. `seq`: the undo step it belongs to (an earlier one when `merged`; 0 when the step
+/// cancelled out and was dropped).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextChange {
+    pub at: u64,
+    pub removed: u64,
+    pub inserted: u64,
+    pub version: u64,
+    pub seq: u64,
+    pub merged: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EditError {
+    /// `[at, at + remove)` does not lie within the document of length `len`.
+    OutOfRange { at: u64, remove: u64, len: u64 },
+}
+
+impl std::fmt::Display for EditError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OutOfRange { at, remove, len } => write!(
+                f,
+                "the range {at}..{} is outside the document (length {len})",
+                at.saturating_add(*remove)
+            ),
+        }
+    }
+}
+
+impl std::error::Error for EditError {}
+
+/// Whether the Skeleton (plus the structural patch) still describes the logical document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Structure {
+    Clean,
+    /// A text edit touched the document at `from`; the structure before it is still valid.
+    Stale { from: u64 },
+}
+
 /// One undoable change: a single edit, or a batch of non-overlapping edits (one Ctrl+Z).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Txn {
@@ -74,6 +123,16 @@ impl Txn {
     /// More than one splice (a `K_BATCH` record in the sidecar).
     pub fn is_batch(&self) -> bool {
         self.splices.len() != 1 || self.rows.len() != 1
+    }
+
+    /// A text edit (no row-model adjustment; every value-level operation has one).
+    pub fn is_text(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    /// The first logical position the transaction touches.
+    pub fn first_at(&self) -> u64 {
+        self.splices.iter().map(|s| s.at).min().unwrap_or(0)
     }
 
     /// The splices in ascending order, in coordinates BEFORE the transaction:
@@ -180,6 +239,15 @@ pub struct EditMap {
     baseline: usize,
     /// Bumped on every change (cache key).
     pub version: u64,
+    /// Parallel to `undo`: the lowest position a text edit touched in `undo[..=i]`
+    /// (`u64::MAX`: none).
+    stale: Vec<u64>,
+    /// (group, seq): the top undo step is a run of typing that a further keystroke may extend.
+    typing: Option<(u64, u64)>,
+    /// The undo position (top seq, 0: empty) and baseline the file on disk matches; `None`: no
+    /// reachable state does.
+    saved: Option<u64>,
+    saved_baseline: usize,
 }
 
 impl EditMap {
@@ -194,6 +262,10 @@ impl EditMap {
             next_seq: self.next_seq,
             baseline: self.baseline,
             version: self.version,
+            stale: Vec::new(),
+            typing: None,
+            saved: self.saved,
+            saved_baseline: self.saved_baseline,
         }
     }
 
@@ -207,6 +279,10 @@ impl EditMap {
             next_seq: 1,
             baseline: 0,
             version: 0,
+            stale: Vec::new(),
+            typing: None,
+            saved: Some(0),
+            saved_baseline: 0,
         }
     }
 
@@ -244,6 +320,11 @@ impl EditMap {
 
     pub fn applied(&self) -> &[Txn] {
         &self.undo
+    }
+
+    /// The step the next redo re-applies (the last one undone).
+    pub fn last_undone(&self) -> Option<&Txn> {
+        self.redo.last()
     }
 
     pub fn last_label(&self) -> Option<&str> {
@@ -412,8 +493,178 @@ impl EditMap {
         self.redo.clear();
         self.version += 1;
         let seq = txn.seq;
-        self.undo.push(txn);
+        self.typing = None;
+        self.push_undo(txn);
         seq
+    }
+
+    fn push_undo(&mut self, txn: Txn) {
+        let prev = self.stale.last().copied().unwrap_or(u64::MAX);
+        self.stale.push(if txn.is_text() {
+            prev.min(txn.first_at())
+        } else {
+            prev
+        });
+        self.undo.push(txn);
+    }
+
+    fn pop_undo(&mut self) -> Option<Txn> {
+        self.stale.pop();
+        self.typing = None;
+        self.undo.pop()
+    }
+
+    fn top_seq(&self) -> u64 {
+        self.undo.last().map_or(0, |t| t.seq)
+    }
+
+    /// Text edit: logical `[at, at + remove)` becomes `bytes`. One undo step, or folded into the
+    /// previous one when that is a run of typing with the same `Typing` id and this edit touches
+    /// its inserted text (adjacent or overlapping). Clears the redo stack; the structure becomes
+    /// stale from `at`.
+    pub fn splice_text(
+        &mut self,
+        at: u64,
+        remove: u64,
+        bytes: &[u8],
+        group: Group,
+    ) -> Result<TextChange, EditError> {
+        let len = self.len();
+        if at > len || remove > len - at {
+            return Err(EditError::OutOfRange { at, remove, len });
+        }
+        if remove == 0 && bytes.is_empty() {
+            return Ok(TextChange {
+                at,
+                removed: 0,
+                inserted: 0,
+                version: self.version,
+                seq: self.top_seq(),
+                merged: false,
+            });
+        }
+        let join = match (group, self.typing, self.undo.last()) {
+            (Group::Typing(g), Some((tg, ts)), Some(top))
+                if g == tg
+                    && ts == top.seq
+                    && self.saved != Some(top.seq)
+                    && top.is_text()
+                    && matches!(top.splices.as_slice(),
+                        [p] if at <= p.at + p.inserted_len() && at + remove >= p.at) =>
+            {
+                Some(g)
+            }
+            _ => None,
+        };
+        let insert = if bytes.is_empty() {
+            Vec::new()
+        } else {
+            vec![self.push_add(bytes)]
+        };
+        let step = Step { at, remove, insert };
+        let label = match group {
+            Group::Typing(_) => "Typing",
+            Group::New => "Text edit",
+        };
+        let seq = self.commit_batch(vec![step], &Facts::default(), Vec::new(), label.into());
+        let seq = match join {
+            Some(g) => self.fold_top(g),
+            None => {
+                if let Group::Typing(g) = group {
+                    self.typing = Some((g, seq));
+                }
+                seq
+            }
+        };
+        Ok(TextChange {
+            at,
+            removed: remove,
+            inserted: bytes.len() as u64,
+            version: self.version,
+            seq,
+            merged: join.is_some(),
+        })
+    }
+
+    /// Fold the top undo step (one text splice) into the one below it (also one text splice,
+    /// whose inserted text the top one touches); returns the surviving seq, 0 if the two cancel
+    /// out.
+    fn fold_top(&mut self, group: u64) -> u64 {
+        let (Some(n), Some(mut p)) = (self.pop_undo(), self.pop_undo()) else {
+            return self.top_seq();
+        };
+        let (Some(ns), Some(ps)) = (n.splices.first(), p.splices.first()) else {
+            self.push_undo(p);
+            self.push_undo(n);
+            return self.top_seq();
+        };
+        // In the state between the two: `ns` replaced [a, a + r), `ps` had inserted [pp, pp + pi).
+        let (a, r) = (ns.at, ns.removed_len());
+        let (pp, pi) = (ps.at, ps.inserted_len());
+        let start = a.min(pp);
+        let end_mid = (a + r).max(pp + pi);
+        let mut removed = cut(&ns.removed, 0, pp.saturating_sub(a));
+        removed.extend(ps.removed.iter().copied());
+        removed.extend(cut(&ns.removed, (pp + pi).saturating_sub(a), r));
+        let end_now = end_mid + ns.inserted_len() - r;
+        let inserted = self.pieces.slice(start, end_now);
+        p.splices = vec![Splice {
+            at: start,
+            removed: merged(removed),
+            inserted,
+        }];
+        p.reanchored.extend(n.reanchored);
+        p.committed_reanchored.extend(n.committed_reanchored);
+        // Undo re-inserts in list order: the later step's checkpoints first.
+        let mut xr = n.extras_removed;
+        xr.append(&mut p.extras_removed);
+        p.extras_removed = xr;
+        let mut cxr = n.committed_extras_removed;
+        cxr.append(&mut p.committed_extras_removed);
+        p.committed_extras_removed = cxr;
+        p.deltas.extend(n.deltas);
+        p.extras.extend(n.extras);
+        p.overlays.extend(n.overlays);
+        let no_effect = p
+            .splices
+            .iter()
+            .all(|s| s.removed.is_empty() && s.inserted.is_empty())
+            && p.reanchored.is_empty()
+            && p.committed_reanchored.is_empty()
+            && p.extras_removed.is_empty()
+            && p.committed_extras_removed.is_empty()
+            && p.deltas.is_empty()
+            && p.extras.is_empty()
+            && p.overlays.is_empty();
+        if no_effect {
+            // Typed and erased again: the step does nothing, drop it.
+            return 0;
+        }
+        let seq = p.seq;
+        self.push_undo(p);
+        self.typing = Some((group, seq));
+        seq
+    }
+
+    /// Whether the logical document differs from the file on disk (as of the last
+    /// [`Self::mark_saved`], or the opening).
+    pub fn is_dirty(&self) -> bool {
+        self.saved != Some(self.top_seq()) || self.baseline != self.saved_baseline
+    }
+
+    /// The file on disk now holds the logical document (after a successful save).
+    pub fn mark_saved(&mut self) {
+        self.saved = Some(self.top_seq());
+        self.saved_baseline = self.baseline;
+        self.typing = None;
+    }
+
+    /// Whether the Skeleton still describes the document, or from where it does not.
+    pub fn structure(&self) -> Structure {
+        match self.stale.last() {
+            Some(&from) if from != u64::MAX => Structure::Stale { from },
+            _ => Structure::Clean,
+        }
     }
 
     /// Add overlay containers to the latest transaction (promotion after the splice).
@@ -491,7 +742,7 @@ impl EditMap {
 
     /// Undo; returns the undone transaction (an `Undo` record goes to the sidecar).
     pub fn undo(&mut self) -> Option<&Txn> {
-        let t = self.undo.pop()?;
+        let t = self.pop_undo()?;
         let n = |v: usize, k: usize| v.saturating_sub(k);
         self.patch
             .overlays
@@ -537,7 +788,8 @@ impl EditMap {
         if self.apply_forward(&t).is_err() {
             return None;
         }
-        self.undo.push(t);
+        self.typing = None;
+        self.push_undo(t);
         self.undo.last()
     }
 
@@ -545,7 +797,8 @@ impl EditMap {
     pub fn replay(&mut self, txn: Txn) -> Result<(), String> {
         self.apply_forward(&txn)?;
         self.redo.clear();
-        self.undo.push(txn);
+        self.typing = None;
+        self.push_undo(txn);
         Ok(())
     }
 
@@ -591,6 +844,8 @@ impl EditMap {
         self.patch = patch;
         self.patch.resolve(&self.pieces);
         self.undo.clear();
+        self.stale.clear();
+        self.typing = None;
         self.redo.clear();
         self.baseline = usize::try_from(s.baseline).unwrap_or(0);
         self.version += 1;
@@ -957,7 +1212,12 @@ impl EditMap {
         self.pieces.set_base_len(new_base_len);
         self.baseline = spans.iter().filter(|s| !s.written).count();
         self.undo.clear();
+        self.stale.clear();
+        self.typing = None;
         self.redo.clear();
+        // The disk now holds everything but the leftover sections.
+        self.saved = Some(0);
+        self.saved_baseline = 0;
         self.patch.resolve(&self.pieces);
         self.version += 1;
     }

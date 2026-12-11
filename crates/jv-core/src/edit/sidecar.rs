@@ -6,7 +6,7 @@
 //! from byte 8192: `[u32 len][u8 kind][payload][u32 crc32(kind ‖ payload)]`.
 
 use super::inplace::{Block, Intent};
-use super::map::{EditMap, RowSplice, Snapshot, Splice, Txn};
+use super::map::{EditMap, Group, RowSplice, Snapshot, Splice, Txn};
 use super::patch::{ChildDelta, ContainerId, ExtraCheckpoint, OverlayContainer};
 use super::pieces::{Anchor, Buf, Piece};
 use super::shift::{ShiftPlan, Step};
@@ -22,7 +22,9 @@ pub const MAGIC: [u8; 8] = *b"JVEDIT\0\x1A";
 /// index, which would not survive the reindex after an in-place write. 3: may contain `K_BATCH`
 /// records. A sidecar is written as version 2 until its first batch, so a journal without
 /// batches stays readable by older builds; both versions are read.
-pub const VERSION: u16 = 3;
+pub const VERSION: u16 = 4;
+/// The first version with batches.
+const VERSION_BATCH: u16 = 3;
 const VERSION_PLAIN: u16 = 2;
 pub(crate) const SLOT: usize = 4096;
 /// Bytes a sidecar needs before even one header slot can be read: a shorter one was cut short.
@@ -42,6 +44,8 @@ const K_REDO: u8 = 4;
 const K_SNAPSHOT: u8 = 5;
 /// A transaction of several splices (a batch; version 3).
 const K_BATCH: u8 = 6;
+/// A text edit, replayed through `EditMap::splice_text` (version 4).
+const K_TEXT: u8 = 7;
 const K_INTENT: u8 = 10;
 const K_SHIFT: u8 = 20;
 const K_STEP: u8 = 21;
@@ -750,6 +754,15 @@ pub enum Record {
         bytes: Vec<u8>,
     },
     Txn(Box<Txn>),
+    /// A text edit: `bytes` were appended to the add buffer at `off` and replaced logical
+    /// `[at, at + remove)`.
+    Text {
+        off: u64,
+        at: u64,
+        remove: u64,
+        bytes: Vec<u8>,
+        group: Group,
+    },
     Undo(u64),
     Redo(u64),
     /// Pending state that remained after a commit (E2).
@@ -782,6 +795,16 @@ fn encode_record(kind: u8, payload: &[u8]) -> Vec<u8> {
     out
 }
 
+impl Record {
+    /// The add-buffer bytes the record appends (`K_ADD`, `K_TEXT`).
+    pub fn add_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Add { bytes, .. } | Self::Text { bytes, .. } => Some(bytes),
+            _ => None,
+        }
+    }
+}
+
 fn decode_record(kind: u8, p: &[u8]) -> Option<Record> {
     let mut r = R { b: p, i: 0 };
     let rec = match kind {
@@ -791,6 +814,17 @@ fn decode_record(kind: u8, p: &[u8]) -> Option<Record> {
         },
         K_TXN => Record::Txn(Box::new(r.txn(false)?)),
         K_BATCH => Record::Txn(Box::new(r.txn(true)?)),
+        K_TEXT => Record::Text {
+            off: r.u64()?,
+            at: r.u64()?,
+            remove: r.u64()?,
+            group: match r.u8()? {
+                0 => Group::New,
+                1 => Group::Typing(r.u64()?),
+                _ => return None,
+            },
+            bytes: r.bytes()?,
+        },
         K_UNDO => Record::Undo(r.u64()?),
         K_REDO => Record::Redo(r.u64()?),
         K_SNAPSHOT => Record::Snapshot(Box::new(r.snapshot()?)),
@@ -888,7 +922,7 @@ pub fn read(path: &Path) -> io::Result<Option<Loaded>> {
 pub fn has_history(records: &[Record]) -> bool {
     records
         .iter()
-        .any(|r| matches!(r, Record::Txn(_) | Record::Snapshot(_)))
+        .any(|r| matches!(r, Record::Txn(_) | Record::Text { .. } | Record::Snapshot(_)))
 }
 
 /// Number of whole records in `file` between the header slots and `end`.
@@ -926,6 +960,24 @@ pub fn replay(map: &mut EditMap, records: &[Record]) -> (usize, Option<String>) 
                 }
             }
             Record::Txn(t) => map.replay((**t).clone()),
+            Record::Text {
+                off,
+                at,
+                remove,
+                bytes,
+                group,
+            } => {
+                if *off == map.add.len() as u64 {
+                    map.splice_text(*at, *remove, bytes, *group)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                } else {
+                    Err(format!(
+                        "add buffer offset mismatch ({off} ≠ {})",
+                        map.add.len()
+                    ))
+                }
+            }
             Record::Undo(seq) => match map.applied().last() {
                 Some(t) if t.seq == *seq => {
                     map.undo();
@@ -1074,10 +1126,11 @@ impl SidecarWriter {
         Ok(Header::best(&slots))
     }
 
-    /// Version 3 in the header before the first `K_BATCH` record (new slot, flushed): an older
-    /// build then refuses the journal instead of cutting it at the unknown record.
-    fn allow_batches(&mut self) -> io::Result<()> {
-        if self.version >= VERSION {
+    /// Raise the header version before the first record that needs it (`K_BATCH`: 3, `K_TEXT`:
+    /// 4; new slot, flushed): an older build then refuses the journal instead of cutting it at the
+    /// unknown record.
+    fn require(&mut self, version: u16) -> io::Result<()> {
+        if self.version >= version {
             return Ok(());
         }
         let end = self.file.stream_position()?;
@@ -1090,7 +1143,7 @@ impl SidecarWriter {
             ));
         };
         h.seq += 1;
-        self.version = VERSION;
+        self.version = version;
         self.update_header(&h)
     }
 
@@ -1109,7 +1162,7 @@ impl SidecarWriter {
     /// cache); [`Self::sync`] (Ctrl+S) protects against power loss.
     pub fn log_txn(&mut self, add: &[u8], t: &Txn) -> io::Result<()> {
         if t.is_batch() {
-            self.allow_batches()?;
+            self.require(VERSION_BATCH)?;
         }
         let from = usize::try_from(self.add_logged).unwrap_or(usize::MAX);
         if let Some(new) = add.get(from..) {
@@ -1129,6 +1182,48 @@ impl SidecarWriter {
             w.txn(t);
             self.put(K_TXN, &w.0)?;
         }
+        self.mark()
+    }
+
+    /// A text edit just made with [`EditMap::splice_text`]: its `inserted` bytes are the end of
+    /// `add`. Earlier unjournaled add bytes go first (`K_ADD`), then a `K_TEXT` record that
+    /// carries the new bytes itself.
+    pub fn log_text(
+        &mut self,
+        add: &[u8],
+        at: u64,
+        remove: u64,
+        inserted: u64,
+        group: Group,
+    ) -> io::Result<()> {
+        self.require(VERSION)?;
+        let split = (add.len() as u64).saturating_sub(inserted);
+        let from = usize::try_from(self.add_logged).unwrap_or(usize::MAX);
+        let split_ix = usize::try_from(split).unwrap_or(usize::MAX);
+        if let Some(new) = add.get(from..split_ix) {
+            for chunk in new.chunks(ADD_CHUNK) {
+                let mut w = W(Vec::with_capacity(chunk.len() + 16));
+                w.u64(self.add_logged);
+                w.bytes(chunk);
+                self.put(K_ADD, &w.0)?;
+                self.add_logged += chunk.len() as u64;
+            }
+        }
+        let bytes = add.get(split_ix..).unwrap_or(&[]);
+        let mut w = W(Vec::with_capacity(bytes.len() + 48));
+        w.u64(self.add_logged);
+        w.u64(at);
+        w.u64(remove);
+        match group {
+            Group::New => w.u8(0),
+            Group::Typing(g) => {
+                w.u8(1);
+                w.u64(g);
+            }
+        }
+        w.bytes(bytes);
+        self.put(K_TEXT, &w.0)?;
+        self.add_logged += bytes.len() as u64;
         self.mark()
     }
 

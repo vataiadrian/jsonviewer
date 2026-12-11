@@ -355,7 +355,7 @@ pub fn pending_at(side: &Path) -> Option<Resume> {
     };
     let mut add = Vec::new();
     for r in l.records.get(..at).unwrap_or(&[]) {
-        if let Record::Add { bytes, .. } = r {
+        if let Some(bytes) = r.add_bytes() {
             add.extend_from_slice(bytes);
         }
     }

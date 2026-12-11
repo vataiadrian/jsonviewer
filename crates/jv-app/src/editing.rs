@@ -12,7 +12,7 @@ use jv_core::IndexConfig;
 use jv_core::edit::EditedSource;
 use jv_core::edit::guard::{BaseGuard, GuardError};
 use jv_core::edit::inplace::{self, Class, Lock};
-use jv_core::edit::map::RowSplice;
+use jv_core::edit::map::{Group, RowSplice, TextChange};
 use jv_core::edit::ops::{BatchOutcome, Op, Outcome, Planned};
 use jv_core::edit::sidecar::{self, Fingerprint, Header, SessionLock, SidecarWriter};
 use jv_core::index::Skeleton;
@@ -489,6 +489,38 @@ impl OpenDoc {
         self.after_edit(std::slice::from_ref(&out.rows));
         self.view.selected = Some(out.select.clone());
         Ok(out)
+    }
+
+    /// Executes and journals one text edit (raw text view): logical `[at, at + remove)` becomes
+    /// `bytes`; a run of typing with the same `Group::Typing` id is one undo step.
+    pub fn commit_text(
+        &mut self,
+        at: u64,
+        remove: u64,
+        bytes: &[u8],
+        group: Group,
+    ) -> Result<TextChange, String> {
+        if let Some(b) = self.edit_blocker() {
+            return Err(b.into());
+        }
+        self.open_session()?;
+        let ch = self
+            .src
+            .splice_text(at, remove, bytes, group)
+            .map_err(|e| e.to_string())?;
+        if let Some(w) = self.edit.writer.as_mut()
+            && let Err(e) = w.log_text(&self.src.map.add, at, remove, ch.inserted, group)
+        {
+            // The step stays (it is on screen); only crash recovery lost it.
+            self.after_edit(&[]);
+            return Err(format!("the sidecar cannot be written: {e}"));
+        }
+        if self.src.map.pending() == 0 {
+            // Typed and erased again: nothing left to keep.
+            self.close_session();
+        }
+        self.after_edit(&[]);
+        Ok(ch)
     }
 
     /// Executes and journals several edits as one transaction (one Ctrl+Z), e.g. the leaf edits of

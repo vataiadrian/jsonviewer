@@ -496,6 +496,17 @@ impl EditedSource {
         self.base = base;
     }
 
+    /// Text edit of the logical document ([`EditMap::splice_text`]).
+    pub fn splice_text(
+        &mut self,
+        at: u64,
+        remove: u64,
+        bytes: &[u8],
+        group: super::map::Group,
+    ) -> Result<super::map::TextChange, super::map::EditError> {
+        self.map.splice_text(at, remove, bytes, group)
+    }
+
     pub fn index<'a>(&'a self, skel: &'a Skeleton) -> IndexView<'a> {
         IndexView::new(skel, &self.map)
     }
