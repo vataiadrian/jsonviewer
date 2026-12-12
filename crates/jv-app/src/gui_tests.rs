@@ -2948,3 +2948,254 @@ fn crash_recovery_after_undo_and_redo_past_a_save() {
         crash_after(&format!("crash-past-save-{i}.json"), steps);
     }
 }
+
+// ---- QA (crash-restart) ----
+
+fn qa_doc_text(a: &App) -> String {
+    let d = a.doc.as_ref().unwrap();
+    String::from_utf8_lossy(&d.src.read_range(0, d.src.len())).into_owned()
+}
+
+/// Like `crash_after`, plus invariants: before the crash a sidecar exists iff the document
+/// differs from the file; after the reopen the document is restored, undoing everything gives
+/// the file and redoing everything gives the restored document again.
+fn qa_crash_after(name: &str, steps: &[&str]) -> Result<(), String> {
+    let body = std::env::var("QA_BODY").unwrap_or_else(|_| "[1]\n".into());
+    let f = fixture(name, &body);
+    let _ = std::fs::remove_file(sidecar_of(&f));
+    let mut h = harness(Some(f.clone()));
+    settle(&mut h, "index finished", indexed);
+    h.state_mut().text_view = true;
+    h.state_mut().formatted = Some(false);
+    h.run_steps(3);
+    for &s in steps {
+        match s {
+            "^S" => {
+                if !crate::editing::is_dirty(h.state().doc.as_ref().unwrap()) {
+                    continue;
+                }
+                let before = std::fs::read(&f).unwrap();
+                h.key_press_modifiers(Modifiers::COMMAND, Key::S);
+                settle(&mut h, "save started", |a| {
+                    a.save.is_some() || std::fs::read(&f).is_ok_and(|b| b != before)
+                });
+                settle(&mut h, "saved", |a| saved(a) && indexed(a));
+                h.state_mut().text_view = true;
+                h.state_mut().formatted = Some(false);
+                h.run_steps(3);
+            }
+            "^Z" => h.key_press_modifiers(Modifiers::COMMAND, Key::Z),
+            "^Y" => h.key_press_modifiers(Modifiers::COMMAND, Key::Y),
+            "<" => h.key_press(Key::Backspace),
+            "Home" => h.key_press(Key::Home),
+            "End" => h.key_press(Key::End),
+            "Left" => h.key_press(Key::ArrowLeft),
+            t => h.event(egui::Event::Text(t.into())),
+        }
+        h.run_steps(3);
+    }
+    let want = qa_doc_text(h.state());
+    let file = String::from_utf8_lossy(&std::fs::read(&f).unwrap()).into_owned();
+    let dirty = crate::editing::is_dirty(h.state().doc.as_ref().unwrap());
+    let side = sidecar_of(&f).exists();
+    if dirty != (want != file) {
+        return Err(format!(
+            "{steps:?}: is_dirty {dirty} but doc {want:?} file {file:?}"
+        ));
+    }
+    if dirty && !side {
+        return Err(format!(
+            "{steps:?}: dirty ({want:?} vs file {file:?}) but no sidecar"
+        ));
+    }
+    if !dirty && side {
+        eprintln!("QA NOTE {steps:?}: clean but a sidecar is left");
+    }
+    drop(h);
+    let mut h = harness(Some(f.clone()));
+    settle(&mut h, "reopened", indexed);
+    let got = qa_doc_text(h.state());
+    if got != want {
+        return Err(format!(
+            "{steps:?}: restored {got:?} want {want:?} (file {file:?}) error {:?} conflict {:?}",
+            h.state().error,
+            h.state()
+                .doc
+                .as_ref()
+                .unwrap()
+                .edit
+                .conflict
+                .as_ref()
+                .map(|c| c.reason.clone())
+        ));
+    }
+    let rd = crate::editing::is_dirty(h.state().doc.as_ref().unwrap());
+    if rd != (got != file) {
+        return Err(format!(
+            "{steps:?}: after reopen is_dirty {rd}, doc {got:?} file {file:?}"
+        ));
+    }
+    // Undo everything: back to the file, no sidecar.
+    let mut k = 0;
+    while k < 100 && h.state_mut().doc.as_mut().unwrap().undo_edit().is_some() {
+        k += 1;
+    }
+    h.run_steps(3);
+    let u = qa_doc_text(h.state());
+    if u != file {
+        return Err(format!(
+            "{steps:?}: after reopen, undo all ({k}) gives {u:?}, file {file:?}"
+        ));
+    }
+    if sidecar_of(&f).exists() {
+        return Err(format!(
+            "{steps:?}: after reopen + undo all, the sidecar is left"
+        ));
+    }
+    for _ in 0..k {
+        h.state_mut().doc.as_mut().unwrap().redo_edit();
+    }
+    h.run_steps(3);
+    let r = qa_doc_text(h.state());
+    if r != want {
+        return Err(format!(
+            "{steps:?}: after reopen, undo all + redo {k} gives {r:?}, want {want:?}"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn qa_crash_restart_random_sequences() {
+    let n: u64 = std::env::var("QA_N")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(40);
+    let seed0: u64 = std::env::var("QA_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+    let alphabet = [
+        "x", "y", "<", "Home", "End", "Left", "^Z", "^Z", "^Y", "^Y", "^S", " ",
+    ];
+    let mut fails = Vec::new();
+    for case in 0..n {
+        let mut s = (seed0 + case)
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let mut next = || {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (s >> 33) as usize
+        };
+        let len = 4 + next() % 14;
+        let steps: Vec<&str> = (0..len)
+            .map(|_| alphabet[next() % alphabet.len()])
+            .collect();
+        if let Err(e) = qa_crash_after(&format!("qa-fuzz-{seed0}-{case}.json"), &steps) {
+            eprintln!("QA FAIL case {case}: {e}");
+            fails.push(e);
+        }
+    }
+    assert!(
+        fails.is_empty(),
+        "{} of {n} failed:\n{}",
+        fails.len(),
+        fails.join("\n")
+    );
+}
+
+#[test]
+fn qa_crash_restart_specific() {
+    let cases: &[&[&str]] = &[
+        &["x", "^S", "^Z", "a", "<"],
+        &["x", "^S", "<", "^Z", "^Z", "a", "<"],
+        &["x", "^S", "y", "^Z"],
+        &["y", "^Z", "a", "Home", "b", "^Z"],
+        &["x", "^S", "y", "Left", "z", "^Z"],
+        &[
+            "^S", "y", "^Z", " ", " ", "y", "<", "x", "Home", "^Z", "x", " ", "^Y", "Left", "^Y",
+        ],
+        &[
+            "x", "^Y", "^S", "End", "^Z", "^S", " ", "x", "End", "y", "<", "<", "y", "^Z",
+        ],
+    ];
+    let mut fails = Vec::new();
+    for (i, c) in cases.iter().enumerate() {
+        if let Err(e) = qa_crash_after(&format!("qa-spec-{i}.json"), c) {
+            eprintln!("QA FAIL {i}: {e}");
+            fails.push(e);
+        }
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+/// Cost: a 4 MB file replaced by "[]", saved, then Ctrl+Z / Ctrl+Y past the save: every undo
+/// reloads the stash into the add buffer (it grows) and the restart rewrites ALL of it.
+#[test]
+fn qa_restart_cost_past_a_save() {
+    let mut body = String::from("[");
+    while body.len() < 4 << 20 {
+        body.push_str("1234567,");
+    }
+    body.push_str("0]");
+    let f = fixture("qa-cost-save.json", &body);
+    let mut h = harness(Some(f.clone()));
+    settle(&mut h, "index finished", indexed);
+    h.state_mut().text_view = true;
+    h.state_mut().formatted = Some(false);
+    h.run_steps(3);
+    let n = h.state().doc.as_ref().unwrap().src.len();
+    h.state_mut()
+        .doc
+        .as_mut()
+        .unwrap()
+        .commit_text(0, n, b"[]", jv_core::edit::map::Group::New)
+        .unwrap();
+    h.run_steps(3);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    settle(&mut h, "save started", |a| {
+        a.save.is_some() || std::fs::read(&f).is_ok_and(|b| b.len() < 10)
+    });
+    settle(&mut h, "saved", |a| saved(a) && indexed(a));
+    let side = sidecar_of(&f);
+    let mut total = 0u64;
+    let t = Instant::now();
+    for i in 0..12 {
+        let t1 = Instant::now();
+        {
+            let d = h.state_mut().doc.as_mut().unwrap();
+            if i % 2 == 0 {
+                d.undo_edit().unwrap();
+            } else {
+                d.redo_edit().unwrap();
+            }
+        }
+        let dt = t1.elapsed();
+        h.run_steps(2);
+        let len = std::fs::metadata(&side).map(|m| m.len()).unwrap_or(0);
+        total += len;
+        let d = h.state().doc.as_ref().unwrap();
+        eprintln!(
+            "QA {} {i}: {dt:?} sidecar {len} add {}",
+            if i % 2 == 0 { "undo" } else { "redo" },
+            d.src.map.add.len()
+        );
+    }
+    eprintln!(
+        "QA total {:?}, ~{} MB of sidecar written",
+        t.elapsed(),
+        total >> 20
+    );
+    // And the last state (undone past the save) recovers after a crash.
+    h.state_mut().doc.as_mut().unwrap().undo_edit().unwrap();
+    let want = qa_doc_text(h.state());
+    drop(h);
+    let mut h = harness(Some(f.clone()));
+    settle(&mut h, "reopened", indexed);
+    assert!(
+        qa_doc_text(h.state()) == want,
+        "big undo past a save not restored"
+    );
+}

@@ -722,6 +722,12 @@ impl EditMap {
         seq <= self.rebased_upto
     }
 
+    /// The next step gets sequence number `n` at least (a journal started after earlier steps,
+    /// replayed: its text edits are numbered as they were).
+    pub fn start_seq_at(&mut self, n: u64) {
+        self.next_seq = self.next_seq.max(n);
+    }
+
     /// The latest sequence number handed out (0: none yet).
     pub fn last_seq(&self) -> u64 {
         self.next_seq.saturating_sub(1)

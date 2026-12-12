@@ -22,7 +22,11 @@ pub const MAGIC: [u8; 8] = *b"JVEDIT\0\x1A";
 /// index, which would not survive the reindex after an in-place write. 3: may contain `K_BATCH`
 /// records. A sidecar is written as version 2 until its first batch, so a journal without
 /// batches stays readable by older builds; both versions are read.
-pub const VERSION: u16 = 5;
+pub const VERSION: u16 = 6;
+/// The first version with `K_SEQ`.
+const VERSION_SEQ: u16 = 6;
+/// The first version with split text edits and spilled bytes.
+const VERSION_SPILL: u16 = 5;
 /// The first version with text edits (`K_TEXT`).
 const VERSION_TEXT: u16 = 4;
 /// The first version with batches.
@@ -54,6 +58,10 @@ const K_TEXT_PART: u8 = 8;
 /// A text edit whose bytes are in the spill file (version 5): path, span and CRC.
 const K_SPILL: u8 = 9;
 const K_INTENT: u8 = 10;
+/// The sequence number the journal's first step gets (version 6): one started after earlier
+/// steps (after a save, or after everything was undone) numbers its text edits as the
+/// document did, so its undo and redo records refer to them.
+const K_SEQ: u8 = 11;
 const K_SHIFT: u8 = 20;
 const K_STEP: u8 = 21;
 const K_REPLACE: u8 = 22;
@@ -917,6 +925,9 @@ pub enum Record {
     },
     Undo(u64),
     Redo(u64),
+    /// The next step's sequence number (the first record of a journal started after earlier
+    /// steps).
+    Seq(u64),
     /// Pending state that remained after a commit (E2).
     Snapshot(Box<Snapshot>),
     /// Intent of an in-place write, with the pre-images (E2). Only remains here after an
@@ -993,6 +1004,7 @@ fn decode_record(kind: u8, p: &[u8]) -> Option<Record> {
         },
         K_UNDO => Record::Undo(r.u64()?),
         K_REDO => Record::Redo(r.u64()?),
+        K_SEQ => Record::Seq(r.u64()?),
         K_SNAPSHOT => Record::Snapshot(Box::new(r.snapshot()?)),
         K_INTENT => Record::Intent(Box::new(r.intent()?)),
         K_SHIFT => Record::Shift(Box::new(r.shift()?)),
@@ -1206,6 +1218,10 @@ pub fn replay(map: &mut EditMap, records: &[Record]) -> (usize, Option<String>) 
                 Some(t) if t.seq == *seq => Ok(()),
                 _ => Err(format!("the redo ({seq}) does not match")),
             },
+            Record::Seq(n) => {
+                map.start_seq_at(*n);
+                Ok(())
+            }
             Record::Snapshot(s) => map.load_snapshot(s),
             Record::Intent(_) => {
                 Err("interrupted in-place write — it must be recovered first".into())
@@ -1465,7 +1481,7 @@ impl SidecarWriter {
         group: Group,
     ) -> io::Result<()> {
         let big = inserted > ADD_CHUNK as u64;
-        self.require(if big { VERSION } else { VERSION_TEXT })?;
+        self.require(if big { VERSION_SPILL } else { VERSION_TEXT })?;
         let split = (add.len() as u64).saturating_sub(inserted);
         let from = usize::try_from(self.add_logged).unwrap_or(usize::MAX);
         let split_ix = usize::try_from(split).unwrap_or(usize::MAX);
@@ -1516,7 +1532,7 @@ impl SidecarWriter {
         remove: u64,
         span: &super::map::SpillSpan,
     ) -> io::Result<()> {
-        self.require(VERSION)?;
+        self.require(VERSION_SPILL)?;
         let p = path
             .to_str()
             .ok_or_else(|| io::Error::other("the spill path is not valid UTF-8"))?;
@@ -1533,6 +1549,17 @@ impl SidecarWriter {
 
     pub fn log_undo(&mut self, seq: u64) -> io::Result<()> {
         self.put(K_UNDO, &seq.to_le_bytes())?;
+        self.mark()
+    }
+
+    /// The next step's sequence number, first thing in a journal started after earlier steps
+    /// (nothing is written for 1, which a replay starts at anyway).
+    pub fn log_seq(&mut self, next: u64) -> io::Result<()> {
+        if next <= 1 {
+            return Ok(());
+        }
+        self.require(VERSION_SEQ)?;
+        self.put(K_SEQ, &next.to_le_bytes())?;
         self.mark()
     }
 
