@@ -149,6 +149,10 @@ cargo build --release -p jv-app      # → target/release/jsonviewer(.exe)
 cargo test --workspace --release
 ```
 
+For day-to-day work, `cargo test --workspace` (dev profile) is the quicker loop. With
+[cargo-nextest](https://nexte.st) installed, `cargo nextest run --workspace` runs every test in
+its own process across all test binaries at once, about a third faster here (no doctests to miss).
+
 Rust 1.95+ (edition 2024). The workspace has two crates: `jv-core` (scanner, parallel indexer,
 lazy window parser, navigation, search, editing engine) and `jv-app` (egui UI).
 

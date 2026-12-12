@@ -1,6 +1,9 @@
 # Single-file, install-free Windows build: the C runtime (VCRUNTIME140 / UCRT) is linked
 # statically, so jsonviewer.exe does not need the Visual C++ Redistributable.
+#
+# rust-lld (ships with rustup) links several times faster than MSVC link.exe.
 [target.x86_64-pc-windows-msvc]
+linker = "rust-lld"
 rustflags = ["-C", "target-feature=+crt-static"]
 
 [target.aarch64-pc-windows-msvc]

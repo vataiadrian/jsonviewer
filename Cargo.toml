@@ -13,6 +13,17 @@ expect_used = "deny"
 panic = "warn"
 indexing_slicing = "warn"
 
+[profile.dev]
+# Line tables keep panic/backtrace locations; full variable info is rarely used and
+# roughly doubles the target dir and link time.
+debug = "line-tables-only"
+
+# Dependencies: no debug info, light optimisation. Costs ~10 s on a clean build, but
+# the test suite (rayon, memchr, aho-corasick, proptest in hot loops) runs ~45% faster.
+[profile.dev.package."*"]
+debug = false
+opt-level = 1
+
 [profile.release]
 lto = "fat"
 codegen-units = 1
