@@ -58,6 +58,12 @@ pub struct RawState {
     pub(crate) hit_marks: crate::search_marks::HitMarks,
     /// Minimap of the rows, like the formatted view's.
     pub(crate) minimap: crate::minimap::Minimap,
+    /// The node selected elsewhere (tree, formatted view, jq) that the caret was put on.
+    synced: Option<Vec<u64>>,
+    /// A search hit to select: (offset, length).
+    pub(crate) hit: Option<(u64, u64)>,
+    /// The caret position whose node was last made the selected one (for the other views).
+    published: Option<u64>,
 }
 
 impl RawState {
@@ -654,6 +660,7 @@ impl OpenDoc {
         // Scrolling: wheel, scrollbar.
         let total = self.raw.rows.as_ref().map_or(1, |r| r.1.total());
         let max_top = total.saturating_sub(full_rows);
+        let synced = self.raw_sync_selection(full_rows, max_top);
         let (mm_top, mm) = if mm_w > 0.0 {
             let (t, r) = self
                 .raw
@@ -796,7 +803,7 @@ impl OpenDoc {
         } else {
             Vec::new()
         };
-        let mut moved = followed;
+        let mut moved = followed || synced;
         let n_inputs = inputs.len();
         let mut edit_us = 0u128;
         for input in inputs {
@@ -950,6 +957,7 @@ impl OpenDoc {
             );
         }
         self.raw_hit_ticks(ui, sb_rect, total, hits);
+        self.raw_publish_caret();
         resp.context_menu(|ui| {
             let label = if self.raw.minimap.off {
                 "Show minimap"
@@ -979,6 +987,57 @@ impl OpenDoc {
                 .map_or_else(String::new, |l| format!("Ln {}", l + 1)),
         });
         actions
+    }
+
+    /// A search hit, or a node selected in another view: the caret goes there, centered when
+    /// off screen. `true` if it moved.
+    fn raw_sync_selection(&mut self, full_rows: u64, max_top: u64) -> bool {
+        let len = self.src.len();
+        if let Some((off, n)) = self.raw.hit.take() {
+            let off = off.min(len);
+            self.raw.anchor = Some(off);
+            self.raw.caret = (off + n).min(len);
+        } else if self.view.selected != self.raw.synced {
+            self.raw.synced = self.view.selected.clone();
+            let Some(start) = self
+                .raw
+                .synced
+                .as_ref()
+                .and_then(|p| self.doc().resolve(p))
+                .and_then(|v| v.last().map(|c| c.start))
+            else {
+                return false;
+            };
+            self.raw.caret = start.min(len);
+            self.raw.anchor = None;
+        } else {
+            return false;
+        }
+        self.raw.synced = self.view.selected.clone();
+        self.raw.published = Some(self.raw.caret);
+        self.raw.goal = None;
+        if let Some(r) = self.raw_row_of(self.raw.caret)
+            && (r < self.raw.top || r >= self.raw.top + full_rows)
+        {
+            self.raw.top = r.saturating_sub(full_rows / 2).min(max_top);
+            self.raw.frac = 0.0;
+        }
+        true
+    }
+
+    /// The caret moved here: its node becomes the selected one, so the tree and the formatted
+    /// view open at it.
+    fn raw_publish_caret(&mut self) {
+        let caret = self.raw.caret;
+        if self.raw.published == Some(caret) {
+            return;
+        }
+        self.raw.published = Some(caret);
+        let path: Vec<u64> = self.doc().locate(caret).iter().map(|c| c.ordinal).collect();
+        if !path.is_empty() {
+            self.view.selected = Some(path);
+            self.raw.synced = self.view.selected.clone();
+        }
     }
 
     /// Keeps the caret on screen.

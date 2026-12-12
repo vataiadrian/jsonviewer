@@ -934,6 +934,7 @@ impl App {
             self.search.context = Some(d.context_at(off, len, 40));
             // The text view selects the matched text (an editor's find), not just the line.
             d.text.hit = Some((off, len));
+            d.raw.hit = Some((off, len));
         }
     }
 

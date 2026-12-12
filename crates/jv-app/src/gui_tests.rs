@@ -2691,3 +2691,65 @@ fn the_editable_view_has_a_minimap() {
     h.run_steps(3);
     assert!(h.state().doc.as_ref().unwrap().text.minimap.off);
 }
+
+/// The editable view follows the selection like the formatted view: the tree's selected node
+/// puts the caret on it, a search hit selects its bytes, and the caret's node is what the tree
+/// opens at when switching back.
+#[test]
+fn the_editable_view_follows_the_selection() {
+    let body = "{@  \"a\": 1,@  \"b\": {@    \"c\": \"needle\"@  },@  \"d\": [true, false]@}@"
+        .replace('@', "\n");
+    let f = fixture("rawsync.json", &body);
+    let mut h = harness(Some(f));
+    settle(&mut h, "index finished", indexed);
+    let start_of = |needle: &str| body.find(needle).unwrap() as u64;
+    // Tree: select "d", switch to the editable view.
+    h.state_mut().text_view = false;
+    h.run_steps(2);
+    h.state_mut().doc.as_mut().unwrap().view.selected = Some(vec![0, 2]);
+    h.run_steps(2);
+    h.state_mut().text_view = true;
+    h.state_mut().formatted = Some(false);
+    h.run_steps(3);
+    let raw = |a: &App| {
+        (
+            a.doc.as_ref().unwrap().raw.caret,
+            a.doc.as_ref().unwrap().raw.anchor,
+        )
+    };
+    assert_eq!(
+        raw(h.state()),
+        (start_of("\"d\""), None),
+        "caret on the tree's node"
+    );
+
+    // Search: the hit's bytes are selected.
+    h.key_press_modifiers(Modifiers::COMMAND, Key::F);
+    h.run_steps(3);
+    h.get_by_role(egui::accesskit::Role::TextInput)
+        .type_text("needle");
+    h.run_steps(2);
+    h.key_press(Key::Enter);
+    let hit = start_of("needle");
+    settle(&mut h, "hit selected", |a| raw(a) == (hit + 6, Some(hit)));
+    assert_eq!(
+        h.state().doc.as_ref().unwrap().view.selected,
+        Some(vec![0, 1, 0])
+    );
+    h.key_press(Key::Escape);
+    h.run_steps(2);
+
+    // The caret moves to "a" (as a click or the keys would): the tree opens there.
+    h.state_mut().doc.as_mut().unwrap().raw.caret = start_of("\"a\"") + 2;
+    h.state_mut().doc.as_mut().unwrap().raw.anchor = None;
+    h.run_steps(2);
+    assert_eq!(h.state().doc.as_ref().unwrap().view.selected, Some(vec![0, 0]));
+    h.state_mut().formatted = Some(true);
+    h.run_steps(3);
+    assert_eq!(
+        h.state().doc.as_ref().unwrap().text.cursor.line,
+        1,
+        "formatted view on \"a\""
+    );
+    assert!(!h.state().doc.as_ref().unwrap().src.map.is_dirty());
+}
