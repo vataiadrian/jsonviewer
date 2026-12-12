@@ -413,3 +413,332 @@ fn text_edited_back_by_hand_is_unchanged() {
     h.state_mut().doc.as_mut().unwrap().drop_clean_session();
     assert!(!side.exists(), "nothing to restore: the sidecar goes");
 }
+
+// Retest of the selection sync: hits from another view, undo, typing, NDJSON, view toggles.
+mod qa_sync {
+    use super::*;
+    use egui_kittest::kittest::Queryable;
+
+    fn settle(h: &mut Harness<'_, App>, what: &str, done: impl Fn(&App) -> bool) {
+        let t = Instant::now();
+        while !done(h.state()) {
+            assert!(t.elapsed() < Duration::from_secs(20), "timed out: {what}");
+            h.step();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        h.run_steps(3);
+    }
+
+    fn body() -> String {
+        "{@  \"a\": 1,@  \"b\": {@    \"c\": \"needle\"@  },@  \"d\": [true, false]@}@"
+            .replace('@', "\n")
+    }
+
+    fn search(h: &mut Harness<'_, App>, q: &str) {
+        h.key_press_modifiers(Modifiers::COMMAND, Key::F);
+        h.run_steps(3);
+        h.get_by_role(egui::accesskit::Role::TextInput).type_text(q);
+        h.run_steps(2);
+        h.key_press(Key::Enter);
+        settle(h, "hit", |a| a.search.current.is_some());
+        h.key_press(Key::Escape);
+        h.run_steps(2);
+    }
+
+    /// A search made in the formatted view leaves `raw.hit` pending; moving on in the
+    /// formatted view, then opening the editable view, should put the caret on the selected node.
+    #[test]
+    fn qa_stale_hit_from_formatted_view_overrides_later_selection() {
+        let b = body();
+        let f = fixture("qa_stale1.json", b.as_bytes());
+        let mut h = harness(f);
+        h.state_mut().formatted = Some(true);
+        h.run_steps(3);
+        search(&mut h, "needle");
+        // The user moves on in the formatted view to "d".
+        h.state_mut().doc.as_mut().unwrap().view.selected = Some(vec![0, 2]);
+        h.run_steps(3);
+        h.state_mut().formatted = Some(false);
+        h.run_steps(3);
+        let d = h.state().doc.as_ref().unwrap();
+        assert_eq!(
+            d.raw.caret,
+            b.find("\"d\"").unwrap() as u64,
+            "caret on the selected node"
+        );
+    }
+
+    /// Same, with real Down presses in the formatted view.
+    #[test]
+    fn qa_stale_hit_from_formatted_view_keys() {
+        let b = body();
+        let f = fixture("qa_stale2.json", b.as_bytes());
+        let mut h = harness(f);
+        h.state_mut().formatted = Some(true);
+        h.run_steps(3);
+        search(&mut h, "needle");
+        for _ in 0..3 {
+            h.key_press(Key::ArrowDown);
+            h.run_steps(2);
+        }
+        let sel = h.state().doc.as_ref().unwrap().view.selected.clone();
+        h.state_mut().formatted = Some(false);
+        h.run_steps(3);
+        let d = h.state().doc.as_ref().unwrap();
+        let start = sel
+            .as_ref()
+            .and_then(|p| d.doc().resolve(p))
+            .and_then(|v| v.last().map(|c| c.start));
+        assert_eq!(
+            Some(d.raw.caret),
+            start,
+            "caret on the formatted view's node"
+        );
+        assert_eq!(d.raw.anchor, None);
+    }
+
+    /// A pending hit survives an undo made in the formatted view: its offsets are stale.
+    #[test]
+    fn qa_pending_hit_stale_after_undo() {
+        let b = body();
+        let f = fixture("qa_stale3.json", b.as_bytes());
+        let mut h = harness(f);
+        select(&mut h, None, 0);
+        h.run_steps(2);
+        typed(&mut h, " ");
+        typed(&mut h, "    ");
+        let ins = bytes(&h).len() - b.len();
+        assert!(ins > 0);
+        h.state_mut().formatted = Some(true);
+        h.run_steps(3);
+        search(&mut h, "needle");
+        h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+        h.run_steps(3);
+        assert_eq!(bytes(&h), b.as_bytes(), "undone");
+        h.state_mut().formatted = Some(false);
+        h.run_steps(3);
+        let d = h.state().doc.as_ref().unwrap();
+        let s = d.raw.selection();
+        let text = s.map(|(a, z)| String::from_utf8_lossy(&d.src.read_range(a, z)).into_owned());
+        assert!(
+            text.is_none() || text.as_deref() == Some("needle"),
+            "selected bytes: {text:?}"
+        );
+    }
+
+    /// Undo in the editable view selects what came back; the sync must not undo that.
+    #[test]
+    fn qa_undo_reselects_replaced_text() {
+        let b = body();
+        let f = fixture("qa_undo.json", b.as_bytes());
+        let mut h = harness(f);
+        let a = b.find("needle").unwrap() as u64;
+        select(&mut h, Some(a), a + 6);
+        h.run_steps(2);
+        typed(&mut h, "x");
+        h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+        h.run_steps(3);
+        assert_eq!(bytes(&h), b.as_bytes());
+        assert_eq!(sel(&h), Some((a, a + 6)));
+        h.key_press_modifiers(Modifiers::COMMAND, Key::Y);
+        h.run_steps(3);
+        assert_eq!(caret(&h), a + 1);
+    }
+
+    /// Typing that breaks the structure: the caret never jumps.
+    #[test]
+    fn qa_typing_structure_breaking_text_keeps_the_caret() {
+        let b = body();
+        let f = fixture("qa_type.json", b.as_bytes());
+        let mut h = harness(f);
+        let mut at = b.find("needle").unwrap() as u64 + 3;
+        select(&mut h, None, at);
+        h.run_steps(2);
+        for c in ["\"", "{", ",", " ", "]", "[", "}", "\"", ":", "x"] {
+            h.event(Event::Text(c.to_string()));
+            h.step();
+            at += 1;
+            assert_eq!(caret(&h), at, "after {c:?}");
+            h.run_steps(2);
+            assert_eq!(caret(&h), at, "a frame later, after {c:?}");
+        }
+        // Delete them back with Backspace.
+        for _ in 0..10 {
+            h.key_press(Key::Backspace);
+            h.run_steps(2);
+            at -= 1;
+            assert_eq!(caret(&h), at);
+        }
+        assert_eq!(bytes(&h), b.as_bytes());
+    }
+
+    /// Shift+arrows: the anchor stays while the caret's node changes.
+    #[test]
+    fn qa_shift_select_across_nodes() {
+        let b = body();
+        let f = fixture("qa_shift.json", b.as_bytes());
+        let mut h = harness(f);
+        let a = b.find("\"a\"").unwrap() as u64;
+        select(&mut h, None, a);
+        h.run_steps(2);
+        for _ in 0..4 {
+            h.key_press_modifiers(Modifiers::SHIFT, Key::ArrowDown);
+            h.run_steps(2);
+        }
+        let d = h.state().doc.as_ref().unwrap();
+        assert_eq!(d.raw.anchor, Some(a));
+    }
+
+    /// NDJSON: the root documents' ordinals.
+    #[test]
+    fn qa_ndjson_paths() {
+        let b = "{\"x\":1}\n{\"x\":2,\"y\":[1,2]}\n{\"x\":3}\n";
+        let f = fixture("qa_nd.jsonl", b.as_bytes());
+        let mut h = harness(f);
+        let y = b.find("\"y\"").unwrap() as u64 + 1;
+        select(&mut h, None, y);
+        h.run_steps(2);
+        assert_eq!(
+            h.state().doc.as_ref().unwrap().view.selected,
+            Some(vec![1, 1])
+        );
+        h.state_mut().doc.as_mut().unwrap().view.selected = Some(vec![2, 0]);
+        h.run_steps(2);
+        assert_eq!(caret(&h), b.rfind("\"x\"").unwrap() as u64);
+        // Caret at the very end (after the last newline).
+        select(&mut h, None, b.len() as u64);
+        h.run_steps(2);
+        // Caret on the newline between docs.
+        select(&mut h, None, b.find('\n').unwrap() as u64);
+        h.run_steps(2);
+    }
+
+    /// Clicking in the tree on the same node as the caret's after a raw edit moved it.
+    #[test]
+    fn qa_same_path_reselected_after_edit_does_not_move() {
+        let b = body();
+        let f = fixture("qa_same.json", b.as_bytes());
+        let mut h = harness(f);
+        let d0 = b.find("\"d\"").unwrap() as u64;
+        // Caret in "d"'s array.
+        select(&mut h, None, d0 + 8);
+        h.run_steps(2);
+        assert_eq!(
+            h.state()
+                .doc
+                .as_ref()
+                .unwrap()
+                .view
+                .selected
+                .as_deref()
+                .map(|p| p[..2].to_vec()),
+            Some(vec![0, 2])
+        );
+        // To the tree, select "a", then "d" again, back.
+        h.state_mut().text_view = false;
+        h.run_steps(2);
+        h.state_mut().doc.as_mut().unwrap().view.selected = Some(vec![0, 0]);
+        h.run_steps(2);
+        h.state_mut().doc.as_mut().unwrap().view.selected = Some(vec![0, 2]);
+        h.run_steps(2);
+        h.state_mut().text_view = true;
+        h.run_steps(3);
+    }
+}
+
+mod qa_toggle {
+    use super::*;
+
+    /// Raw -> formatted -> raw without touching anything: the caret should stay put.
+    fn toggle(inline: bool, needle: &str, plus: u64) {
+        let b =
+            "{\n  \"a\": 1,\n  \"b\": {\n    \"c\": \"needle\"\n  },\n  \"d\": [true, false]\n}\n";
+        let f = fixture(
+            &format!("qa_toggle_{inline}_{plus}_{}.json", needle.len()),
+            b.as_bytes(),
+        );
+        let mut h = harness(f);
+        h.state_mut().inline = inline;
+        let at = b.find(needle).unwrap() as u64 + plus;
+        select(&mut h, None, at);
+        h.run_steps(2);
+        h.state_mut().formatted = Some(true);
+        h.run_steps(3);
+        h.state_mut().formatted = Some(false);
+        h.run_steps(3);
+        assert_eq!(caret(&h), at, "inline={inline} {needle}+{plus}");
+    }
+
+    #[test]
+    fn qa_toggle_inline_array_member() {
+        toggle(true, "false", 2);
+    }
+    #[test]
+    fn qa_toggle_block_array_member() {
+        toggle(false, "false", 2);
+    }
+    #[test]
+    fn qa_toggle_inside_string() {
+        toggle(false, "needle", 3);
+    }
+    #[test]
+    fn qa_toggle_closing_brace() {
+        toggle(false, "  },", 2);
+    }
+}
+
+mod qa_hits_after_edit {
+    use super::*;
+    use egui_kittest::kittest::Queryable;
+
+    #[test]
+    fn qa_hits_after_raw_typing() {
+        let b = "{\n  \"a\": \"needle\",\n  \"b\": \"needle\"\n}\n";
+        let f = fixture("qa_hits_edit.json", b.as_bytes());
+        let mut h = harness(f);
+        h.key_press_modifiers(Modifiers::COMMAND, Key::F);
+        h.run_steps(3);
+        h.get_by_role(egui::accesskit::Role::TextInput)
+            .type_text("needle");
+        h.run_steps(2);
+        h.key_press(Key::Enter);
+        let t = Instant::now();
+        while h.state().search.hits.len() < 2 && t.elapsed() < Duration::from_secs(10) {
+            h.step();
+        }
+        h.run_steps(3);
+        // Type at the start while the bar is open? Focus is in the field; close it first.
+        h.key_press(Key::Escape);
+        h.run_steps(2);
+        select(&mut h, None, 0);
+        h.run_steps(2);
+        typed(&mut h, "  ");
+        h.key_press_modifiers(Modifiers::COMMAND, Key::F);
+        h.run_steps(3);
+        assert!(
+            h.state().search.stale || h.state().search.hits != [10, 27],
+            "typing made the old hits stale"
+        );
+        // The search runs again by itself (the bar is open): the hits move with the text.
+        let t = Instant::now();
+        while !(h.state().search.done && h.state().search.hits.len() == 2)
+            && t.elapsed() < Duration::from_secs(10)
+        {
+            h.step();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(h.state().search.hits, [12, 29]);
+        h.state_mut().goto_hit(1);
+        h.step();
+        h.run_steps(4);
+        let d = h.state().doc.as_ref().unwrap();
+        let s = d.raw.selection();
+        let text = s.map(|(a, z)| String::from_utf8_lossy(&d.src.read_range(a, z)).into_owned());
+        assert_eq!(
+            text.as_deref(),
+            Some("needle"),
+            "the hit's bytes selected (caret {})",
+            d.raw.caret
+        );
+    }
+}
