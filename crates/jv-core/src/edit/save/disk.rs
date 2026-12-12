@@ -5,6 +5,38 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
 
+/// Which file a handle points at, and its state: another program's rewrite of the same length
+/// changes the time, a replacement (temp file + rename) the id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BaseId {
+    pub len: u64,
+    pub mtime_ns: u64,
+    pub volume: u64,
+    pub file_id: [u8; 16],
+}
+
+impl BaseId {
+    pub fn of_file(f: &File) -> io::Result<Self> {
+        let m = f.metadata()?;
+        let mtime_ns = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos() as u64);
+        let (volume, file_id) = crate::edit::sidecar::file_id(f);
+        Ok(Self {
+            len: m.len(),
+            mtime_ns,
+            volume,
+            file_id,
+        })
+    }
+
+    pub fn of_path(p: &Path) -> io::Result<Self> {
+        Self::of_file(&File::open(p)?)
+    }
+}
+
 /// How a file is opened.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -27,6 +59,8 @@ pub trait Disk {
     fn write_at(&self, h: &Self::H, buf: &[u8], off: u64) -> io::Result<()>;
     fn set_len(&self, h: &Self::H, n: u64) -> io::Result<()>;
     fn len(&self, h: &Self::H) -> io::Result<u64>;
+    /// The handle's file id and state ([`BaseId`]).
+    fn ident(&self, h: &Self::H) -> io::Result<BaseId>;
     /// Data and size durable (`fsync` / `FlushFileBuffers`).
     fn sync(&self, h: &Self::H) -> io::Result<()>;
     fn exists(&self, p: &Path) -> bool;
@@ -131,6 +165,10 @@ impl Disk for Real {
 
     fn len(&self, h: &File) -> io::Result<u64> {
         Ok(h.metadata()?.len())
+    }
+
+    fn ident(&self, h: &File) -> io::Result<BaseId> {
+        BaseId::of_file(h)
     }
 
     fn sync(&self, h: &File) -> io::Result<()> {
@@ -545,6 +583,18 @@ pub mod sim {
         fn len(&self, h: &usize) -> io::Result<u64> {
             self.tick()?;
             Ok(self.st.lock().unwrap().inodes[*h].vol.len() as u64)
+        }
+
+        fn ident(&self, h: &usize) -> io::Result<super::BaseId> {
+            self.tick()?;
+            let mut file_id = [0u8; 16];
+            file_id[..8].copy_from_slice(&(*h as u64).to_le_bytes());
+            Ok(super::BaseId {
+                len: self.st.lock().unwrap().inodes[*h].vol.len() as u64,
+                mtime_ns: 0,
+                volume: 0,
+                file_id,
+            })
         }
 
         fn sync(&self, h: &usize) -> io::Result<()> {

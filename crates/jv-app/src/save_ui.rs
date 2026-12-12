@@ -229,7 +229,7 @@ pub fn progress_text(done: u64, total: u64, elapsed: Duration) -> String {
 pub fn describe_error(e: &SaveError) -> Option<String> {
     match e {
         SaveError::Cancelled => None,
-        SaveError::Changed { .. } => Some(format!(
+        SaveError::Changed { .. } | SaveError::Replaced => Some(format!(
             "Saving failed: {e}. Another program changed the file on disk; nothing was written. Use \"Save as…\" to keep your changes in another file."
         )),
         SaveError::Spill(_) => Some(format!(
@@ -418,6 +418,7 @@ mod tests {
             add: Arc::from(&b"42, "[..]),
             preserve: Vec::new(),
             spill: None,
+            base_id: None,
         };
         let plan = engine::plan(&input, false).unwrap();
         let cancel = AtomicBool::new(true);
