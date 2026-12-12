@@ -2503,9 +2503,16 @@ fn typing_during_the_undo_warning_then_save_anyway() {
     let d = h.state().doc.as_ref().unwrap();
     let shown = String::from_utf8_lossy(&d.src.read_range(0, d.src.len())).into_owned();
     eprintln!("QA doc while the warning is up: {shown:?}");
+    let before = std::fs::read_to_string(&f).unwrap();
     h.get_by_label("Save anyway").click();
-    settle(&mut h, "saved", |a| a.save.is_none() && a.doc.is_some());
-    h.run_steps(5);
+    // The click is handled on the next frame: "no save running" holds before it too, so wait
+    // for the save to start (or to have written the file) first, then for the file to reopen.
+    settle(&mut h, "save started", |a| {
+        a.save.is_some() || std::fs::read_to_string(&f).is_ok_and(|s| s != before)
+    });
+    settle(&mut h, "saved", |a| {
+        a.save.is_none() && a.doc.as_ref().is_some_and(|d| !d.indexing())
+    });
     let disk = std::fs::read_to_string(&f).unwrap();
     let d = h.state().doc.as_ref().unwrap();
     let after = String::from_utf8_lossy(&d.src.read_range(0, d.src.len())).into_owned();
