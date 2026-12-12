@@ -107,7 +107,7 @@ pub struct TextState {
     edited_ix: Option<(IxKey, TextIx)>,
     pub(crate) minimap: Minimap,
     /// The search hits' lines, for their ticks on the scrollbar.
-    pub(crate) hit_marks: crate::search_marks::HitMarks,
+    pub(crate) hit_marks: crate::search_marks::HitMarks<jv_core::nav::lines::LineHint>,
     /// A search hit to select once its node is shown: (offset, length) in the document.
     pub hit: Option<(u64, u64)>,
 }
@@ -1967,12 +1967,9 @@ fn hit_ticks(cx: &mut Ctx<'_, '_>, ui: &Ui, rect: Rect, total: u64) {
     let (doc, l) = (cx.doc, cx.l);
     let mut marks = std::mem::take(&mut cx.st.hit_marks);
     let st = &*cx.st;
-    let done = marks.update(hits, key, cx.key.1, track, |off| {
-        let path: Vec<u64> = doc.locate(off).iter().map(|c| c.ordinal).collect();
-        if path.is_empty() {
-            return None;
-        }
-        doc.text_line_of(&path, false, l).map(|f| st.vis_of(f))
+    let done = marks.update(hits, key, cx.key.1, track, |off, hint| {
+        doc.text_line_at(off, l, hint)
+            .map(|(f, h)| (st.vis_of(f), h))
     });
     if !done {
         ui.ctx().request_repaint();

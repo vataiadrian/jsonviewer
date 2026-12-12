@@ -6,7 +6,8 @@
 //! document, and a scrollbar has only a few hundred pixel rows, so not every hit is looked up:
 //! lines grow with offsets, and when two found hits land on the same pixel row, every hit
 //! between them does too. The first and the last hit are found, then the middle of each pair
-//! that is still pixel rows apart, a slice per frame. Found lines are kept until the hits (a new
+//! that is still pixel rows apart, a slice per frame. Each lookup gets what the found hit below
+//! it left behind (`H`, a hint), so it continues from there instead of starting over. Found lines are kept until the hits (a new
 //! search), the edits, the layout or the folds change; a hit not indexed yet is tried again as
 //! indexing goes on.
 
@@ -43,12 +44,24 @@ enum Slot {
     Line(u64),
 }
 
-#[derive(Default)]
-pub(crate) struct HitMarks {
+pub(crate) struct HitMarks<H = ()> {
     key: Option<Key>,
     /// Indexing progress the missing hits were looked up at.
     indexed: u64,
     slots: Vec<Slot>,
+    /// What each found hit's lookup left for the next one up the document.
+    hints: Vec<Option<H>>,
+}
+
+impl<H> Default for HitMarks<H> {
+    fn default() -> Self {
+        Self {
+            key: None,
+            indexed: 0,
+            slots: Vec::new(),
+            hints: Vec::new(),
+        }
+    }
 }
 
 /// The scrollbar's geometry: `total` lines on a track `height` points tall.
@@ -70,19 +83,22 @@ impl Track {
     }
 }
 
-impl HitMarks {
+impl<H: Clone> HitMarks<H> {
     /// Finds the lines still needed for the ticks, within the time budget. `false`: more to do.
+    /// `line_of(offset, hint)`: the line of a hit and the hint for the next, `hint` coming from
+    /// a hit below it.
     pub(crate) fn update(
         &mut self,
         hits: Hits<'_>,
         key: Key,
         indexed: u64,
         track: Track,
-        mut line_of: impl FnMut(u64) -> Option<u64>,
+        mut line_of: impl FnMut(u64, Option<&H>) -> Option<(u64, H)>,
     ) -> bool {
         if self.key != Some(key) || self.slots.len() > hits.all.len() {
             self.key = Some(key);
             self.slots.clear();
+            self.hints.clear();
         }
         if self.indexed != indexed {
             self.indexed = indexed;
@@ -93,6 +109,7 @@ impl HitMarks {
             }
         }
         self.slots.resize(hits.all.len(), Slot::Unknown);
+        self.hints.resize(hits.all.len(), None);
         let n = self.slots.len();
         if n == 0 {
             return true;
@@ -100,17 +117,20 @@ impl HitMarks {
         let t = Instant::now();
         // The slowest lookup this frame: one more is not started if it would overrun the budget.
         let mut slowest = Duration::ZERO;
-        let mut find = |slots: &mut [Slot], i: usize| {
+        // Hit `i`, continuing from hit `below`'s hint.
+        let mut find = |slots: &mut [Slot], hints: &mut [Option<H>], i: usize, below: usize| {
             let t = Instant::now();
-            if let (Some(s), Some(&off)) = (slots.get_mut(i), hits.all.get(i))
-                && *s == Slot::Unknown
-            {
-                *s = line_of(off).map_or(Slot::Missing, Slot::Line);
+            if let (Some(&Slot::Unknown), Some(&off)) = (slots.get(i), hits.all.get(i)) {
+                let found = line_of(off, hints.get(below).and_then(Option::as_ref));
+                if let (Some(s), Some(h)) = (slots.get_mut(i), hints.get_mut(i)) {
+                    *s = found.as_ref().map_or(Slot::Missing, |f| Slot::Line(f.0));
+                    *h = found.map(|f| f.1);
+                }
             }
             t.elapsed()
         };
         for i in [0, n - 1].into_iter().chain(hits.current) {
-            slowest = slowest.max(find(&mut self.slots, i));
+            slowest = slowest.max(find(&mut self.slots, &mut self.hints, i, usize::MAX));
         }
         // Pairs of found hits with unknown ones between them on different pixel rows, the top
         // of the document first (the stack pops the last one pushed).
@@ -138,7 +158,7 @@ impl HitMarks {
                 return false;
             }
             let m = a + (b - a) / 2;
-            slowest = slowest.max(find(&mut self.slots, m));
+            slowest = slowest.max(find(&mut self.slots, &mut self.hints, m, a));
             let (Some(&sa), Some(&sm), Some(&sb)) =
                 (self.slots.get(a), self.slots.get(m), self.slots.get(b))
             else {
@@ -218,6 +238,11 @@ mod tests {
         }
     }
 
+    #[allow(clippy::unnecessary_wraps)]
+    fn found(o: u64, _: Option<&()>) -> Option<(u64, ())> {
+        Some((o, ()))
+    }
+
     /// One tick row per line: every hit on its own row is looked up.
     const TALL: Track = Track {
         total: 100,
@@ -228,32 +253,38 @@ mod tests {
     fn lines_are_kept_extended_and_reset() {
         let s1 = Some(Instant::now());
         let key = (s1, 1, 0, 0, false);
-        let mut m = HitMarks::default();
+        let mut m = HitMarks::<()>::default();
         let mut calls = 0;
-        assert!(m.update(hits(&[10, 20], s1), key, 0, TALL, |o| {
+        assert!(m.update(hits(&[10, 20], s1), key, 0, TALL, |o, _| {
             calls += 1;
-            Some(o / 10)
+            Some((o / 10, ()))
         }));
         assert_eq!(m.lines(), [Some(1), Some(2)]);
         // Same hits: nothing looked up again.
-        assert!(m.update(hits(&[10, 20], s1), key, 0, TALL, |_| unreachable!()));
+        assert!(m.update(hits(&[10, 20], s1), key, 0, TALL, |_, _| unreachable!()));
         // A running search adds hits: only the new ones.
-        assert!(m.update(hits(&[10, 20, 30, 40], s1), key, 0, TALL, |o| {
+        assert!(m.update(hits(&[10, 20, 30, 40], s1), key, 0, TALL, |o, _| {
             calls += 1;
-            Some(o / 10)
+            Some((o / 10, ()))
         }));
         assert_eq!(calls, 4);
         assert_eq!(m.lines(), [Some(1), Some(2), Some(3), Some(4)]);
         // Another search (same first hit, as many hits): starts over.
         let s2 = Some(Instant::now() + Duration::from_secs(1));
         let key2 = (s2, 1, 0, 0, false);
-        assert!(m.update(hits(&[10, 25, 30, 41], s2), key2, 0, TALL, Some));
+        assert!(m.update(hits(&[10, 25, 30, 41], s2), key2, 0, TALL, found));
         assert_eq!(m.lines(), [Some(10), Some(25), Some(30), Some(41)]);
         // New folds: starts over.
-        assert!(m.update(hits(&[10, 25], s2), (s2, 1, 0, 1, false), 0, TALL, |_| None));
+        assert!(m.update(
+            hits(&[10, 25], s2),
+            (s2, 1, 0, 1, false),
+            0,
+            TALL,
+            |_, _| None
+        ));
         assert_eq!(m.lines(), [None, None]);
         // Cleared hits.
-        assert!(m.update(hits(&[], s2), key2, 0, TALL, |_| unreachable!()));
+        assert!(m.update(hits(&[], s2), key2, 0, TALL, |_, _| unreachable!()));
         assert!(m.is_empty());
     }
 
@@ -270,11 +301,11 @@ mod tests {
             total: 1_000_000,
             height: 500.0,
         };
-        let mut m = HitMarks::default();
+        let mut m = HitMarks::<()>::default();
         let mut calls = 0;
-        while !m.update(hits(&all, s), key, 0, track, |line| {
+        while !m.update(hits(&all, s), key, 0, track, |line, _| {
             calls += 1;
-            Some(line)
+            Some((line, ()))
         }) {}
         assert!(calls < 3_000, "{calls} lookups");
         // Every pixel row with a hit has a tick.
@@ -293,11 +324,11 @@ mod tests {
             total: 1_000,
             height: 1_000.0 * TICK_H,
         };
-        let mut m = HitMarks::default();
+        let mut m = HitMarks::<()>::default();
         let mut order = Vec::new();
-        while !m.update(hits(&all, s), key, 0, track, |line| {
+        while !m.update(hits(&all, s), key, 0, track, |line, _| {
             order.push(line);
-            Some(line)
+            Some((line, ()))
         }) {}
         assert_eq!(order.len(), 1_000);
         // After the two ends and the middle: the whole top half, then the bottom half.
@@ -311,11 +342,13 @@ mod tests {
     fn missing_hits_are_tried_again_as_indexing_goes_on() {
         let s = Some(Instant::now());
         let key = (s, 0, 0, 0, false);
-        let mut m = HitMarks::default();
-        assert!(m.update(hits(&[5, 50], s), key, 10, TALL, |o| (o < 10).then_some(o)));
+        let mut m = HitMarks::<()>::default();
+        assert!(m.update(hits(&[5, 50], s), key, 10, TALL, |o, _| {
+            (o < 10).then_some((o, ()))
+        }));
         assert_eq!(m.lines(), [Some(5), None]);
-        assert!(m.update(hits(&[5, 50], s), key, 10, TALL, |_| unreachable!()));
-        assert!(m.update(hits(&[5, 50], s), key, 60, TALL, Some));
+        assert!(m.update(hits(&[5, 50], s), key, 10, TALL, |_, _| unreachable!()));
+        assert!(m.update(hits(&[5, 50], s), key, 60, TALL, found));
         assert_eq!(m.lines(), [Some(5), Some(50)]);
     }
 }

@@ -389,8 +389,8 @@ impl OpenDoc {
             height: rect.height(),
         };
         let mut marks = std::mem::take(&mut self.raw.hit_marks);
-        let done = marks.update(hits, key, self.skel.indexed_until, track, |off| {
-            self.raw_row_of(off)
+        let done = marks.update(hits, key, self.skel.indexed_until, track, |off, _| {
+            self.raw_row_of(off).map(|r| (r, ()))
         });
         if !done {
             ui.ctx().request_repaint();
