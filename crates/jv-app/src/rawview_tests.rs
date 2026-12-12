@@ -374,3 +374,42 @@ fn up_and_down_leave_a_selection_from_its_start_and_its_end() {
         "up from the start: line 1 (only `[`), its end"
     );
 }
+
+fn dirty(h: &Harness<'_, App>) -> bool {
+    crate::editing::is_dirty(h.state().doc.as_ref().unwrap())
+}
+
+/// Edited back to the file's bytes by hand (no undo): unchanged again, like an editor that
+/// compares content; leaving the document drops its sidecar.
+#[test]
+fn text_edited_back_by_hand_is_unchanged() {
+    let f = fixture("back.json", b"{\"a\": 1}");
+    let mut h = harness(f.clone());
+    select(&mut h, None, 7);
+    typed(&mut h, "x");
+    assert!(dirty(&h));
+    assert!(h.state().title_text().starts_with('●'));
+    h.key_press(Key::Backspace);
+    h.run_steps(2);
+    assert_eq!(bytes(&h), b"{\"a\": 1}");
+    assert!(!dirty(&h), "typed and erased");
+    assert!(!h.state().title_text().starts_with('●'));
+
+    // Replaced with the same text: a different piece, the same bytes.
+    select(&mut h, Some(6), 7);
+    typed(&mut h, "2");
+    assert!(dirty(&h));
+    select(&mut h, Some(6), 7);
+    typed(&mut h, "1");
+    assert!(!dirty(&h), "written back by hand");
+    assert!(steps(&h) > 0, "the history stays");
+
+    let side = {
+        let mut s = f.clone().into_os_string();
+        s.push(".jvedit");
+        PathBuf::from(s)
+    };
+    assert!(side.exists(), "the edits were journaled");
+    h.state_mut().doc.as_mut().unwrap().drop_clean_session();
+    assert!(!side.exists(), "nothing to restore: the sidecar goes");
+}

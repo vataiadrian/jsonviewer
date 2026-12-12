@@ -2626,3 +2626,40 @@ fn a_spilled_edit_replays_from_the_sidecar() {
     let _ = std::fs::remove_file(&side);
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn same_as_base_compares_only_the_edited_bytes() {
+    use super::map::Group;
+    let path = tmp("same.json", b"[1, 2, 3]");
+    let mut src = EditedSource::new(Source::open(&path, Mode::Pread).unwrap());
+    assert_eq!(src.same_as_base(0), Some(true));
+    src.splice_text(1, 1, b"7", Group::New).unwrap();
+    assert_eq!(src.same_as_base(16), Some(false));
+    src.splice_text(1, 1, b"1", Group::New).unwrap();
+    assert_eq!(src.same_as_base(16), Some(true), "written back");
+    assert_eq!(src.same_as_base(0), None, "over the limit: not checked");
+    src.splice_text(4, 0, b"2, ", Group::New).unwrap();
+    assert_eq!(src.same_as_base(16), Some(false), "longer");
+    src.splice_text(1, 3, b"", Group::New).unwrap();
+    // `[2, 2, 3]`: the file's length, other bytes.
+    assert_eq!(src.read_range(0, src.len()).as_ref(), b"[2, 2, 3]");
+    assert_eq!(src.same_as_base(16), Some(false));
+}
+
+#[test]
+fn same_as_base_gives_up_on_many_pieces() {
+    use super::map::Group;
+    let body: Vec<u8> = (0..20_000u32).map(|i| b'a' + (i % 26) as u8).collect();
+    let path = tmp("many.json", &body);
+    let mut src = EditedSource::new(Source::open(&path, Mode::Pread).unwrap());
+    // Every other byte rewritten with itself: the same text, 5,000 edited pieces.
+    for at in (0..10_000u64).step_by(2) {
+        let b = [body[at as usize]];
+        src.splice_text(at, 1, &b, Group::New).unwrap();
+    }
+    assert_eq!(
+        src.same_as_base(u64::MAX),
+        None,
+        "too many reads: not checked"
+    );
+}

@@ -22,10 +22,26 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-/// Unsaved changes: the document differs from the file on disk (tied to the undo position:
-/// undoing back to the saved state clears it).
+/// Edited bytes up to which "is the content back to the file's?" is checked.
+const SAME_CHECK_LIMIT: u64 = 4 * 1024 * 1024;
+
+/// Unsaved changes: the document differs from the file on disk. Undoing back to the saved
+/// state clears it, and so does editing the text back to the file's bytes by hand (checked
+/// when the document has the file's length and at most `SAME_CHECK_LIMIT` edited bytes; the
+/// answer is kept per edit version).
 pub fn is_dirty(d: &OpenDoc) -> bool {
-    d.src.map.is_dirty()
+    if !d.src.map.is_dirty() {
+        return false;
+    }
+    let v = d.src.map.version;
+    if let Some((at, same)) = d.edit.same_as_file.get()
+        && at == v
+    {
+        return !same;
+    }
+    let same = d.src.same_as_base(SAME_CHECK_LIMIT) == Some(true);
+    d.edit.same_as_file.set(Some((v, same)));
+    !same
 }
 
 /// Whether the tree (and folds, breadcrumb, the formatted view) still matches the text.
@@ -111,6 +127,8 @@ pub struct SidecarConflict {
 
 #[derive(Default)]
 pub struct EditState {
+    /// (edit version, the document has the file's bytes): [`is_dirty`]'s cache.
+    same_as_file: std::cell::Cell<Option<(u64, bool)>>,
     writer: Option<SidecarWriter>,
     /// Held with the writer: no other window writes the same file's sidecar meanwhile.
     session: Option<SessionLock>,
@@ -519,6 +537,14 @@ impl OpenDoc {
         self.edit.content_crc = spawned.is_ok().then_some(rx);
         self.acquire_guard();
         Ok(())
+    }
+
+    /// Leaving a document whose text is back to the file's bytes (edited back by hand, or an
+    /// undo past a save then a redo): its sidecar would offer to restore nothing.
+    pub fn drop_clean_session(&mut self) {
+        if self.edit.writer.is_some() && !is_dirty(self) {
+            self.close_session();
+        }
     }
 
     /// Deletes the sidecar and releases the lock (no pending modifications left).
