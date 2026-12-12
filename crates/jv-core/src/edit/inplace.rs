@@ -811,6 +811,7 @@ pub fn commit(
                 &next.add,
                 &next.snapshot(),
                 next.last_seq() + 1,
+                next.spill.as_ref().map(|s| (s.path(), next.spill_spans())),
             )
             .map(|neww| *w = neww)
             .map_err(|e| CommitError::Interrupted(e.to_string()))

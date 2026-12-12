@@ -22,7 +22,9 @@ pub const MAGIC: [u8; 8] = *b"JVEDIT\0\x1A";
 /// index, which would not survive the reindex after an in-place write. 3: may contain `K_BATCH`
 /// records. A sidecar is written as version 2 until its first batch, so a journal without
 /// batches stays readable by older builds; both versions are read.
-pub const VERSION: u16 = 6;
+pub const VERSION: u16 = 7;
+/// The first version with `K_SPILL_FILE`.
+const VERSION_SPILL_FILE: u16 = 7;
 /// The first version with `K_SEQ`.
 const VERSION_SEQ: u16 = 6;
 /// The first version with split text edits and spilled bytes.
@@ -62,6 +64,12 @@ const K_INTENT: u8 = 10;
 /// steps (after a save, or after everything was undone) numbers its text edits as the
 /// document did, so its undo and redo records refer to them.
 const K_SEQ: u8 = 11;
+/// The spill file and the spans of it the document took in, with their CRCs (version 7):
+/// written before the first transaction with spilled pieces, so the replay can read them.
+const K_SPILL_FILE: u8 = 12;
+
+/// Spans of the spill file: (start, len, CRC32).
+pub type SpillSpans<'a> = &'a [(u64, u64, u32)];
 const K_SHIFT: u8 = 20;
 const K_STEP: u8 = 21;
 const K_REPLACE: u8 = 22;
@@ -928,6 +936,11 @@ pub enum Record {
     /// The next step's sequence number (the first record of a journal started after earlier
     /// steps).
     Seq(u64),
+    /// The spill file and the spans of it (start, len, CRC32) later transactions refer to.
+    SpillFile {
+        path: PathBuf,
+        spans: Vec<(u64, u64, u32)>,
+    },
     /// Pending state that remained after a commit (E2).
     Snapshot(Box<Snapshot>),
     /// Intent of an in-place write, with the pre-images (E2). Only remains here after an
@@ -1005,6 +1018,15 @@ fn decode_record(kind: u8, p: &[u8]) -> Option<Record> {
         K_UNDO => Record::Undo(r.u64()?),
         K_REDO => Record::Redo(r.u64()?),
         K_SEQ => Record::Seq(r.u64()?),
+        K_SPILL_FILE => {
+            let path = PathBuf::from(String::from_utf8(r.bytes()?).ok()?);
+            let n = r.u64()?;
+            let mut spans = Vec::new();
+            for _ in 0..n {
+                spans.push((r.u64()?, r.u64()?, r.u32()?));
+            }
+            Record::SpillFile { path, spans }
+        }
         K_SNAPSHOT => Record::Snapshot(Box::new(r.snapshot()?)),
         K_INTENT => Record::Intent(Box::new(r.intent()?)),
         K_SHIFT => Record::Shift(Box::new(r.shift()?)),
@@ -1222,6 +1244,7 @@ pub fn replay(map: &mut EditMap, records: &[Record]) -> (usize, Option<String>) 
                 map.start_seq_at(*n);
                 Ok(())
             }
+            Record::SpillFile { path, spans } => map.adopt_spill_spans(path, spans),
             Record::Snapshot(s) => map.load_snapshot(s),
             Record::Intent(_) => {
                 Err("interrupted in-place write — it must be recovered first".into())
@@ -1270,6 +1293,9 @@ pub struct SidecarWriter {
     end: u64,
     /// Records and header marks are written by this thread ([`Self::background`]).
     bg: Option<Background>,
+    /// The journal names the spill file ([`Self::name_spill`] or a `K_SPILL` record): a
+    /// transaction with spilled pieces can be logged.
+    spill_named: bool,
 }
 
 impl SidecarWriter {
@@ -1311,6 +1337,7 @@ impl SidecarWriter {
             fresh: std::cell::Cell::new(true),
             end: RECORDS_AT,
             bg: None,
+            spill_named: false,
         })
     }
 
@@ -1332,6 +1359,7 @@ impl SidecarWriter {
             fresh: std::cell::Cell::new(false),
             end: valid_end,
             bg: None,
+            spill_named: false,
         };
         // A cut tail (or an older sidecar without a count): the header states what is left.
         if w.header
@@ -1439,10 +1467,10 @@ impl SidecarWriter {
             .iter()
             .flat_map(|s| s.removed.iter().chain(&s.inserted))
             .any(|p| p.buf == Buf::Spill)
+            && !self.spill_named
         {
-            // The record cannot name the spill file: that step stays out of crash recovery.
             return Err(io::Error::other(
-                "a transaction with spilled bytes is journaled with log_spill only",
+                "the journal does not name the spill file yet (name_spill)",
             ));
         }
         if t.is_batch() {
@@ -1544,6 +1572,31 @@ impl SidecarWriter {
         w.u64(span.len);
         w.u64(u64::from(span.crc));
         self.put(K_SPILL, &w.0)?;
+        // It attaches the spill file and checks its span: later transactions can refer to it.
+        self.spill_named = true;
+        self.mark()
+    }
+
+    /// Names the spill file and its spans (`K_SPILL_FILE`), once, before a transaction with
+    /// spilled pieces.
+    pub fn name_spill(&mut self, path: &Path, spans: &[(u64, u64, u32)]) -> io::Result<()> {
+        if self.spill_named {
+            return Ok(());
+        }
+        self.require(VERSION_SPILL_FILE)?;
+        let p = path
+            .to_str()
+            .ok_or_else(|| io::Error::other("the spill path is not valid UTF-8"))?;
+        let mut w = W(Vec::with_capacity(p.len() + 16 + spans.len() * 20));
+        w.bytes(p.as_bytes());
+        w.u64(spans.len() as u64);
+        for &(start, len, crc) in spans {
+            w.u64(start);
+            w.u64(len);
+            w.u32(crc);
+        }
+        self.put(K_SPILL_FILE, &w.0)?;
+        self.spill_named = true;
         self.mark()
     }
 
@@ -1656,6 +1709,7 @@ impl SidecarWriter {
         add: &[u8],
         snap: &Snapshot,
         next_seq: u64,
+        spill: Option<(&Path, SpillSpans<'_>)>,
     ) -> io::Result<Self> {
         let mut tmp = path.as_os_str().to_owned();
         tmp.push(".tmp");
@@ -1668,6 +1722,12 @@ impl SidecarWriter {
             a.bytes(chunk);
             w.put(K_ADD, &a.0)?;
             off += chunk.len() as u64;
+        }
+        // Spilled pieces in the snapshot: the replay attaches the file first.
+        if let Some((p, spans)) = spill
+            && snap.pieces.iter().any(|p| p.buf == Buf::Spill)
+        {
+            w.name_spill(p, spans)?;
         }
         let mut s = W(Vec::new());
         s.snapshot(snap);

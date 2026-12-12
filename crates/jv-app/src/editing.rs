@@ -66,6 +66,23 @@ pub fn save_input(d: &OpenDoc) -> crate::save_ui::engine::SaveInput {
     }
 }
 
+/// Logs a transaction; one with spilled pieces names the spill file and its spans first, so
+/// the replay can read them.
+fn log_step(
+    w: &mut SidecarWriter,
+    map: &jv_core::edit::EditMap,
+    t: &jv_core::edit::map::Txn,
+) -> std::io::Result<()> {
+    if t.touches_spill() {
+        let s = map
+            .spill
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("spilled pieces without a spill file"))?;
+        w.name_spill(s.path(), map.spill_spans())?;
+    }
+    w.log_txn(&map.add, t)
+}
+
 /// After a successful save and reopen: the undo history taken from the document before the
 /// save moves onto the new file and the undo stash. `false`: the history is gone (no stash).
 pub fn rebase_after_save(
@@ -504,12 +521,9 @@ impl OpenDoc {
         if self.edit.writer.is_some() {
             return Ok(());
         }
-        if self.edit.unjournalable {
-            if self.src.map.has_spill_pieces() {
-                return Ok(());
-            }
-            self.edit.unjournalable = false;
-        }
+        // A sidecar always starts from the document as it is: trying again after a failure is
+        // safe.
+        self.edit.unjournalable = false;
         let base = self.src.map.journal_base();
         let fp = self
             .fingerprint()
@@ -536,7 +550,7 @@ impl OpenDoc {
         })?;
         let mut w = w;
         let logged = match &base {
-            Some(b) => w.log_txn(&self.src.map.add, b),
+            Some(b) => log_step(&mut w, &self.src.map, b),
             // Its text edits are numbered as the document's (a replay starts at 1).
             None if text => w.log_seq(self.src.map.last_seq() + 1),
             None => Ok(()),
@@ -544,8 +558,8 @@ impl OpenDoc {
         if let Err(e) = logged {
             let _ = w.delete();
             if base.is_some() {
-                // Spilled bytes (or a full disk): no recovery for these changes, rather than
-                // a wrong one.
+                // A full disk or the like: no recovery for these changes (the next edit tries
+                // again), rather than a wrong one.
                 self.edit.unjournalable = true;
                 return Ok(());
             }
@@ -582,19 +596,12 @@ impl OpenDoc {
         }
     }
 
-    /// Journals the value-level step just applied. One that touches spilled bytes cannot be
-    /// (no record names the spill file): it stays, without crash recovery from here on, rather
-    /// than a recovery missing it. On a write error the step is taken back.
+    /// Journals the value-level step just applied. On a write error the step is taken back.
     fn journal_last(&mut self) -> Result<(), String> {
         let (Some(w), Some(t)) = (self.edit.writer.as_mut(), self.src.map.applied().last()) else {
             return Ok(());
         };
-        if t.touches_spill() {
-            self.close_session();
-            self.edit.unjournalable = true;
-            return Ok(());
-        }
-        if let Err(e) = w.log_txn(&self.src.map.add, t) {
+        if let Err(e) = log_step(w, &self.src.map, t) {
             self.src.map.retract();
             return Err(format!("the sidecar cannot be written: {e}"));
         }
@@ -2885,7 +2892,7 @@ mod qa_restart_tests {
     /// file. The next text edit must not open a fresh sidecar holding only itself (the crash
     /// recovery would restore the file + that edit, without the formatting).
     #[test]
-    fn qa_spill_redo_then_typing_is_not_recovered_wrongly() {
+    fn qa_spill_redo_then_typing_is_recovered() {
         let p = dir().join("qa-spill-redo.json");
         let original = b"[1,2,3]";
         std::fs::write(&p, original).unwrap();
@@ -2914,12 +2921,11 @@ mod qa_restart_tests {
         drop(d);
         let d = open(&p, Mode::Pread);
         let got = all(&d);
-        // A redone spilled step cannot be journaled again: no recovery (the file), never the
-        // file + only the later edit.
+        // The redone spilled step is journaled again (the sidecar names the spill file).
         assert_ne!(want, original);
         assert_eq!(
             String::from_utf8_lossy(&got),
-            String::from_utf8_lossy(original),
+            String::from_utf8_lossy(&want),
             "conflict {:?}",
             d.edit.conflict.as_ref().map(|c| c.reason.clone())
         );
@@ -3520,9 +3526,8 @@ mod qa2_unjournalable {
         d
     }
 
-    /// After a redone spilled step (unjournalable), the user replaces the whole text by hand
-    /// (no spill piece left, a restart would now succeed) and keeps typing: nothing is
-    /// journaled until an undo, redo or save, though nothing stops a sidecar any more.
+    /// After a redone spilled step, the user replaces the whole text by hand and keeps typing:
+    /// the sidecar stays.
     #[test]
     fn qa2u_unjournalable_outlives_the_spill_pieces() {
         let d0 = std::env::temp_dir().join(format!("jv-app-qa2u-{}", std::process::id()));
@@ -3538,7 +3543,8 @@ mod qa2_unjournalable {
         d.commit_spill(0, original.len() as u64, &span).unwrap();
         assert!(d.undo_edit().is_some());
         assert!(d.redo_edit().is_some());
-        assert!(d.edit.unjournalable);
+        assert!(!d.edit.unjournalable, "a redone spilled step is journaled");
+        assert!(sidecar::beside(&p).exists());
         let l = d.src.len();
         d.commit_text(0, l, b"[1,2,3,4]", Group::New).unwrap();
         d.commit_text(0, 0, b" ", Group::New).unwrap();
@@ -4245,17 +4251,164 @@ mod qa3_tests {
         assert_ne!(want.as_bytes(), body);
         let _ = d.flush_sidecar();
         drop(d);
-        // The value edit touches spilled bytes no record can name: no recovery from there on
-        // (the file), never the file + only the later edits.
+        // The value edit touches spilled bytes: the sidecar names the spill file first.
         let d = open(&p);
         assert_eq!(
-            all(&d).as_bytes(),
-            body,
+            all(&d),
+            want,
             "conflict {:?} recovered {:?}",
             conflict(&d),
             d.edit.recovered
         );
         assert!(conflict(&d).is_none());
         assert!(d.edit.recovered.is_none(), "{:?}", d.edit.recovered);
+    }
+}
+
+/// Crash recovery of edits on spilled text (Format Document on a big file): the sidecar names
+/// the spill file and its spans before a transaction with spilled pieces.
+#[cfg(test)]
+mod spill_journal_tests {
+    use super::*;
+    use jv_core::edit::ops::Op;
+    use jv_core::source::Mode;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    fn fresh(name: &str, body: &[u8]) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("jv-app-spilljournal-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join(name);
+        std::fs::write(&p, body).unwrap();
+        let _ = std::fs::remove_file(sidecar::beside(&p));
+        let _ = std::fs::remove_file(p.with_extension("json.jvspill"));
+        p
+    }
+
+    fn open(p: &std::path::Path) -> OpenDoc {
+        let mut d = OpenDoc::open(p, Mode::Pread, Arc::new(|| {})).unwrap();
+        let t = Instant::now();
+        while d.indexing() && t.elapsed() < Duration::from_secs(10) {
+            d.pump();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        d
+    }
+
+    fn all(d: &OpenDoc) -> String {
+        String::from_utf8_lossy(&d.src.read_range(0, d.src.len())).into_owned()
+    }
+
+    fn conflict(d: &OpenDoc) -> Option<String> {
+        d.edit.conflict.as_ref().map(|c| c.reason.clone())
+    }
+
+    /// Formats `{"a": 1, "b": 2}` through the spill file.
+    fn format(d: &mut OpenDoc) {
+        let l = d.src.len();
+        let mut a = d.spill_appender().unwrap();
+        a.write(b"{\n  \"a\": 1,\n  \"b\": 2\n}").unwrap();
+        let span = a.finish();
+        d.commit_spill(0, l, &span).unwrap();
+    }
+
+    fn set(d: &mut OpenDoc, i: u64, v: &str) {
+        d.commit(&Op::Replace {
+            path: vec![0, i],
+            value: v.into(),
+        })
+        .unwrap();
+    }
+
+    /// Reopens (after a crash) and checks the document and that nothing conflicts.
+    fn reopen(p: &std::path::Path, want: &str) -> OpenDoc {
+        let d = open(p);
+        assert_eq!(all(&d), want, "conflict {:?}", conflict(&d));
+        assert!(conflict(&d).is_none());
+        d
+    }
+
+    #[test]
+    fn value_edits_on_formatted_text_survive_a_crash() {
+        let body = b"{\"a\": 1, \"b\": 2}";
+        let p = fresh("values.json", body);
+        let mut d = open(&p);
+        format(&mut d);
+        set(&mut d, 0, "5");
+        assert!(d.undo_edit().is_some());
+        assert!(d.redo_edit().is_some());
+        set(&mut d, 1, "7");
+        let want = all(&d);
+        assert_eq!(want, "{\n  \"a\": 5,\n  \"b\": 7\n}");
+        drop(d);
+        let mut d = reopen(&p, &want);
+        while d.undo_edit().is_some() {}
+        assert_eq!(all(&d).as_bytes(), body, "undo all gives the file");
+    }
+
+    #[test]
+    fn crash_recover_edit_crash_again() {
+        let p = fresh("twice.json", b"{\"a\": 1, \"b\": 2}");
+        let mut d = open(&p);
+        format(&mut d);
+        set(&mut d, 0, "5");
+        let want = all(&d);
+        drop(d);
+        let mut d = reopen(&p, &want);
+        set(&mut d, 1, "8");
+        assert!(d.undo_edit().is_some());
+        set(&mut d, 1, "9");
+        let want = all(&d);
+        drop(d);
+        reopen(&p, &want);
+    }
+
+    /// Everything undone (the sidecar goes), then redone: the sidecar starts from a document
+    /// with spilled pieces.
+    #[test]
+    fn undo_all_redo_all_then_crash() {
+        let body = b"{\"a\": 1, \"b\": 2}";
+        let p = fresh("redo.json", body);
+        let mut d = open(&p);
+        format(&mut d);
+        set(&mut d, 0, "5");
+        while d.undo_edit().is_some() {}
+        assert!(!sidecar::beside(&p).exists());
+        while d.redo_edit().is_some() {}
+        set(&mut d, 1, "6");
+        let want = all(&d);
+        drop(d);
+        reopen(&p, &want);
+    }
+
+    /// A spill file cut short after the crash: the recovery reports it, never wrong bytes.
+    #[test]
+    fn a_torn_spill_file_is_not_read_as_the_document() {
+        let body = b"{\"a\": 1, \"b\": 2}";
+        let p = fresh("torn.json", body);
+        let mut d = open(&p);
+        format(&mut d);
+        let start = d.src.map.spill_spans()[0].0;
+        set(&mut d, 0, "5");
+        let want = all(&d);
+        drop(d);
+        let spill = p.with_extension("json.jvspill");
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&spill)
+            .unwrap();
+        f.set_len(start + 3).unwrap();
+        drop(f);
+        let d = open(&p);
+        let got = all(&d);
+        assert_ne!(got, want);
+        assert!(
+            got.as_bytes() == body || conflict(&d).is_some() || d.edit.recovered.is_some(),
+            "restored {got:?} without a word"
+        );
+        assert!(
+            !got.contains('\0'),
+            "zeros from a short spill file: {got:?}"
+        );
     }
 }
