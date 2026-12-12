@@ -155,6 +155,7 @@ impl Doc {
             add: Arc::from(self.add.as_slice()),
             preserve: Vec::new(),
             spill: (!self.spill.is_empty()).then(|| spill_path(path)),
+            base_id: None,
         }
     }
 }
@@ -1014,6 +1015,7 @@ fn big_file_every_route() {
         add: Arc::from(add.as_slice()),
         preserve: vec![(size - (50 << 20), 5 << 20)],
         spill: None,
+        base_id: None,
     };
     for r in ROUTES {
         write_base();
@@ -1078,4 +1080,95 @@ fn sim_disk_sanity() {
     d.sync_dir(p).unwrap();
     assert_eq!(d.after(Crash::PowerLoss(3)).read(p).unwrap(), b"hello");
     let _ = Real;
+}
+
+/// Independent retest: another program's same-length rewrite (in place, or a replacement by
+/// rename) must not be mixed with the document's pieces, whether it lands before the save
+/// starts or while the save waits for the document to let go of the file.
+#[test]
+fn a_same_length_external_change_is_refused() {
+    let dir = tmp_dir("external");
+    let path = dir.join("doc.json");
+    let input_for = |base_id| SaveInput {
+        path: path.clone(),
+        base_len: 10,
+        pieces: vec![
+            Piece {
+                buf: Buf::Orig,
+                start: 0,
+                len: 4,
+            },
+            Piece {
+                buf: Buf::Add,
+                start: 0,
+                len: 1,
+            },
+            Piece {
+                buf: Buf::Orig,
+                start: 5,
+                len: 5,
+            },
+        ],
+        add: Arc::from(&b"X"[..]),
+        preserve: Vec::new(),
+        spill: None,
+        base_id,
+    };
+    let routes = [
+        SaveRoute::InPlace,
+        SaveRoute::TailRewrite { from: 0 },
+        SaveRoute::CloneRewrite { from: 0 },
+        SaveRoute::FullCopy,
+    ];
+    let other = dir.join("other.tmp");
+    for r in routes {
+        for when_released in [false, true] {
+            std::fs::write(&path, b"0123456789").unwrap();
+            let id = BaseId::of_path(&path).unwrap();
+            let input = input_for(Some(id));
+            let plan = forced(&input, r, CHUNK);
+            let replace = || {
+                std::fs::write(&other, b"abcdefghij").unwrap();
+                std::fs::rename(&other, &path).unwrap();
+            };
+            if !when_released {
+                // In place, same length: only the time tells.
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                std::fs::write(&path, b"abcdefghij").unwrap();
+            }
+            let release = || {
+                if when_released {
+                    replace();
+                }
+            };
+            let res =
+                execute_with_release(&input, &plan, &|_| {}, &AtomicBool::new(false), &release);
+            assert!(
+                matches!(res, Err(SaveError::Replaced)),
+                "{r:?} released={when_released}: {res:?}"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), b"abcdefghij", "{r:?}");
+            assert!(!journal_path(&path).exists());
+            assert!(!scratch_path(&path).exists());
+        }
+    }
+    // Unchanged: saved.
+    std::fs::write(&path, b"0123456789").unwrap();
+    let input = input_for(Some(BaseId::of_path(&path).unwrap()));
+    for r in routes {
+        std::fs::write(&path, b"0123456789").unwrap();
+        let input = SaveInput {
+            base_id: Some(BaseId::of_path(&path).unwrap()),
+            ..input.clone()
+        };
+        execute(
+            &input,
+            &forced(&input, r, CHUNK),
+            &|_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"0123X56789", "{r:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

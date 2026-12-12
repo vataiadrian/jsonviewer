@@ -45,6 +45,7 @@ mod journal;
 mod tests;
 
 use super::pieces::{Buf, Piece};
+pub use disk::BaseId;
 use disk::{Disk, Mode, Real};
 use journal::{Head, Journal, Rec};
 use std::io;
@@ -72,6 +73,9 @@ pub struct SaveInput {
     /// The spill file that [`Buf::Spill`] pieces point into. The in-place routes need it at
     /// [`spill_path`]`(path)` (recovery finds it there); elsewhere only the copy routes can use it.
     pub spill: Option<PathBuf>,
+    /// The file as the document read it (taken when it was opened or last saved): a save
+    /// refuses a file whose id, length or modification time differ. `None`: the length only.
+    pub base_id: Option<BaseId>,
 }
 
 impl SaveInput {
@@ -156,6 +160,8 @@ pub enum SaveError {
     },
     #[error("the file changed since it was opened (expected {expected} bytes, found {found})")]
     Changed { expected: u64, found: u64 },
+    #[error("the file was changed or replaced by another program since it was opened")]
+    Replaced,
     #[error("the save journal {0} does not match the file — it was left in place")]
     Mismatch(PathBuf),
     #[error(
@@ -709,13 +715,7 @@ fn execute_on<D: Disk>(
         let f = d
             .open(&input.path, Mode::Read)
             .map_err(|e| SaveError::io(e, true))?;
-        let found = d.len(&f).map_err(|e| SaveError::io(e, true))?;
-        if found != input.base_len {
-            return Err(SaveError::Changed {
-                expected: input.base_len,
-                found,
-            });
-        }
+        check_base(d, &f, input, input.base_len)?;
     }
     let (undo_stash, undo_error) = if plan.undo_dropped || input.preserve.is_empty() {
         (None, None)
@@ -749,6 +749,24 @@ fn execute_on<D: Disk>(
         undo_stash,
         undo_error,
     })
+}
+
+/// The file behind `f` is still the one the document read: its length, and with a
+/// [`SaveInput::base_id`] also its id and modification time.
+fn check_base<D: Disk>(d: &D, f: &D::H, input: &SaveInput, len: u64) -> Result<(), SaveError> {
+    let found = d.len(f).map_err(|e| SaveError::io(e, true))?;
+    if found != len {
+        return Err(SaveError::Changed {
+            expected: len,
+            found,
+        });
+    }
+    if let Some(want) = input.base_id
+        && d.ident(f).map_err(|e| SaveError::io(e, true))? != want
+    {
+        return Err(SaveError::Replaced);
+    }
+    Ok(())
 }
 
 /// Bytes a route writes (the progress total).
@@ -912,13 +930,8 @@ fn in_place<D: Disk>(
         let file = d
             .open(&input.path, Mode::Exclusive)
             .map_err(|e| SaveError::io(e, true))?;
-        let found = d.len(&file).map_err(|e| SaveError::io(e, true))?;
-        if found != lay.old_len {
-            return Err(SaveError::Changed {
-                expected: lay.old_len,
-                found,
-            });
-        }
+        // Again, now that this process holds the only handle: nothing may have come between.
+        check_base(d, &file, input, lay.old_len)?;
         j.append(Rec::Begin, 0)
             .map_err(|e| SaveError::io(e, true))?;
         Ok((j, file))
@@ -1099,6 +1112,16 @@ fn copy_save<D: Disk>(
     ctx.commit();
     drop(j);
     (ctx.release)();
+    // The copy was made from the file as it was: it must not replace another program's newer
+    // version.
+    let unchanged = d
+        .open(&input.path, Mode::Read)
+        .map_err(|e| SaveError::io(e, true))
+        .and_then(|f| check_base(d, &f, input, lay.old_len));
+    if let Err(e) = unchanged {
+        cleanup();
+        return Err(e);
+    }
     match d
         .replace(&tmp, &input.path)
         .and_then(|()| d.sync_dir(&input.path))

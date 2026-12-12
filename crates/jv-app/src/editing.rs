@@ -46,6 +46,7 @@ pub fn save_input(d: &OpenDoc) -> crate::save_ui::engine::SaveInput {
         add: add.into(),
         preserve: d.src.map.preserve_ranges(),
         spill: d.src.spill_path().map(std::path::Path::to_path_buf),
+        base_id: d.base_id,
     }
 }
 
@@ -937,6 +938,7 @@ impl OpenDoc {
         if let Ok(s) = crate::watch::FileStamp::of(&self.path) {
             self.stamp = s;
         }
+        self.base_id = jv_core::edit::save::BaseId::of_path(&self.path).ok();
         self.edit.base = None;
         self.edit.header = self
             .edit

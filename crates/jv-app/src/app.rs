@@ -556,30 +556,54 @@ impl App {
             self.pending_snapshot = snap;
             return false;
         }
-        // An interrupted save is finished (or rolled back) before the file is mapped.
+        // An interrupted save is finished (or rolled back) before the file is mapped. The
+        // session's sidecar is looked up first: the file's identity is still the one it names.
+        let side = std::fs::File::open(&path)
+            .and_then(|f| jv_core::edit::sidecar::Fingerprint::quick(&f))
+            .ok()
+            .and_then(|q| jv_core::edit::sidecar::find(&path, &q));
         let recovered = match crate::save_ui::engine::recover(&path) {
             Ok(crate::save_ui::engine::Recovered::Nothing) => None,
             Ok(crate::save_ui::engine::Recovered::RolledForward) => {
+                // The file now holds what the sidecar journaled: replaying it would apply the
+                // edits twice (and its base no longer matches, a false "file changed").
+                if let Some(side) = &side {
+                    let _ = std::fs::remove_file(side);
+                }
+                let _ = std::fs::remove_file(crate::save_ui::engine::spill_path(&path));
                 Some("An interrupted save was completed from its journal".to_owned())
             }
             Ok(crate::save_ui::engine::Recovered::Discarded) => Some(
                 "An interrupted save was rolled back — the file is as it was before it".to_owned(),
             ),
-            // The file is half rewritten and only the spill can finish it: opening it would
-            // invite edits over a broken file.
-            Err(e @ crate::save_ui::engine::SaveError::Spill(_)) => {
+            // Not finished: the file may be half rewritten, and only the journal (kept in place)
+            // can finish it. Opening it would invite edits over a broken file, and the next
+            // save would overwrite that journal.
+            Err(e) => {
+                let how = match &e {
+                    crate::save_ui::engine::SaveError::Spill(_) => String::new(),
+                    crate::save_ui::engine::SaveError::Mismatch(j) => format!(
+                        " If the file was restored from a backup and is complete, move {} away \
+                         and open it again.",
+                        j.display()
+                    ),
+                    _ => " Fix the cause (free space, another program holding the file) and \
+                          open it again: the save is finished then."
+                        .to_owned(),
+                };
                 self.error = Some(format!(
-                    "{}: {}",
+                    "{}: an interrupted save could not be finished: {}{how}",
                     path.display(),
-                    crate::save_ui::describe_error(&e).unwrap_or_default()
+                    match &e {
+                        crate::save_ui::engine::SaveError::Spill(_) => {
+                            crate::save_ui::describe_error(&e).unwrap_or_default()
+                        }
+                        _ => e.to_string(),
+                    }
                 ));
                 self.pending_snapshot = snap;
                 return false;
             }
-            Err(e) => Some(format!(
-                "An interrupted save could not be recovered: {}",
-                crate::save_ui::describe_error(&e).unwrap_or_default()
-            )),
         };
         let ctx = self.ctx.clone();
         let pread =

@@ -84,7 +84,14 @@ pub fn format(
 /// Formats bytes in memory (small documents, tests).
 pub fn format_bytes(input: &[u8], opts: FormatOptions) -> Result<Vec<u8>, FormatError> {
     let mut out = Vec::with_capacity(input.len() + input.len() / 4);
-    format(input, &mut out, opts, u64::MAX, &AtomicBool::new(false), |_| {})?;
+    format(
+        input,
+        &mut out,
+        opts,
+        u64::MAX,
+        &AtomicBool::new(false),
+        |_| {},
+    )?;
     Ok(out)
 }
 
@@ -240,10 +247,7 @@ impl<W: Write> Formatter<W> {
                 }
                 St::Scalar => {
                     let rest = chunk.get(i..).unwrap_or(&[]);
-                    let j = rest
-                        .iter()
-                        .position(|&c| is_delim(c))
-                        .unwrap_or(rest.len());
+                    let j = rest.iter().position(|&c| is_delim(c)).unwrap_or(rest.len());
                     self.emit(rest.get(..j).unwrap_or(&[]))?;
                     self.read += j as u64;
                     i += j;
@@ -371,7 +375,10 @@ mod tests {
 
     #[test]
     fn json_lines_stay_one_value_per_line() {
-        assert_eq!(fmt("{\"a\":1}\n{\"b\":2}\n"), "{\n  \"a\": 1\n}\n{\n  \"b\": 2\n}\n");
+        assert_eq!(
+            fmt("{\"a\":1}\n{\"b\":2}\n"),
+            "{\n  \"a\": 1\n}\n{\n  \"b\": 2\n}\n"
+        );
         assert_eq!(fmt("1 2"), "1\n2");
     }
 
@@ -387,9 +394,19 @@ mod tests {
 
     #[test]
     fn broken_documents_are_refused() {
-        for s in [r#"{"a":1"#, r#"{"a":"x}"#, r#"[1}"#, r#"]"#, r#"{,}"#, r#"[:]"#] {
+        for s in [
+            r#"{"a":1"#,
+            r#"{"a":"x}"#,
+            r#"[1}"#,
+            r#"]"#,
+            r#"{,}"#,
+            r#"[:]"#,
+        ] {
             assert!(
-                matches!(format_bytes(s.as_bytes(), FormatOptions::default()), Err(FormatError::Invalid { .. })),
+                matches!(
+                    format_bytes(s.as_bytes(), FormatOptions::default()),
+                    Err(FormatError::Invalid { .. })
+                ),
                 "{s}"
             );
         }
@@ -399,10 +416,26 @@ mod tests {
     fn already_formatted_is_reported_unchanged() {
         let once = fmt(r#"{"a":[1,{"b":2}],"c":{}}"#);
         let mut out = Vec::new();
-        let st = format(once.as_bytes(), &mut out, FormatOptions::default(), u64::MAX, &AtomicBool::new(false), |_| {}).unwrap();
+        let st = format(
+            once.as_bytes(),
+            &mut out,
+            FormatOptions::default(),
+            u64::MAX,
+            &AtomicBool::new(false),
+            |_| {},
+        )
+        .unwrap();
         assert!(st.unchanged);
         assert_eq!(out, once.as_bytes());
-        let st = format(&b"[1,2]"[..], &mut Vec::new(), FormatOptions::default(), u64::MAX, &AtomicBool::new(false), |_| {}).unwrap();
+        let st = format(
+            &b"[1,2]"[..],
+            &mut Vec::new(),
+            FormatOptions::default(),
+            u64::MAX,
+            &AtomicBool::new(false),
+            |_| {},
+        )
+        .unwrap();
         assert!(!st.unchanged);
     }
 
@@ -410,11 +443,25 @@ mod tests {
     fn limit_and_cancel() {
         let big = format!("[{}]", vec!["1"; 1000].join(","));
         assert!(matches!(
-            format(big.as_bytes(), &mut Vec::new(), FormatOptions::default(), 100, &AtomicBool::new(false), |_| {}),
+            format(
+                big.as_bytes(),
+                &mut Vec::new(),
+                FormatOptions::default(),
+                100,
+                &AtomicBool::new(false),
+                |_| {}
+            ),
             Err(FormatError::TooLarge(100))
         ));
         assert!(matches!(
-            format(big.as_bytes(), &mut Vec::new(), FormatOptions::default(), u64::MAX, &AtomicBool::new(true), |_| {}),
+            format(
+                big.as_bytes(),
+                &mut Vec::new(),
+                FormatOptions::default(),
+                u64::MAX,
+                &AtomicBool::new(true),
+                |_| {}
+            ),
             Err(FormatError::Cancelled)
         ));
     }

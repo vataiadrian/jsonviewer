@@ -21,13 +21,17 @@ fn fixture(name: &str, body: &str) -> PathBuf {
 }
 
 fn harness(file: Option<PathBuf>) -> Harness<'static, App> {
+    harness_with(file, false)
+}
+
+fn harness_with(file: Option<PathBuf>, no_mmap: bool) -> Harness<'static, App> {
     let args = Args {
         file,
         measure_out: None,
         measure_search: None,
         measure_mutate: None,
         screenshot: None,
-        no_mmap: false,
+        no_mmap,
         mmap: false,
         export: None,
     };
@@ -1985,4 +1989,187 @@ fn ctrl_a_then_up_goes_to_the_top_in_the_formatted_view() {
     h.key_press(Key::ArrowUp);
     h.run_steps(2);
     assert_eq!(h.state().doc.as_ref().unwrap().text.cursor.line, 0);
+}
+
+// Independent retest of the save (same-length external change, typing during the undo
+// warning).
+
+/// Another program replaces the file (same length, temp + rename) while it has an unsaved edit;
+/// Ctrl+S must not write a mix of both versions silently.
+#[test]
+fn save_refuses_a_same_length_external_replacement() {
+    let body = r#"{"a": 1, "b": 2}"#;
+    let f = fixture("qa_ext.json", body);
+    let mut h = harness_with(Some(f.clone()), true);
+    settle(&mut h, "index finished", indexed);
+    edit_value(&mut h, 1, "5");
+    settle(&mut h, "the edit is applied", |a| {
+        a.doc.as_ref().is_some_and(crate::editing::is_dirty)
+    });
+    let tmp = f.with_extension("tmp");
+    std::fs::write(&tmp, r#"{"a": 1, "b": 9}"#).unwrap();
+    let renamed = std::fs::rename(&tmp, &f);
+    eprintln!("QA rename over the open file: {renamed:?}");
+    h.run_steps(5);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    settle(&mut h, "save ends", |a| {
+        a.save_error.is_some()
+            || (a.save.is_none() && a.doc.as_ref().is_some_and(|d| !crate::editing::is_dirty(d)))
+    });
+    let disk = std::fs::read_to_string(&f).unwrap();
+    eprintln!(
+        "QA disk after save: {disk} | save_error: {:?}",
+        h.state().save_error
+    );
+    assert!(
+        disk == r#"{"a": 5, "b": 2}"# || h.state().save_error.is_some(),
+        "silent mix of the user's document and the external version: {disk}"
+    );
+}
+
+#[test]
+fn save_refuses_a_same_length_external_replacement_mmap() {
+    let body = r#"{"a": 1, "b": 2}"#;
+    let f = fixture("qa_ext_mm.json", body);
+    let mut h = harness(Some(f.clone()));
+    settle(&mut h, "index finished", indexed);
+    edit_value(&mut h, 1, "5");
+    settle(&mut h, "the edit is applied", |a| {
+        a.doc.as_ref().is_some_and(crate::editing::is_dirty)
+    });
+    let tmp = f.with_extension("tmp");
+    std::fs::write(&tmp, r#"{"a": 1, "b": 9}"#).unwrap();
+    let renamed = std::fs::rename(&tmp, &f);
+    eprintln!("QA mmap rename over the open file: {renamed:?}");
+    h.run_steps(5);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    settle(&mut h, "save ends", |a| {
+        a.save_error.is_some()
+            || (a.save.is_none() && a.doc.as_ref().is_some_and(|d| !crate::editing::is_dirty(d)))
+    });
+    let disk = std::fs::read_to_string(&f).unwrap();
+    eprintln!(
+        "QA mmap disk after save: {disk} | save_error: {:?}",
+        h.state().save_error
+    );
+    assert!(
+        disk == r#"{"a": 5, "b": 2}"# || h.state().save_error.is_some(),
+        "silent mix (mmap): {disk}"
+    );
+}
+
+/// Typing while the "Save and drop the undo history?" window is up, then "Save anyway".
+#[test]
+fn typing_during_the_undo_warning_then_save_anyway() {
+    let f = fixture("qa-undo-warn.json", "{\n  \"a\": 1\n}\n");
+    let mut h = harness(Some(f.clone()));
+    settle(&mut h, "index finished", indexed);
+    h.state_mut().text_view = true;
+    h.state_mut().formatted = Some(false);
+    h.run_steps(3);
+    h.event(egui::Event::Text("x".into()));
+    h.run_steps(3);
+    assert!(h.state().doc.as_ref().unwrap().src.map.is_dirty());
+    let input = crate::editing::save_input(h.state().doc.as_ref().unwrap());
+    let mut plan = crate::save_ui::engine::plan(&input, false).unwrap();
+    plan.undo_dropped = true;
+    h.state_mut().undo_warning = Some((input, plan, After::Nothing));
+    h.run_steps(3);
+    assert!(shows(&h, "Save and drop the undo history?"));
+    h.event(egui::Event::Text("y".into()));
+    h.run_steps(3);
+    let d = h.state().doc.as_ref().unwrap();
+    let shown = String::from_utf8_lossy(&d.src.read_range(0, d.src.len())).into_owned();
+    eprintln!("QA doc while the warning is up: {shown:?}");
+    h.get_by_label("Save anyway").click();
+    settle(&mut h, "saved", |a| a.save.is_none() && a.doc.is_some());
+    h.run_steps(5);
+    let disk = std::fs::read_to_string(&f).unwrap();
+    let d = h.state().doc.as_ref().unwrap();
+    let after = String::from_utf8_lossy(&d.src.read_range(0, d.src.len())).into_owned();
+    eprintln!(
+        "QA disk {disk:?} | doc after save {after:?} | dirty {}",
+        d.src.map.is_dirty()
+    );
+    assert!(
+        disk == shown || d.src.map.is_dirty(),
+        "the edit typed during the warning is lost silently: disk {disk:?}, typed {shown:?}"
+    );
+}
+
+/// A save of `f` (its bytes + `tail`) that dies right after its point of no return: the journal
+/// is durable, the file not yet written.
+fn crash_a_save(f: &std::path::Path, tail: &[u8]) {
+    use crate::save_ui::engine;
+    use jv_core::edit::pieces::{Buf, Piece};
+    let len = std::fs::metadata(f).unwrap().len();
+    let input = engine::SaveInput {
+        path: f.to_path_buf(),
+        base_len: len,
+        pieces: vec![
+            Piece {
+                buf: Buf::Orig,
+                start: 0,
+                len,
+            },
+            Piece {
+                buf: Buf::Add,
+                start: 0,
+                len: tail.len() as u64,
+            },
+        ],
+        add: tail.into(),
+        preserve: Vec::new(),
+        spill: None,
+        base_id: None,
+    };
+    let plan = engine::plan(&input, false).unwrap();
+    let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = engine::execute(
+            &input,
+            &plan,
+            &|p| assert!(p.cancellable, "power loss"),
+            &std::sync::atomic::AtomicBool::new(false),
+        );
+    }));
+    assert!(died.is_err(), "the save got past its commit point");
+    assert!(engine::journal_path(f).exists());
+}
+
+/// Independent retest: after an interrupted save is rolled forward, the session's sidecar and
+/// spill describe edits the file already holds; they go (no false "file changed", no double
+/// replay).
+#[test]
+fn a_rolled_forward_save_drops_the_sidecar_and_the_spill() {
+    let f = fixture("rolled.json", "[1, 2, 3]");
+    crash_a_save(&f, b" ");
+    std::fs::write(sidecar_of(&f), b"stale session").unwrap();
+    let spill = crate::save_ui::engine::spill_path(&f);
+    std::fs::write(&spill, b"stale spill").unwrap();
+    let mut h = harness(Some(f.clone()));
+    settle(&mut h, "index finished", indexed);
+    assert_eq!(std::fs::read(&f).unwrap(), b"[1, 2, 3] ");
+    assert!(!sidecar_of(&f).exists());
+    assert!(!spill.exists());
+    assert!(h.state().error.is_none(), "{:?}", h.state().error);
+    assert!(h.state().doc.as_ref().unwrap().edit.conflict.is_none());
+}
+
+/// Independent retest: an interrupted save that cannot be finished leaves the file closed (it
+/// may be half rewritten) and its journal in place.
+#[test]
+fn an_unfinished_save_does_not_open_the_file() {
+    let f = fixture("unfinished.json", "[1, 2, 3]");
+    crash_a_save(&f, b" ");
+    // The part the journal relies on changed: it cannot finish the save.
+    std::fs::write(&f, b"[9, 2, 3]").unwrap();
+    let mut h = harness(Some(f.clone()));
+    h.run_steps(5);
+    assert!(h.state().doc.is_none(), "the file must not open");
+    let e = h.state().error.clone().unwrap_or_default();
+    assert!(e.contains("could not be finished"), "{e}");
+    assert!(
+        crate::save_ui::engine::journal_path(&f).exists(),
+        "the journal is kept"
+    );
 }
