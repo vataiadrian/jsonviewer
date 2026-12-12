@@ -2503,9 +2503,16 @@ fn typing_during_the_undo_warning_then_save_anyway() {
     let d = h.state().doc.as_ref().unwrap();
     let shown = String::from_utf8_lossy(&d.src.read_range(0, d.src.len())).into_owned();
     eprintln!("QA doc while the warning is up: {shown:?}");
+    let before = std::fs::read_to_string(&f).unwrap();
     h.get_by_label("Save anyway").click();
-    settle(&mut h, "saved", |a| a.save.is_none() && a.doc.is_some());
-    h.run_steps(5);
+    // The click is handled on the next frame: "no save running" holds before it too, so wait
+    // for the save to start (or to have written the file) first, then for the file to reopen.
+    settle(&mut h, "save started", |a| {
+        a.save.is_some() || std::fs::read_to_string(&f).is_ok_and(|s| s != before)
+    });
+    settle(&mut h, "saved", |a| {
+        a.save.is_none() && a.doc.as_ref().is_some_and(|d| !d.indexing())
+    });
     let disk = std::fs::read_to_string(&f).unwrap();
     let d = h.state().doc.as_ref().unwrap();
     let after = String::from_utf8_lossy(&d.src.read_range(0, d.src.len())).into_owned();
@@ -2755,4 +2762,602 @@ fn the_editable_view_follows_the_selection() {
         "formatted view on \"a\""
     );
     assert!(!h.state().doc.as_ref().unwrap().src.map.is_dirty());
+}
+
+/// QA: a pure insertion from before a save, undone past the save and redone, is journaled as a
+/// transaction against the SAVED file (which already holds it); a further edit makes the
+/// document dirty, a crash keeps the sidecar, and the reopen replays the insertion twice.
+#[test]
+fn qa_redo_past_a_save_then_crash_restores_the_document() {
+    let f = fixture("qa-redo-past-save.json", "[1]\n");
+    let mut h = harness(Some(f.clone()));
+    settle(&mut h, "index finished", indexed);
+    h.state_mut().text_view = true;
+    h.state_mut().formatted = Some(false);
+    h.run_steps(3);
+    h.event(egui::Event::Text("x".into()));
+    h.run_steps(3);
+    assert!(h.state().doc.as_ref().unwrap().src.map.is_dirty());
+    h.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    settle(&mut h, "save started", |a| {
+        a.save.is_some() || std::fs::read_to_string(&f).is_ok_and(|s| s != "[1]\n")
+    });
+    settle(&mut h, "saved", |a| saved(a) && indexed(a));
+    let disk = std::fs::read(&f).unwrap();
+    eprintln!("QA disk after save {:?}", String::from_utf8_lossy(&disk));
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    settle(&mut h, "undone past the save", |a| {
+        a.doc.as_ref().is_some_and(|d| d.src.map.is_dirty())
+    });
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Y);
+    settle(&mut h, "redone", |a| {
+        a.doc.as_ref().is_some_and(|d| !d.src.map.is_dirty())
+    });
+    h.state_mut().text_view = true;
+    h.state_mut().formatted = Some(false);
+    h.run_steps(3);
+    h.event(egui::Event::Text("z".into()));
+    h.run_steps(3);
+    let d = h.state().doc.as_ref().unwrap();
+    let want = d.src.read_range(0, d.src.len()).into_owned();
+    eprintln!(
+        "QA doc before the crash {:?}",
+        String::from_utf8_lossy(&want)
+    );
+    assert!(d.src.map.is_dirty());
+    drop(h);
+    assert!(sidecar_of(&f).exists());
+    let mut h = harness(Some(f.clone()));
+    settle(&mut h, "reopened", indexed);
+    let got = match h.state().doc.as_ref() {
+        Some(d) => d.src.read_range(0, d.src.len()).into_owned(),
+        None => Vec::new(),
+    };
+    eprintln!(
+        "QA restored {:?} restored-bar {} error {:?}",
+        String::from_utf8_lossy(&got),
+        h.state().restored.is_some(),
+        h.state().error
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&got),
+        String::from_utf8_lossy(&want),
+        "the crash recovery restores the document as it was"
+    );
+}
+
+/// QA: the same with a step after the save that removes the pre-save step's bytes (the redo
+/// this branch fixed): Txn(A) replays twice and the Redo(B) record no longer fits.
+#[test]
+fn qa_redo_two_steps_past_a_save_then_crash() {
+    let f = fixture("qa-redo-past-save-2.json", "[1]\n");
+    let mut h = harness(Some(f.clone()));
+    settle(&mut h, "index finished", indexed);
+    h.state_mut().text_view = true;
+    h.state_mut().formatted = Some(false);
+    h.run_steps(3);
+    h.event(egui::Event::Text("x".into()));
+    h.run_steps(3);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    settle(&mut h, "save started", |a| {
+        a.save.is_some() || std::fs::read_to_string(&f).is_ok_and(|s| s != "[1]\n")
+    });
+    settle(&mut h, "saved", |a| saved(a) && indexed(a));
+    h.state_mut().text_view = true;
+    h.state_mut().formatted = Some(false);
+    h.run_steps(3);
+    let d = h.state_mut().doc.as_mut().unwrap();
+    d.commit_text(0, 1, b"", jv_core::edit::map::Group::New)
+        .unwrap();
+    h.run_steps(3);
+    for k in [Key::Z, Key::Z, Key::Y, Key::Y] {
+        h.key_press_modifiers(Modifiers::COMMAND, k);
+        h.run_steps(4);
+        let d = h.state().doc.as_ref().unwrap();
+        eprintln!(
+            "QA after {k:?}: {:?} ({})",
+            String::from_utf8_lossy(&d.src.read_range(0, d.src.len())),
+            status(h.state())
+        );
+    }
+    let d = h.state().doc.as_ref().unwrap();
+    let want = d.src.read_range(0, d.src.len()).into_owned();
+    assert!(d.src.map.is_dirty());
+    drop(h);
+    let mut h = harness(Some(f.clone()));
+    settle(&mut h, "reopened", indexed);
+    let got = match h.state().doc.as_ref() {
+        Some(d) => d.src.read_range(0, d.src.len()).into_owned(),
+        None => Vec::new(),
+    };
+    eprintln!(
+        "QA restored {:?} want {:?} status {:?}",
+        String::from_utf8_lossy(&got),
+        String::from_utf8_lossy(&want),
+        status(h.state())
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&got),
+        String::from_utf8_lossy(&want)
+    );
+}
+
+/// Steps in the editable view (`^S` save, `^Z` undo, `^Y` redo, `<` backspace, anything else
+/// typed), then a crash: reopening restores exactly the document as it was (or the file, when
+/// nothing was unsaved).
+fn crash_after(name: &str, steps: &[&str]) {
+    let f = fixture(name, "[1]\n");
+    let mut h = harness(Some(f.clone()));
+    settle(&mut h, "index finished", indexed);
+    h.state_mut().text_view = true;
+    h.state_mut().formatted = Some(false);
+    h.run_steps(3);
+    for &s in steps {
+        match s {
+            "^S" => {
+                let before = std::fs::read(&f).unwrap();
+                h.key_press_modifiers(Modifiers::COMMAND, Key::S);
+                settle(&mut h, "save started", |a| {
+                    a.save.is_some() || std::fs::read(&f).is_ok_and(|b| b != before)
+                });
+                settle(&mut h, "saved", |a| saved(a) && indexed(a));
+                h.state_mut().text_view = true;
+                h.state_mut().formatted = Some(false);
+                h.run_steps(3);
+            }
+            "^Z" => h.key_press_modifiers(Modifiers::COMMAND, Key::Z),
+            "^Y" => h.key_press_modifiers(Modifiers::COMMAND, Key::Y),
+            "<" => h.key_press(Key::Backspace),
+            "Home" => h.key_press(Key::Home),
+            t => h.event(egui::Event::Text(t.into())),
+        }
+        h.run_steps(3);
+    }
+    let d = h.state().doc.as_ref().unwrap();
+    let want = String::from_utf8_lossy(&d.src.read_range(0, d.src.len())).into_owned();
+    drop(h);
+    let mut h = harness(Some(f.clone()));
+    settle(&mut h, "reopened", indexed);
+    let d = h.state().doc.as_ref().unwrap();
+    let got = String::from_utf8_lossy(&d.src.read_range(0, d.src.len())).into_owned();
+    assert_eq!(got, want, "{steps:?}: restored {:?}", h.state().error);
+}
+
+/// Undo and redo past a save, in every order, then a crash.
+#[test]
+fn crash_recovery_after_undo_and_redo_past_a_save() {
+    for (i, steps) in [
+        &["x", "^S", "^Z"][..],
+        &["x", "^S", "^Z", "z"],
+        &["x", "^S", "^Z", "^Y", "z"],
+        &["x", "^S", "<", "^Z", "^Z", "^Y"],
+        &["x", "^S", "<", "^Z", "^Z", "^Y", "^Y"],
+        &["x", "^S", "^Z", "z", "^Z"],
+        &["x", "^S", "^Z", "z", "^Z", "^Y"],
+        &["x", "^S", "y", "^S", "^Z", "^Z", "q"],
+        &["x", "^S", "y", "^Z", "^Z", "^Y"],
+        // No save: everything undone (the sidecar goes), then redone step by step.
+        &["x", "Home", "y", "^Z", "^Z", "^Y", "^Y"],
+        &["x", "Home", "y", "^Z", "^Z", "^Y", "^Y", "^Z"],
+        &["x", "Home", "y", "^Z", "^Z", "^Y", "q"],
+        &["x", "^S", "^Z", "^Y", "Home", "q", "^Z", "^Z", "^Y", "^Y"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        crash_after(&format!("crash-past-save-{i}.json"), steps);
+    }
+}
+
+// ---- QA (crash-restart) ----
+
+fn qa_doc_text(a: &App) -> String {
+    let d = a.doc.as_ref().unwrap();
+    String::from_utf8_lossy(&d.src.read_range(0, d.src.len())).into_owned()
+}
+
+/// Like `crash_after`, plus invariants: before the crash a sidecar exists iff the document
+/// differs from the file; after the reopen the document is restored, undoing everything gives
+/// the file and redoing everything gives the restored document again.
+fn qa_crash_after(name: &str, steps: &[&str]) -> Result<(), String> {
+    let body = std::env::var("QA_BODY").unwrap_or_else(|_| "[1]\n".into());
+    let f = fixture(name, &body);
+    let _ = std::fs::remove_file(sidecar_of(&f));
+    let mut h = harness(Some(f.clone()));
+    settle(&mut h, "index finished", indexed);
+    h.state_mut().text_view = true;
+    h.state_mut().formatted = Some(false);
+    h.run_steps(3);
+    for &s in steps {
+        match s {
+            "^S" => {
+                if !crate::editing::is_dirty(h.state().doc.as_ref().unwrap()) {
+                    continue;
+                }
+                let before = std::fs::read(&f).unwrap();
+                h.key_press_modifiers(Modifiers::COMMAND, Key::S);
+                settle(&mut h, "save started", |a| {
+                    a.save.is_some() || std::fs::read(&f).is_ok_and(|b| b != before)
+                });
+                settle(&mut h, "saved", |a| saved(a) && indexed(a));
+                h.state_mut().text_view = true;
+                h.state_mut().formatted = Some(false);
+                h.run_steps(3);
+            }
+            "^Z" => h.key_press_modifiers(Modifiers::COMMAND, Key::Z),
+            "^Y" => h.key_press_modifiers(Modifiers::COMMAND, Key::Y),
+            "<" => h.key_press(Key::Backspace),
+            "Home" => h.key_press(Key::Home),
+            "End" => h.key_press(Key::End),
+            "Left" => h.key_press(Key::ArrowLeft),
+            t => h.event(egui::Event::Text(t.into())),
+        }
+        h.run_steps(3);
+    }
+    let want = qa_doc_text(h.state());
+    let file = String::from_utf8_lossy(&std::fs::read(&f).unwrap()).into_owned();
+    let dirty = crate::editing::is_dirty(h.state().doc.as_ref().unwrap());
+    let side = sidecar_of(&f).exists();
+    if dirty != (want != file) {
+        return Err(format!(
+            "{steps:?}: is_dirty {dirty} but doc {want:?} file {file:?}"
+        ));
+    }
+    if dirty && !side {
+        return Err(format!(
+            "{steps:?}: dirty ({want:?} vs file {file:?}) but no sidecar"
+        ));
+    }
+    if !dirty && side {
+        eprintln!("QA NOTE {steps:?}: clean but a sidecar is left");
+    }
+    drop(h);
+    let mut h = harness(Some(f.clone()));
+    settle(&mut h, "reopened", indexed);
+    let got = qa_doc_text(h.state());
+    if got != want {
+        return Err(format!(
+            "{steps:?}: restored {got:?} want {want:?} (file {file:?}) error {:?} conflict {:?}",
+            h.state().error,
+            h.state()
+                .doc
+                .as_ref()
+                .unwrap()
+                .edit
+                .conflict
+                .as_ref()
+                .map(|c| c.reason.clone())
+        ));
+    }
+    let rd = crate::editing::is_dirty(h.state().doc.as_ref().unwrap());
+    if rd != (got != file) {
+        return Err(format!(
+            "{steps:?}: after reopen is_dirty {rd}, doc {got:?} file {file:?}"
+        ));
+    }
+    // Undo everything: back to the file, no sidecar.
+    let mut k = 0;
+    while k < 100 && h.state_mut().doc.as_mut().unwrap().undo_edit().is_some() {
+        k += 1;
+    }
+    h.run_steps(3);
+    let u = qa_doc_text(h.state());
+    if u != file {
+        return Err(format!(
+            "{steps:?}: after reopen, undo all ({k}) gives {u:?}, file {file:?}"
+        ));
+    }
+    if sidecar_of(&f).exists() {
+        return Err(format!(
+            "{steps:?}: after reopen + undo all, the sidecar is left"
+        ));
+    }
+    for _ in 0..k {
+        h.state_mut().doc.as_mut().unwrap().redo_edit();
+    }
+    h.run_steps(3);
+    let r = qa_doc_text(h.state());
+    if r != want {
+        return Err(format!(
+            "{steps:?}: after reopen, undo all + redo {k} gives {r:?}, want {want:?}"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn qa_crash_restart_random_sequences() {
+    let n: u64 = std::env::var("QA_N")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(40);
+    let seed0: u64 = std::env::var("QA_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+    let alphabet = [
+        "x", "y", "<", "Home", "End", "Left", "^Z", "^Z", "^Y", "^Y", "^S", " ",
+    ];
+    let mut fails = Vec::new();
+    for case in 0..n {
+        let mut s = (seed0 + case)
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let mut next = || {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (s >> 33) as usize
+        };
+        let len = 4 + next() % 14;
+        let steps: Vec<&str> = (0..len)
+            .map(|_| alphabet[next() % alphabet.len()])
+            .collect();
+        if let Err(e) = qa_crash_after(&format!("qa-fuzz-{seed0}-{case}.json"), &steps) {
+            eprintln!("QA FAIL case {case}: {e}");
+            fails.push(e);
+        }
+    }
+    assert!(
+        fails.is_empty(),
+        "{} of {n} failed:\n{}",
+        fails.len(),
+        fails.join("\n")
+    );
+}
+
+#[test]
+fn qa_crash_restart_specific() {
+    let cases: &[&[&str]] = &[
+        &["x", "^S", "^Z", "a", "<"],
+        &["x", "^S", "<", "^Z", "^Z", "a", "<"],
+        &["x", "^S", "y", "^Z"],
+        &["y", "^Z", "a", "Home", "b", "^Z"],
+        &["x", "^S", "y", "Left", "z", "^Z"],
+        &[
+            "^S", "y", "^Z", " ", " ", "y", "<", "x", "Home", "^Z", "x", " ", "^Y", "Left", "^Y",
+        ],
+        &[
+            "x", "^Y", "^S", "End", "^Z", "^S", " ", "x", "End", "y", "<", "<", "y", "^Z",
+        ],
+    ];
+    let mut fails = Vec::new();
+    for (i, c) in cases.iter().enumerate() {
+        if let Err(e) = qa_crash_after(&format!("qa-spec-{i}.json"), c) {
+            eprintln!("QA FAIL {i}: {e}");
+            fails.push(e);
+        }
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+/// Cost: a 4 MB file replaced by "[]", saved, then Ctrl+Z / Ctrl+Y past the save: every undo
+/// reloads the stash into the add buffer (it grows) and the restart rewrites ALL of it.
+#[test]
+fn qa_restart_cost_past_a_save() {
+    let mut body = String::from("[");
+    while body.len() < 4 << 20 {
+        body.push_str("1234567,");
+    }
+    body.push_str("0]");
+    let f = fixture("qa-cost-save.json", &body);
+    let mut h = harness(Some(f.clone()));
+    settle(&mut h, "index finished", indexed);
+    h.state_mut().text_view = true;
+    h.state_mut().formatted = Some(false);
+    h.run_steps(3);
+    let n = h.state().doc.as_ref().unwrap().src.len();
+    h.state_mut()
+        .doc
+        .as_mut()
+        .unwrap()
+        .commit_text(0, n, b"[]", jv_core::edit::map::Group::New)
+        .unwrap();
+    h.run_steps(3);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    settle(&mut h, "save started", |a| {
+        a.save.is_some() || std::fs::read(&f).is_ok_and(|b| b.len() < 10)
+    });
+    settle(&mut h, "saved", |a| saved(a) && indexed(a));
+    let side = sidecar_of(&f);
+    let mut total = 0u64;
+    let t = Instant::now();
+    for i in 0..12 {
+        let t1 = Instant::now();
+        {
+            let d = h.state_mut().doc.as_mut().unwrap();
+            if i % 2 == 0 {
+                d.undo_edit().unwrap();
+            } else {
+                d.redo_edit().unwrap();
+            }
+        }
+        let dt = t1.elapsed();
+        h.run_steps(2);
+        let len = std::fs::metadata(&side).map(|m| m.len()).unwrap_or(0);
+        total += len;
+        let d = h.state().doc.as_ref().unwrap();
+        eprintln!(
+            "QA {} {i}: {dt:?} sidecar {len} add {}",
+            if i % 2 == 0 { "undo" } else { "redo" },
+            d.src.map.add.len()
+        );
+    }
+    eprintln!(
+        "QA total {:?}, ~{} MB of sidecar written",
+        t.elapsed(),
+        total >> 20
+    );
+    // And the last state (undone past the save) recovers after a crash.
+    h.state_mut().doc.as_mut().unwrap().undo_edit().unwrap();
+    let want = qa_doc_text(h.state());
+    drop(h);
+    let mut h = harness(Some(f.clone()));
+    settle(&mut h, "reopened", indexed);
+    assert!(
+        qa_doc_text(h.state()) == want,
+        "big undo past a save not restored"
+    );
+}
+
+// ---- QA3 (crash, reopen, continue) ----
+
+/// Steps as in `qa_crash_after`, plus "!" = crash and reopen in the middle (the restored
+/// document must equal the one before; the work continues on it). A final crash at the end.
+fn qa3_multi_crash(name: &str, steps: &[&str]) -> Result<(), String> {
+    let body = std::env::var("QA_BODY").unwrap_or_else(|_| "[1]\n".into());
+    let f = fixture(name, &body);
+    let _ = std::fs::remove_file(sidecar_of(&f));
+    let mut h = harness(Some(f.clone()));
+    settle(&mut h, "index finished", indexed);
+    h.state_mut().text_view = true;
+    h.state_mut().formatted = Some(false);
+    h.run_steps(3);
+    let mut all: Vec<&str> = steps.to_vec();
+    all.push("!");
+    for (i, &s) in all.iter().enumerate() {
+        match s {
+            "!" => {
+                let want = qa_doc_text(h.state());
+                let file = String::from_utf8_lossy(&std::fs::read(&f).unwrap()).into_owned();
+                let dirty = crate::editing::is_dirty(h.state().doc.as_ref().unwrap());
+                let side = sidecar_of(&f).exists();
+                if dirty && !side {
+                    return Err(format!(
+                        "{steps:?} @{i}: dirty, no sidecar ({want:?} vs {file:?})"
+                    ));
+                }
+                drop(h);
+                h = harness(Some(f.clone()));
+                settle(&mut h, "reopened", indexed);
+                let got = qa_doc_text(h.state());
+                let d = h.state().doc.as_ref().unwrap();
+                let c = d.edit.conflict.as_ref().map(|c| c.reason.clone());
+                if got != want || c.is_some() {
+                    return Err(format!(
+                        "{steps:?} @{i}: restored {got:?} want {want:?} file {file:?} conflict {c:?} error {:?}",
+                        h.state().error
+                    ));
+                }
+                h.state_mut().text_view = true;
+                h.state_mut().formatted = Some(false);
+                h.run_steps(3);
+                continue;
+            }
+            "^S" => {
+                if !crate::editing::is_dirty(h.state().doc.as_ref().unwrap()) {
+                    continue;
+                }
+                let before = std::fs::read(&f).unwrap();
+                h.key_press_modifiers(Modifiers::COMMAND, Key::S);
+                settle(&mut h, "save started", |a| {
+                    a.save.is_some() || std::fs::read(&f).is_ok_and(|b| b != before)
+                });
+                settle(&mut h, "saved", |a| saved(a) && indexed(a));
+                h.state_mut().text_view = true;
+                h.state_mut().formatted = Some(false);
+                h.run_steps(3);
+            }
+            "^Z" => h.key_press_modifiers(Modifiers::COMMAND, Key::Z),
+            "^Y" => h.key_press_modifiers(Modifiers::COMMAND, Key::Y),
+            "<" => h.key_press(Key::Backspace),
+            "Home" => h.key_press(Key::Home),
+            "End" => h.key_press(Key::End),
+            "Left" => h.key_press(Key::ArrowLeft),
+            t => h.event(egui::Event::Text(t.into())),
+        }
+        h.run_steps(3);
+    }
+    // After the final reopen: undo all gives the file, redo all the document.
+    let want = qa_doc_text(h.state());
+    let file = String::from_utf8_lossy(&std::fs::read(&f).unwrap()).into_owned();
+    let mut k = 0;
+    while k < 100 && h.state_mut().doc.as_mut().unwrap().undo_edit().is_some() {
+        k += 1;
+    }
+    let u = qa_doc_text(h.state());
+    if u != file {
+        return Err(format!(
+            "{steps:?}: final undo all ({k}) gives {u:?}, file {file:?}"
+        ));
+    }
+    for _ in 0..k {
+        h.state_mut().doc.as_mut().unwrap().redo_edit();
+    }
+    if qa_doc_text(h.state()) != want {
+        return Err(format!(
+            "{steps:?}: final redo all gives {:?} want {want:?}",
+            qa_doc_text(h.state())
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn qa3_recovered_base_step_then_save_and_undo_past_it() {
+    let cases: &[&[&str]] = &[
+        &["x", "Home", "y", "^Z", "^Z", "^Y", "!", "^S", "^Z"],
+        &["x", "Home", "y", "^Z", "^Z", "^Y", "!", "^S", "^Z", "^Y"],
+        &[
+            "x", "Home", "y", "^Z", "^Z", "^Y", "!", "q", "^S", "^Z", "^Z",
+        ],
+        &[
+            "x", "Home", "y", "^Z", "^Z", "^Y", "!", "q", "^S", "^Z", "^Z", "^Y",
+        ],
+        &[
+            "x", "Home", "y", "^Z", "^Z", "^Y", "!", "^Z", "^Y", "!", "^Z",
+        ],
+        &["x", "^S", "^Z", "!", "^Y", "!", "^Z"],
+        &["x", "^S", "^Z", "!", "q", "!", "^Z", "^Z", "!"],
+        &["x", "^S", "^Z", "!", "^S", "^Z", "!", "^Y"],
+    ];
+    let mut fails = Vec::new();
+    for (i, c) in cases.iter().enumerate() {
+        if let Err(e) = qa3_multi_crash(&format!("qa3-multi-{i}.json"), c) {
+            eprintln!("QA3 FAIL {i}: {e}");
+            fails.push(e);
+        }
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+#[test]
+fn qa3_multi_crash_random() {
+    let n: u64 = std::env::var("QA_N")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(30);
+    let seed0: u64 = std::env::var("QA_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+    let alphabet = [
+        "x", "y", "<", "Home", "End", "^Z", "^Z", "^Y", "^Y", "^S", "!",
+    ];
+    let mut fails = Vec::new();
+    for case in 0..n {
+        let mut s = (seed0 + case)
+            .wrapping_mul(0x9E3779B97F4A7C15)
+            .wrapping_add(7);
+        let mut next = || {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (s >> 33) as usize
+        };
+        let len = 4 + next() % 16;
+        let steps: Vec<&str> = (0..len)
+            .map(|_| alphabet[next() % alphabet.len()])
+            .collect();
+        if let Err(e) = qa3_multi_crash(&format!("qa3-mr-{seed0}-{case}.json"), &steps) {
+            eprintln!("QA3 FAIL case {case}: {e}");
+            fails.push(e);
+        }
+    }
+    assert!(
+        fails.is_empty(),
+        "{} of {n} failed:\n{}",
+        fails.len(),
+        fails.join("\n")
+    );
 }

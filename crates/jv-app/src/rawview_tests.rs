@@ -12,6 +12,8 @@ fn fixture(name: &str, body: &[u8]) -> PathBuf {
     std::fs::create_dir_all(&dir).unwrap();
     let p = dir.join(name);
     std::fs::write(&p, body).unwrap();
+    // A process id can come back: an earlier run's sidecar would be restored.
+    let _ = std::fs::remove_file(jv_core::edit::sidecar::beside(&p));
     p
 }
 

@@ -492,6 +492,15 @@ impl Txn {
         self.splices.len() != 1 || self.rows.len() != 1
     }
 
+    /// Whether a piece it removes or inserts is in the spill file (a sidecar transaction cannot
+    /// name it).
+    pub fn touches_spill(&self) -> bool {
+        self.splices
+            .iter()
+            .flat_map(|s| s.removed.iter().chain(&s.inserted))
+            .any(|p| p.buf == Buf::Spill)
+    }
+
     /// A text edit (no row-model adjustment; every value-level operation has one).
     pub fn is_text(&self) -> bool {
         self.rows.is_empty()
@@ -713,6 +722,81 @@ impl EditMap {
 
     pub fn applied(&self) -> &[Txn] {
         &self.undo
+    }
+
+    /// Whether step `seq` was made before the last save. Undoing or redoing one changes the
+    /// document against a file the journal does not describe it from (its bytes come from the
+    /// undo stash): the journal is started over from [`Self::journal_base`].
+    pub fn before_save(&self, seq: u64) -> bool {
+        seq <= self.rebased_upto
+    }
+
+    /// The next step gets sequence number `n` at least (a journal started after earlier steps,
+    /// replayed: its text edits are numbered as they were).
+    pub fn start_seq_at(&mut self, n: u64) {
+        self.next_seq = self.next_seq.max(n);
+    }
+
+    /// Whether a piece refers to the spill file (a sidecar transaction cannot name it).
+    pub fn has_spill_pieces(&self) -> bool {
+        self.pieces.pieces().iter().any(|p| p.buf == Buf::Spill)
+    }
+
+    /// Takes back the step just made (it could not be journaled): as if it never happened,
+    /// its sequence number included (a sidecar replay numbers later text edits without it).
+    pub fn retract(&mut self) {
+        if self.undo().is_none() {
+            return;
+        }
+        if let Some(t) = self.redo.pop()
+            && t.seq + 1 == self.next_seq
+        {
+            self.next_seq = t.seq;
+        }
+    }
+
+    /// The latest sequence number handed out (0: none yet).
+    pub fn last_seq(&self) -> u64 {
+        self.next_seq.saturating_sub(1)
+    }
+
+    /// The document as one step from the saved file (replace it all with the current pieces),
+    /// for a journal started over after an undo or redo past the save: replayed on the saved
+    /// file it gives the document, whatever history led there (that history's stash does not
+    /// survive a crash anyway). Takes a sequence number of its own. `None`: no edit in effect.
+    pub fn journal_base(&mut self) -> Option<Txn> {
+        if self.pieces.is_identity() {
+            return None;
+        }
+        let file = self.pieces.base_len();
+        let removed = if file > 0 {
+            vec![Piece {
+                buf: Buf::Orig,
+                start: 0,
+                len: file,
+            }]
+        } else {
+            Vec::new()
+        };
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        Some(Txn {
+            seq,
+            splices: vec![Splice {
+                at: 0,
+                removed,
+                inserted: self.pieces.pieces().to_vec(),
+            }],
+            reanchored: Vec::new(),
+            extras_removed: Vec::new(),
+            committed_reanchored: Vec::new(),
+            committed_extras_removed: Vec::new(),
+            deltas: Vec::new(),
+            extras: Vec::new(),
+            overlays: Vec::new(),
+            rows: Vec::new(),
+            label: "Changes since the last save".into(),
+        })
     }
 
     /// The step the next redo re-applies (the last one undone).
@@ -1220,6 +1304,14 @@ impl EditMap {
     /// Apply a stored transaction (redo, sidecar replay). `Err`: it does not fit (nothing is
     /// changed then).
     pub fn apply_forward(&mut self, txn: &Txn) -> Result<(), String> {
+        self.apply_forward_as(txn, false)
+    }
+
+    /// [`Self::apply_forward`]; `redo`: the step comes off this map's own redo stack, so the
+    /// bytes it removes are the ones it recorded even where they are held by other pieces (a
+    /// step from before a save, redone from the undo stash, put its bytes back as copies:
+    /// the steps after it find those copies, not the saved file's pieces).
+    fn apply_forward_as(&mut self, txn: &Txn, redo: bool) -> Result<(), String> {
         let len = self.len();
         if txn.splices.is_empty()
             || !txn.well_ordered()
@@ -1232,12 +1324,17 @@ impl EditMap {
         }
         let before = self.pieces.clone();
         let removed = self.pieces.splice_many(&txn.forward());
-        let same = if txn.seq <= self.rebased_upto {
-            // Made before a save: the same bytes, now in the saved file.
+        let by_len = || {
             removed
                 .iter()
                 .map(|v| v.iter().map(|p| p.len).sum::<u64>())
                 .eq(txn.splices.iter().rev().map(Splice::removed_len))
+        };
+        let same = if redo {
+            by_len()
+        } else if txn.seq <= self.rebased_upto {
+            // Made before a save: the same bytes, now in the saved file.
+            by_len()
         } else {
             removed
                 .iter()
@@ -1343,7 +1440,9 @@ impl EditMap {
             self.redo.push(t);
             return None;
         }
-        if self.apply_forward(&t).is_err() {
+        if self.apply_forward_as(&t, true).is_err() {
+            // The step stays redoable (it was dropped before).
+            self.redo.push(t);
             return None;
         }
         self.typing = None;

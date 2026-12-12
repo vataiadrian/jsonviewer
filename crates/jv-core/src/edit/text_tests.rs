@@ -208,6 +208,24 @@ proptest! {
     }
 }
 
+/// Undo back past a save and redo forward again: the step from before the save comes back from
+/// the undo stash as a copy of its bytes, and the next redo (made after the save) still applies.
+#[test]
+fn redo_after_undoing_past_a_save() {
+    run(
+        b"",
+        &[
+            Act::Splice(0, 0, b"a".to_vec(), None),
+            Act::Write(true),
+            Act::Splice(0, 1, Vec::new(), None),
+            Act::Undo,
+            Act::Undo,
+            Act::Redo,
+            Act::Redo,
+        ],
+    );
+}
+
 #[test]
 fn a_typing_run_is_one_undo_step() {
     let base = b"[1,2]";
