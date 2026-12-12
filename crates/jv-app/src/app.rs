@@ -3281,7 +3281,10 @@ impl eframe::App for App {
                             self.minimap_off = d.text.minimap.off;
                             a
                         } else {
-                            d.show_raw(ui, &pal, keyboard, hits)
+                            d.raw.minimap.off = self.minimap_off;
+                            let a = d.show_raw(ui, &pal, keyboard, hits);
+                            self.minimap_off = d.raw.minimap.off;
+                            a
                         };
                     }
                     Some(d) => {

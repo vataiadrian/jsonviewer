@@ -2595,3 +2595,99 @@ fn an_unfinished_save_does_not_open_the_file() {
         "the journal is kept"
     );
 }
+
+/// The editable (raw) view has the minimap too: its rows, colored like the text; typing updates
+/// it in place; a click on it scrolls; its context menu hides it for both views.
+#[test]
+fn the_editable_view_has_a_minimap() {
+    use jv_core::nav::lines::Tok;
+    let body: String = std::iter::once("[\n".to_string())
+        .chain((0..400).map(|i| format!("  {{\"k\": {i}}},\n")))
+        .chain(std::iter::once("  0\n]\n".to_string()))
+        .collect();
+    let f = fixture("rawmm.json", &body);
+    let mut h = harness(Some(f));
+    settle(&mut h, "index finished", indexed);
+    h.state_mut().text_view = true;
+    h.state_mut().formatted = Some(false);
+    fn raw_mm(a: &App) -> &crate::minimap::Minimap {
+        &a.doc.as_ref().unwrap().raw.minimap
+    }
+    settle(&mut h, "raw minimap", |a| {
+        raw_mm(a).rect.is_some() && raw_mm(a).window_done()
+    });
+    let (first, lines) = raw_mm(h.state()).cached();
+    assert_eq!(first, 0);
+    assert!(lines.len() > 300, "{} lines", lines.len());
+    assert_eq!(lines[0], Some((Tok::Punct, 0, 1)), "the [ line");
+    assert_eq!(lines[1].map(|r| r.1), Some(2), "indented two columns");
+
+    // Typing at the start: the minimap keeps its lines while the edited ones are redone.
+    let r = h.state().doc.as_ref().unwrap().raw.text_rect.unwrap();
+    let at = egui::Pos2::new(r.left() + 1.0, r.top() + 9.0);
+    h.event(egui::Event::PointerMoved(at));
+    h.step();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+        h.step();
+    }
+    h.event(egui::Event::Text("7".into()));
+    h.step();
+    assert!(h.state().doc.as_ref().unwrap().src.map.is_dirty());
+    assert!(
+        raw_mm(h.state()).cached().1.len() > 300,
+        "not cleared by the edit"
+    );
+    settle(&mut h, "minimap after the edit", |a| {
+        raw_mm(a).window_done() && raw_mm(a).cached().1.first() == Some(&Some((Tok::Num, 0, 1)))
+    });
+
+    // A click near the minimap's bottom scrolls down.
+    let mr = raw_mm(h.state()).rect.unwrap();
+    let at = egui::Pos2::new(mr.center().x, mr.bottom() - 4.0);
+    h.event(egui::Event::PointerMoved(at));
+    h.step();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+        h.step();
+    }
+    h.run_steps(2);
+    assert!(
+        h.state().doc.as_ref().unwrap().raw.top > 100,
+        "{}",
+        h.state().doc.as_ref().unwrap().raw.top
+    );
+
+    // Its context menu hides it, for the formatted view too.
+    let at = r.center();
+    h.event(egui::Event::PointerMoved(at));
+    h.step();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+        h.step();
+    }
+    h.run_steps(3);
+    h.get_by_label("Hide minimap").click();
+    h.run_steps(3);
+    assert!(h.state().minimap_off, "{}", dump(&h));
+    let r2 = h.state().doc.as_ref().unwrap().raw.text_rect.unwrap();
+    assert!(r2.right() > r.right(), "the text took the minimap's place");
+    h.state_mut().formatted = Some(true);
+    h.run_steps(3);
+    assert!(h.state().doc.as_ref().unwrap().text.minimap.off);
+}

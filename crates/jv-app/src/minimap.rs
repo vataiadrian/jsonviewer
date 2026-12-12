@@ -1,4 +1,6 @@
-//! Minimap of the text view (like a code editor's) and a structure strip on its scrollbar.
+//! Minimap of the text views (like a code editor's) and a structure strip on their scrollbar.
+//! The lines come from the view: the formatted view's pretty lines ([`formatted_lines`]) or the
+//! raw view's rows.
 //!
 //! Nothing here reads the whole document, so both work on files of any size:
 //!
@@ -49,7 +51,6 @@ const INDEXING_REFRESH: Duration = Duration::from_secs(2);
 /// The text view's folds, as the minimap needs them.
 pub struct Folds<'a> {
     pub set: &'a HashSet<Vec<u64>>,
-    pub generation: u64,
     /// Visible line → line of the fully expanded document.
     pub full_of: &'a dyn Fn(u64) -> u64,
 }
@@ -59,30 +60,44 @@ type Run = (Tok, u16, u16);
 
 /// A minimap line.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct MiniLine {
+pub struct MiniLine {
     runs: Vec<Run>,
 }
 
+/// Where the minimap's lines come from: `n` lines from line `first` (fewer at the end).
+pub type Lines<'a> = dyn FnMut(u64, usize) -> Vec<MiniLine> + 'a;
+
+/// What the lines depend on (the edits, the folds, the layout): another key starts over.
+pub type Key = (u64, u64, u64);
+
 impl MiniLine {
     fn of(r: &Rendered) -> Self {
-        let mut runs = Vec::new();
+        let mut m = Self::default();
         let mut col = 2 * r.depth;
         for (t, s) in &r.spans {
             for c in s.chars() {
-                if col >= MAX_COLS {
-                    return Self { runs };
-                }
-                if !c.is_whitespace() {
-                    let c16 = col as u16;
-                    match runs.last_mut() {
-                        Some((lt, start, len)) if *lt == *t && *start + *len == c16 => *len += 1,
-                        _ => runs.push((*t, c16, 1)),
-                    }
+                if !m.push(*t, col, c) {
+                    return m;
                 }
                 col += 1;
             }
         }
-        Self { runs }
+        m
+    }
+
+    /// Character `c` of class `t` at column `col`. `false`: past the minimap's last column.
+    pub fn push(&mut self, t: Tok, col: usize, c: char) -> bool {
+        if col >= MAX_COLS {
+            return false;
+        }
+        if !c.is_whitespace() {
+            let c16 = col as u16;
+            match self.runs.last_mut() {
+                Some((lt, start, len)) if *lt == t && *start + *len == c16 => *len += 1,
+                _ => self.runs.push((t, c16, 1)),
+            }
+        }
+        true
     }
 
     /// Indentation and length in characters (for the strip).
@@ -94,10 +109,14 @@ impl MiniLine {
     }
 }
 
-type Key = (u64, u64, Layout);
-
-/// `n` visible lines from visible line `v`, folded containers on one line.
-fn gen_lines(doc: &D<'_>, folds: &Folds<'_>, l: Layout, v: u64, n: usize) -> Vec<MiniLine> {
+/// The formatted view's lines: `n` visible lines from visible line `v`, folded containers on one line.
+pub fn formatted_lines(
+    doc: &D<'_>,
+    folds: &Folds<'_>,
+    l: Layout,
+    v: u64,
+    n: usize,
+) -> Vec<MiniLine> {
     let mut out = Vec::with_capacity(n);
     let mut full = (folds.full_of)(v);
     'outer: while out.len() < n {
@@ -139,15 +158,24 @@ struct Window {
     want: usize,
     /// The document was being indexed last frame.
     indexing: bool,
+    /// An edit changed the text: the lines from this one on are regenerated in place.
+    redo: Option<usize>,
 }
 
 impl Window {
-    /// A new document, folds or layout start over; while indexing, the window may grow now
-    /// and then. More of the file indexed does not clear the lines already drawn (a line's
-    /// text does not change as indexing goes on): clearing them made the minimap blink.
+    /// New folds or layout start over; an edit regenerates the lines in place (typing would
+    /// make a cleared minimap blink); while indexing, the window may grow now and then. More
+    /// of the file indexed does not clear the lines already drawn (a line's text does not
+    /// change as indexing goes on): clearing them made the minimap blink.
     fn sync(&mut self, key: Key, indexing: bool) {
         if self.key != Some(key) {
-            self.reset(key);
+            if self.key.is_some_and(|k| (k.1, k.2) == (key.1, key.2)) {
+                self.key = Some(key);
+                self.redo = Some(0);
+                self.ended = false;
+            } else {
+                self.reset(key);
+            }
         } else if (indexing && self.since.is_none_or(|s| s.elapsed() > INDEXING_REFRESH))
             || (self.indexing && !indexing)
         {
@@ -162,18 +190,24 @@ impl Window {
         self.since = Some(Instant::now());
         self.lines.clear();
         self.ended = false;
+        self.redo = None;
     }
 
     /// Makes the window start at `first` and hold up to `n` lines, generating what is missing
     /// within [`LINE_BUDGET`]; `false` if lines are still missing.
-    fn fill(&mut self, doc: &D<'_>, folds: &Folds<'_>, l: Layout, first: u64, n: usize) -> bool {
+    fn fill(&mut self, gen_lines: &mut Lines<'_>, first: u64, n: usize) -> bool {
         let len = self.lines.len() as u64;
-        if first >= self.first && first < self.first + len {
+        if self.redo.is_some() && first != self.first {
+            // Scrolled while regenerating: the stale lines would move with the new ones.
+            self.lines.clear();
+            self.redo = None;
+            self.ended = false;
+        } else if first >= self.first && first < self.first + len {
             self.lines
                 .drain(..usize::try_from(first - self.first).unwrap_or(0));
         } else if first < self.first && self.first - first <= n as u64 && len > 0 {
             let k = usize::try_from(self.first - first).unwrap_or(0);
-            let new = gen_lines(doc, folds, l, first, k);
+            let new = gen_lines(first, k);
             if new.len() == k {
                 for x in new.into_iter().rev() {
                     self.lines.push_front(x);
@@ -192,10 +226,33 @@ impl Window {
         self.want = n;
         self.lines.truncate(n);
         let t = Instant::now();
+        while let Some(i) = self.redo {
+            if i >= self.lines.len() {
+                self.redo = None;
+                break;
+            }
+            let want = (self.lines.len() - i).min(16);
+            let new = gen_lines(self.first + i as u64, want);
+            let got = new.len();
+            for (k, x) in new.into_iter().enumerate() {
+                if let Some(slot) = self.lines.get_mut(i + k) {
+                    *slot = x;
+                }
+            }
+            if got < want {
+                // The text got shorter: it ends here.
+                self.lines.truncate(i + got);
+                self.ended = true;
+            }
+            self.redo = Some(i + want);
+            if t.elapsed() >= LINE_BUDGET {
+                return false;
+            }
+        }
         while self.lines.len() < n && !self.ended {
             let want = (n - self.lines.len()).min(16);
             let v = self.first + self.lines.len() as u64;
-            let new = gen_lines(doc, folds, l, v, want);
+            let new = gen_lines(v, want);
             self.ended = new.len() < want;
             self.lines.extend(new);
             if t.elapsed() >= LINE_BUDGET {
@@ -219,14 +276,14 @@ struct Strip {
 
 impl Strip {
     /// Samples within [`STRIP_BUDGET`]; `false` while some are missing.
-    fn fill(&mut self, doc: &D<'_>, folds: &Folds<'_>, l: Layout, total: u64) -> bool {
+    fn fill(&mut self, gen_lines: &mut Lines<'_>, total: u64) -> bool {
         let n = self.samples.len();
         let t = Instant::now();
         while self.next < n {
             let i = self.next;
             let v = (i as u128 * u128::from(total) / n as u128) as u64;
             if let Some(x) = self.samples.get_mut(i) {
-                *x = gen_lines(doc, folds, l, v, 1).first().map(MiniLine::extent);
+                *x = gen_lines(v, 1).first().map(MiniLine::extent);
             }
             self.next += 1;
             if t.elapsed() >= STRIP_BUDGET {
@@ -360,10 +417,8 @@ impl Minimap {
     pub fn paint(
         &mut self,
         ui: &Ui,
-        doc: &D<'_>,
-        folds: &Folds<'_>,
-        l: Layout,
-        version: u64,
+        lines: &mut Lines<'_>,
+        key: Key,
         indexing: bool,
         pal: &Palette,
         top: u64,
@@ -373,12 +428,11 @@ impl Minimap {
         hovered: bool,
     ) {
         let Some(rect) = self.rect else { return };
-        let key = (version, folds.generation, l);
         let w = &mut self.window;
         w.sync(key, indexing);
         let g = geometry(rect.height(), top, view_rows, total);
         let n = usize::try_from(total.min(g.rows)).unwrap_or(0);
-        if !w.fill(doc, folds, l, g.first, n) {
+        if !w.fill(lines, g.first, n) {
             ui.ctx().request_repaint();
         }
         // No background of its own: the minimap sits on the editor's, like in VS Code.
@@ -433,16 +487,13 @@ impl Minimap {
         &mut self,
         ui: &Ui,
         rect: Rect,
-        doc: &D<'_>,
-        folds: &Folds<'_>,
-        l: Layout,
-        version: u64,
+        lines: &mut Lines<'_>,
+        base: Key,
         indexing: bool,
         pal: &Palette,
         total: u64,
     ) {
         let n = ((rect.height() / SAMPLE_H).floor() as usize).max(1);
-        let base = (version, folds.generation, l);
         let s = &mut self.strip;
         // While indexing the total grows every frame: keep the key on the base and refresh
         // the samples now and then instead.
@@ -454,7 +505,7 @@ impl Minimap {
             s.samples.resize(n, None);
             s.next = 0;
         }
-        if !s.fill(doc, folds, l, total) {
+        if !s.fill(lines, total) {
             ui.ctx().request_repaint();
         }
         let painter = ui.painter_at(rect);
@@ -494,7 +545,8 @@ impl Minimap {
     }
 
     pub(crate) fn window_done(&self) -> bool {
-        self.window.ended || self.window.lines.len() >= self.window.want
+        self.window.redo.is_none()
+            && (self.window.ended || self.window.lines.len() >= self.window.want)
     }
 
     pub(crate) fn strip_done(&self) -> bool {
@@ -659,7 +711,7 @@ mod tests {
 
     #[test]
     fn indexing_progress_keeps_the_drawn_lines() {
-        let key = (1, 0, Layout { inline: true });
+        let key = (1, 0, 1);
         let mut w = Window::default();
         w.sync(key, true);
         w.lines.extend([MiniLine::default(), MiniLine::default()]);
@@ -671,8 +723,50 @@ mod tests {
         w.ended = true;
         w.sync(key, false);
         assert_eq!((w.lines.len(), w.ended), (2, false));
-        // Another document version, folds or layout start over.
-        w.sync((2, 0, Layout { inline: true }), false);
+        // New folds or layout start over (an edit regenerates in place, see below).
+        w.sync((1, 1, 1), false);
+        assert!(w.lines.is_empty());
+    }
+
+    #[test]
+    fn an_edit_regenerates_the_lines_in_place() {
+        let lines_of = |t: &[u16]| {
+            let t = t.to_vec();
+            move |v: u64, n: usize| -> Vec<MiniLine> {
+                t.iter()
+                    .skip(usize::try_from(v).unwrap_or(usize::MAX))
+                    .take(n)
+                    .map(|&x| MiniLine {
+                        runs: vec![(Tok::Num, 0, x + 1)],
+                    })
+                    .collect()
+            }
+        };
+        let mut text: Vec<u16> = (0..50).collect();
+        let mut w = Window::default();
+        w.sync((1, 0, 0), false);
+        while !w.fill(&mut lines_of(&text), 0, 20) {}
+        assert_eq!(w.lines.len(), 20);
+        // An edit: the drawn lines stay until their new versions replace them.
+        text[3] = 99;
+        w.sync((2, 0, 0), false);
+        assert_eq!(w.lines.len(), 20);
+        assert_eq!(w.lines[3].runs, vec![(Tok::Num, 0, 4)]);
+        while !w.fill(&mut lines_of(&text), 0, 20) {}
+        assert_eq!(w.lines[3].runs, vec![(Tok::Num, 0, 100)]);
+        assert!(w.redo.is_none());
+        // Text that got shorter than the window ends early.
+        text.truncate(10);
+        w.sync((3, 0, 0), false);
+        while !w.fill(&mut lines_of(&text), 0, 20) {}
+        assert_eq!((w.lines.len(), w.ended), (10, true));
+        // And longer again: the window fills up.
+        text.extend(0..40);
+        w.sync((4, 0, 0), false);
+        while !w.fill(&mut lines_of(&text), 0, 20) {}
+        assert_eq!(w.lines.len(), 20);
+        // New folds or layout start over.
+        w.sync((4, 1, 0), false);
         assert!(w.lines.is_empty());
     }
 

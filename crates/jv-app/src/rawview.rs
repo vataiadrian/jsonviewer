@@ -56,6 +56,8 @@ pub struct RawState {
     timing: Option<(usize, u128, u128, u128)>,
     /// The search hits' rows, for their ticks on the scrollbar.
     pub(crate) hit_marks: crate::search_marks::HitMarks,
+    /// Minimap of the rows, like the formatted view's.
+    pub(crate) minimap: crate::minimap::Minimap,
 }
 
 impl RawState {
@@ -232,6 +234,49 @@ fn cells(bytes: &[u8]) -> Vec<(u32, char)> {
     out
 }
 
+/// Bytes of a row read for its minimap line (more would be past the minimap's edge).
+const MINI_BYTES: u64 = 512;
+
+/// `n` rows from row `first` as minimap lines, colored like the text.
+fn mini_rows(
+    src: &EditedSource,
+    text: RawText<'_>,
+    rows: &Rows,
+    first: u64,
+    n: usize,
+) -> Vec<crate::minimap::MiniLine> {
+    let mut out = Vec::with_capacity(n);
+    let mut in_string = false;
+    let mut prev_line = None;
+    for row in rows_from(text, rows, first).take(n) {
+        if row.k == 0 || prev_line != Some(row.line) {
+            in_string = false;
+        }
+        prev_line = Some(row.line);
+        let end = content_end(src, &row).min(row.start + MINI_BYTES);
+        let bytes = src.read_range(row.start, end);
+        let (spans, open) = lex(&bytes, in_string);
+        in_string = open;
+        let mut m = crate::minimap::MiniLine::default();
+        let mut si = 0usize;
+        for (col, (o, c)) in cells(&bytes).into_iter().enumerate() {
+            let o = o as usize;
+            while spans.get(si).is_some_and(|s| s.1.end <= o) {
+                si += 1;
+            }
+            let t = match spans.get(si) {
+                Some((t, r)) if r.start <= o => *t,
+                _ => Tok::Punct,
+            };
+            if !m.push(t, col, c) {
+                break;
+            }
+        }
+        out.push(m);
+    }
+    out
+}
+
 /// End of the row's visible content: a line's last row stops before a `\r` of its `\r\n`.
 fn content_end(src: &EditedSource, row: &Row) -> u64 {
     if row.last
@@ -399,6 +444,37 @@ impl OpenDoc {
         self.raw.hit_marks = marks;
     }
 
+    /// The minimap (`hovered` given) or the structure strip in the scrollbar (`strip` given).
+    fn raw_minimap(
+        &mut self,
+        ui: &Ui,
+        pal: &Palette,
+        view_rows: u64,
+        hovered: Option<bool>,
+        strip: Option<Rect>,
+    ) {
+        let mut mm = std::mem::take(&mut self.raw.minimap);
+        if let Some(((_, wb), rows)) = self.raw.rows.as_ref() {
+            let total = rows.total();
+            // The edits (in place, see the minimap), the wrap width, and not the formatted view.
+            let map = &self.src.map;
+            let key = (map.version.wrapping_shl(24) ^ map.add.len() as u64, *wb, 2);
+            let indexing = !self.skel.complete;
+            let mut lines = |v, n| mini_rows(&self.src, self.raw_text(), rows, v, n);
+            if let Some(h) = hovered {
+                let cursor = self.raw_row_of(self.raw.caret).unwrap_or(u64::MAX);
+                let top = self.raw.top;
+                mm.paint(
+                    ui, &mut lines, key, indexing, pal, top, view_rows, total, cursor, h,
+                );
+            }
+            if let Some(r) = strip {
+                mm.paint_strip(ui, r, &mut lines, key, indexing, pal, total);
+            }
+        }
+        self.raw.minimap = mm;
+    }
+
     fn raw_row_of(&self, off: u64) -> Option<u64> {
         let rows = &self.raw.rows.as_ref()?.1;
         row_of_offset(&self.raw_text(), rows, off)
@@ -510,8 +586,16 @@ impl OpenDoc {
         let cw = ui.ctx().fonts_mut(|f| f.glyph_width(&font, 'x')).max(1.0);
         let digits = (self.src.len() / 40 + 1).to_string().len().max(3) as f32;
         let gutter_w = digits * cw + GUTTER_PAD;
+        let mm_w = self
+            .raw
+            .minimap
+            .width(full.width() - gutter_w - SCROLLBAR_W);
         let text_rect = Rect::from_min_max(
             Pos2::new(full.min.x + gutter_w, full.min.y),
+            Pos2::new(full.max.x - SCROLLBAR_W - mm_w, full.max.y),
+        );
+        let mm_rect = Rect::from_min_max(
+            Pos2::new(text_rect.right(), full.min.y),
             Pos2::new(full.max.x - SCROLLBAR_W, full.max.y),
         );
         let sb_rect = Rect::from_min_max(Pos2::new(full.max.x - SCROLLBAR_W, full.min.y), full.max);
@@ -570,7 +654,16 @@ impl OpenDoc {
         // Scrolling: wheel, scrollbar.
         let total = self.raw.rows.as_ref().map_or(1, |r| r.1.total());
         let max_top = total.saturating_sub(full_rows);
-        if resp.hovered() {
+        let (mm_top, mm) = if mm_w > 0.0 {
+            let (t, r) = self
+                .raw
+                .minimap
+                .interact(ui, mm_rect, self.raw.top, full_rows, total);
+            (t, Some(r))
+        } else {
+            (None, None)
+        };
+        if resp.hovered() || mm.as_ref().is_some_and(|m| m.hovered()) {
             let (dx, dy, shift) = ui.input(|i| {
                 (
                     i.smooth_scroll_delta.x,
@@ -598,6 +691,10 @@ impl OpenDoc {
         {
             let t = ((p.y - sb_rect.top()) / sb_rect.height()).clamp(0.0, 1.0);
             self.raw.top = ((t * total as f32) as u64).min(max_top);
+            self.raw.frac = 0.0;
+        }
+        if let Some(t) = mm_top {
+            self.raw.top = t;
             self.raw.frac = 0.0;
         }
 
@@ -832,7 +929,13 @@ impl OpenDoc {
             }
             painter.add(text);
         }
-        // Scrollbar thumb.
+        if let Some(r) = &mm {
+            self.raw_minimap(ui, pal, full_rows, Some(r.hovered()), None);
+        }
+        // Scrollbar: the structure strip, the thumb.
+        if total > full_rows {
+            self.raw_minimap(ui, pal, full_rows, None, Some(sb_rect));
+        }
         if total > full_rows {
             let h = (sb_rect.height() * full_rows as f32 / total as f32).max(16.0);
             let t = self.raw.top as f32 / max_top.max(1) as f32;
@@ -847,6 +950,17 @@ impl OpenDoc {
             );
         }
         self.raw_hit_ticks(ui, sb_rect, total, hits);
+        resp.context_menu(|ui| {
+            let label = if self.raw.minimap.off {
+                "Show minimap"
+            } else {
+                "Hide minimap"
+            };
+            if ui.button(label).clicked() {
+                self.raw.minimap.off = !self.raw.minimap.off;
+                ui.close();
+            }
+        });
         if n_inputs > 0 || moved {
             self.raw.timing = Some((n_inputs, edit_us, prep_us, t_paint.elapsed().as_micros()));
         }

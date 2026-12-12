@@ -2087,7 +2087,6 @@ fn paint_minimap(
     let full_of = |v| st.full_of(v);
     let folds = Folds {
         set: &st.folds,
-        generation: st.fold_gen,
         full_of: &full_of,
     };
     // What the lines say changes with the edits only: the document's own version also moves
@@ -2095,14 +2094,16 @@ fn paint_minimap(
     let map = &cx.doc.src.map;
     let version = map.version.wrapping_shl(24) ^ map.add.len() as u64;
     let (doc, l) = (cx.doc, cx.l);
+    let key = (version, st.fold_gen, u64::from(l.inline));
+    let mut lines = |v, n| crate::minimap::formatted_lines(doc, &folds, l, v, n);
     if let Some(h) = hovered {
         let cursor = st.cursor.line;
         mm.paint(
-            ui, doc, &folds, l, version, indexing, pal, st.top, rows, total, cursor, h,
+            ui, &mut lines, key, indexing, pal, st.top, rows, total, cursor, h,
         );
     }
     if let Some(r) = strip {
-        mm.paint_strip(ui, r, doc, &folds, l, version, indexing, pal, total);
+        mm.paint_strip(ui, r, &mut lines, key, indexing, pal, total);
     }
     cx.st.minimap = mm;
 }
