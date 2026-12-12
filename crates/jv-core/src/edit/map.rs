@@ -1220,6 +1220,14 @@ impl EditMap {
     /// Apply a stored transaction (redo, sidecar replay). `Err`: it does not fit (nothing is
     /// changed then).
     pub fn apply_forward(&mut self, txn: &Txn) -> Result<(), String> {
+        self.apply_forward_as(txn, false)
+    }
+
+    /// [`Self::apply_forward`]; `redo`: the step comes off this map's own redo stack, so the
+    /// bytes it removes are the ones it recorded even where they are held by other pieces (a
+    /// step from before a save, redone from the undo stash, put its bytes back as copies:
+    /// the steps after it find those copies, not the saved file's pieces).
+    fn apply_forward_as(&mut self, txn: &Txn, redo: bool) -> Result<(), String> {
         let len = self.len();
         if txn.splices.is_empty()
             || !txn.well_ordered()
@@ -1232,12 +1240,17 @@ impl EditMap {
         }
         let before = self.pieces.clone();
         let removed = self.pieces.splice_many(&txn.forward());
-        let same = if txn.seq <= self.rebased_upto {
-            // Made before a save: the same bytes, now in the saved file.
+        let by_len = || {
             removed
                 .iter()
                 .map(|v| v.iter().map(|p| p.len).sum::<u64>())
                 .eq(txn.splices.iter().rev().map(Splice::removed_len))
+        };
+        let same = if redo {
+            by_len()
+        } else if txn.seq <= self.rebased_upto {
+            // Made before a save: the same bytes, now in the saved file.
+            by_len()
         } else {
             removed
                 .iter()
@@ -1343,7 +1356,9 @@ impl EditMap {
             self.redo.push(t);
             return None;
         }
-        if self.apply_forward(&t).is_err() {
+        if self.apply_forward_as(&t, true).is_err() {
+            // The step stays redoable (it was dropped before).
+            self.redo.push(t);
             return None;
         }
         self.typing = None;
