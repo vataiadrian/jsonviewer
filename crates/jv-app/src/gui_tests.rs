@@ -2743,7 +2743,10 @@ fn the_editable_view_follows_the_selection() {
     h.state_mut().doc.as_mut().unwrap().raw.caret = start_of("\"a\"") + 2;
     h.state_mut().doc.as_mut().unwrap().raw.anchor = None;
     h.run_steps(2);
-    assert_eq!(h.state().doc.as_ref().unwrap().view.selected, Some(vec![0, 0]));
+    assert_eq!(
+        h.state().doc.as_ref().unwrap().view.selected,
+        Some(vec![0, 0])
+    );
     h.state_mut().formatted = Some(true);
     h.run_steps(3);
     assert_eq!(

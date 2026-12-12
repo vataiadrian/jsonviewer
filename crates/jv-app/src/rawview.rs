@@ -1010,11 +1010,11 @@ impl OpenDoc {
             };
             self.raw.caret = start.min(len);
             self.raw.anchor = None;
+            self.raw.published = Some(self.raw.caret);
         } else {
             return false;
         }
         self.raw.synced = self.view.selected.clone();
-        self.raw.published = Some(self.raw.caret);
         self.raw.goal = None;
         if let Some(r) = self.raw_row_of(self.raw.caret)
             && (r < self.raw.top || r >= self.raw.top + full_rows)
