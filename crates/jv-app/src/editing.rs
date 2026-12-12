@@ -130,6 +130,9 @@ pub struct EditState {
     /// (edit version, the document has the file's bytes): [`is_dirty`]'s cache.
     same_as_file: std::cell::Cell<Option<(u64, bool)>>,
     writer: Option<SidecarWriter>,
+    /// Steps up to this sequence number are not in the sidecar (made before it was started):
+    /// undoing or redoing one starts it over ([`OpenDoc::restart_journal`]).
+    floor: u64,
     /// Held with the writer: no other window writes the same file's sidecar meanwhile.
     session: Option<SessionLock>,
     guard: Option<BaseGuard>,
@@ -554,6 +557,7 @@ impl OpenDoc {
         }
         // No sidecar refers to it: it goes with the history.
         self.src.map.keep_spill(false);
+        self.edit.floor = self.src.map.last_seq();
         self.edit.session = None;
         self.edit.header = None;
         self.edit.content_crc = None;
@@ -832,29 +836,63 @@ impl OpenDoc {
         let label = self.src.map.last_label().map(str::to_owned)?;
         let seq = self.src.map.applied().last().map(|t| t.seq)?;
         let rows = self.src.undo()?;
-        if let Some(w) = self.edit.writer.as_mut() {
-            let _ = w.log_undo(seq);
-        }
-        if self.src.map.pending() == 0 {
-            self.close_session();
+        if self.unjournaled(seq) {
+            self.restart_journal();
+        } else {
+            if let Some(w) = self.edit.writer.as_mut() {
+                let _ = w.log_undo(seq);
+            }
+            if self.src.map.pending() == 0 {
+                // Everything undone: the sidecar goes, unless the document still differs
+                // from the file (undone past a save earlier).
+                self.restart_journal();
+            }
         }
         self.after_edit(&rows);
         Some(label)
     }
 
+    /// Whether the sidecar cannot replay an undo or redo of step `seq`: there is none, the
+    /// step was made before it was started (it holds neither the step nor its undo), or before
+    /// the last save (its bytes come from the undo stash, and the saved file may already hold
+    /// it).
+    fn unjournaled(&self, seq: u64) -> bool {
+        self.edit.writer.is_none() || seq <= self.edit.floor || self.src.map.before_save(seq)
+    }
+
+    /// After an undo or redo the sidecar cannot replay: it starts over with the whole
+    /// difference from the file as one step, or goes away when there is none. (Logging a
+    /// pre-save step as it was recorded applied it a second time on recovery; a redo record
+    /// for a step undone before the sidecar was started stopped the replay.)
+    fn restart_journal(&mut self) {
+        self.close_session();
+        if !is_dirty(self) {
+            return;
+        }
+        let Some(base) = self.src.map.journal_base() else {
+            return;
+        };
+        if self.open_session().is_err() {
+            return;
+        }
+        let logged = match self.edit.writer.as_mut() {
+            Some(w) => w.log_txn(&self.src.map.add, &base),
+            None => return,
+        };
+        if logged.is_err() {
+            // Spilled bytes (or a full disk): no recovery for these changes, rather than a
+            // wrong one.
+            self.close_session();
+        }
+        self.edit.floor = self.src.map.last_seq();
+    }
+
     /// Redo. `Some(label)` if there was anything to redo.
     pub fn redo_edit(&mut self) -> Option<String> {
-        let fresh = self.edit.writer.is_none();
         let rows = self.src.redo()?;
         let t = self.src.map.applied().last().cloned()?;
-        if fresh {
-            // The sidecar was deleted when everything was undone: recreate it with this
-            // transaction.
-            if self.open_session().is_ok()
-                && let Some(w) = self.edit.writer.as_mut()
-            {
-                let _ = w.log_txn(&self.src.map.add, &t);
-            }
+        if self.unjournaled(t.seq) {
+            self.restart_journal();
         } else if let Some(w) = self.edit.writer.as_mut() {
             let _ = w.log_redo(t.seq);
         }

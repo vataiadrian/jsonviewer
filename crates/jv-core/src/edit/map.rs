@@ -715,6 +715,57 @@ impl EditMap {
         &self.undo
     }
 
+    /// Whether step `seq` was made before the last save. Undoing or redoing one changes the
+    /// document against a file the journal does not describe it from (its bytes come from the
+    /// undo stash): the journal is started over from [`Self::journal_base`].
+    pub fn before_save(&self, seq: u64) -> bool {
+        seq <= self.rebased_upto
+    }
+
+    /// The latest sequence number handed out (0: none yet).
+    pub fn last_seq(&self) -> u64 {
+        self.next_seq.saturating_sub(1)
+    }
+
+    /// The document as one step from the saved file (replace it all with the current pieces),
+    /// for a journal started over after an undo or redo past the save: replayed on the saved
+    /// file it gives the document, whatever history led there (that history's stash does not
+    /// survive a crash anyway). Takes a sequence number of its own. `None`: no edit in effect.
+    pub fn journal_base(&mut self) -> Option<Txn> {
+        if self.pieces.is_identity() {
+            return None;
+        }
+        let file = self.pieces.base_len();
+        let removed = if file > 0 {
+            vec![Piece {
+                buf: Buf::Orig,
+                start: 0,
+                len: file,
+            }]
+        } else {
+            Vec::new()
+        };
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        Some(Txn {
+            seq,
+            splices: vec![Splice {
+                at: 0,
+                removed,
+                inserted: self.pieces.pieces().to_vec(),
+            }],
+            reanchored: Vec::new(),
+            extras_removed: Vec::new(),
+            committed_reanchored: Vec::new(),
+            committed_extras_removed: Vec::new(),
+            deltas: Vec::new(),
+            extras: Vec::new(),
+            overlays: Vec::new(),
+            rows: Vec::new(),
+            label: "Changes since the last save".into(),
+        })
+    }
+
     /// The step the next redo re-applies (the last one undone).
     pub fn last_undone(&self) -> Option<&Txn> {
         self.redo.last()

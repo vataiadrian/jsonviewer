@@ -2763,3 +2763,188 @@ fn the_editable_view_follows_the_selection() {
     );
     assert!(!h.state().doc.as_ref().unwrap().src.map.is_dirty());
 }
+
+/// QA: a pure insertion from before a save, undone past the save and redone, is journaled as a
+/// transaction against the SAVED file (which already holds it); a further edit makes the
+/// document dirty, a crash keeps the sidecar, and the reopen replays the insertion twice.
+#[test]
+fn qa_redo_past_a_save_then_crash_restores_the_document() {
+    let f = fixture("qa-redo-past-save.json", "[1]\n");
+    let mut h = harness(Some(f.clone()));
+    settle(&mut h, "index finished", indexed);
+    h.state_mut().text_view = true;
+    h.state_mut().formatted = Some(false);
+    h.run_steps(3);
+    h.event(egui::Event::Text("x".into()));
+    h.run_steps(3);
+    assert!(h.state().doc.as_ref().unwrap().src.map.is_dirty());
+    h.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    settle(&mut h, "save started", |a| {
+        a.save.is_some() || std::fs::read_to_string(&f).is_ok_and(|s| s != "[1]\n")
+    });
+    settle(&mut h, "saved", |a| saved(a) && indexed(a));
+    let disk = std::fs::read(&f).unwrap();
+    eprintln!("QA disk after save {:?}", String::from_utf8_lossy(&disk));
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    settle(&mut h, "undone past the save", |a| {
+        a.doc.as_ref().is_some_and(|d| d.src.map.is_dirty())
+    });
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Y);
+    settle(&mut h, "redone", |a| {
+        a.doc.as_ref().is_some_and(|d| !d.src.map.is_dirty())
+    });
+    h.state_mut().text_view = true;
+    h.state_mut().formatted = Some(false);
+    h.run_steps(3);
+    h.event(egui::Event::Text("z".into()));
+    h.run_steps(3);
+    let d = h.state().doc.as_ref().unwrap();
+    let want = d.src.read_range(0, d.src.len()).into_owned();
+    eprintln!(
+        "QA doc before the crash {:?}",
+        String::from_utf8_lossy(&want)
+    );
+    assert!(d.src.map.is_dirty());
+    drop(h);
+    assert!(sidecar_of(&f).exists());
+    let mut h = harness(Some(f.clone()));
+    settle(&mut h, "reopened", indexed);
+    let got = match h.state().doc.as_ref() {
+        Some(d) => d.src.read_range(0, d.src.len()).into_owned(),
+        None => Vec::new(),
+    };
+    eprintln!(
+        "QA restored {:?} restored-bar {} error {:?}",
+        String::from_utf8_lossy(&got),
+        h.state().restored.is_some(),
+        h.state().error
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&got),
+        String::from_utf8_lossy(&want),
+        "the crash recovery restores the document as it was"
+    );
+}
+
+/// QA: the same with a step after the save that removes the pre-save step's bytes (the redo
+/// this branch fixed): Txn(A) replays twice and the Redo(B) record no longer fits.
+#[test]
+fn qa_redo_two_steps_past_a_save_then_crash() {
+    let f = fixture("qa-redo-past-save-2.json", "[1]\n");
+    let mut h = harness(Some(f.clone()));
+    settle(&mut h, "index finished", indexed);
+    h.state_mut().text_view = true;
+    h.state_mut().formatted = Some(false);
+    h.run_steps(3);
+    h.event(egui::Event::Text("x".into()));
+    h.run_steps(3);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    settle(&mut h, "save started", |a| {
+        a.save.is_some() || std::fs::read_to_string(&f).is_ok_and(|s| s != "[1]\n")
+    });
+    settle(&mut h, "saved", |a| saved(a) && indexed(a));
+    h.state_mut().text_view = true;
+    h.state_mut().formatted = Some(false);
+    h.run_steps(3);
+    let d = h.state_mut().doc.as_mut().unwrap();
+    d.commit_text(0, 1, b"", jv_core::edit::map::Group::New)
+        .unwrap();
+    h.run_steps(3);
+    for k in [Key::Z, Key::Z, Key::Y, Key::Y] {
+        h.key_press_modifiers(Modifiers::COMMAND, k);
+        h.run_steps(4);
+        let d = h.state().doc.as_ref().unwrap();
+        eprintln!(
+            "QA after {k:?}: {:?} ({})",
+            String::from_utf8_lossy(&d.src.read_range(0, d.src.len())),
+            status(h.state())
+        );
+    }
+    let d = h.state().doc.as_ref().unwrap();
+    let want = d.src.read_range(0, d.src.len()).into_owned();
+    assert!(d.src.map.is_dirty());
+    drop(h);
+    let mut h = harness(Some(f.clone()));
+    settle(&mut h, "reopened", indexed);
+    let got = match h.state().doc.as_ref() {
+        Some(d) => d.src.read_range(0, d.src.len()).into_owned(),
+        None => Vec::new(),
+    };
+    eprintln!(
+        "QA restored {:?} want {:?} status {:?}",
+        String::from_utf8_lossy(&got),
+        String::from_utf8_lossy(&want),
+        status(h.state())
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&got),
+        String::from_utf8_lossy(&want)
+    );
+}
+
+/// Steps in the editable view (`^S` save, `^Z` undo, `^Y` redo, `<` backspace, anything else
+/// typed), then a crash: reopening restores exactly the document as it was (or the file, when
+/// nothing was unsaved).
+fn crash_after(name: &str, steps: &[&str]) {
+    let f = fixture(name, "[1]\n");
+    let mut h = harness(Some(f.clone()));
+    settle(&mut h, "index finished", indexed);
+    h.state_mut().text_view = true;
+    h.state_mut().formatted = Some(false);
+    h.run_steps(3);
+    for &s in steps {
+        match s {
+            "^S" => {
+                let before = std::fs::read(&f).unwrap();
+                h.key_press_modifiers(Modifiers::COMMAND, Key::S);
+                settle(&mut h, "save started", |a| {
+                    a.save.is_some() || std::fs::read(&f).is_ok_and(|b| b != before)
+                });
+                settle(&mut h, "saved", |a| saved(a) && indexed(a));
+                h.state_mut().text_view = true;
+                h.state_mut().formatted = Some(false);
+                h.run_steps(3);
+            }
+            "^Z" => h.key_press_modifiers(Modifiers::COMMAND, Key::Z),
+            "^Y" => h.key_press_modifiers(Modifiers::COMMAND, Key::Y),
+            "<" => h.key_press(Key::Backspace),
+            "Home" => h.key_press(Key::Home),
+            t => h.event(egui::Event::Text(t.into())),
+        }
+        h.run_steps(3);
+    }
+    let d = h.state().doc.as_ref().unwrap();
+    let want = String::from_utf8_lossy(&d.src.read_range(0, d.src.len())).into_owned();
+    drop(h);
+    let mut h = harness(Some(f.clone()));
+    settle(&mut h, "reopened", indexed);
+    let d = h.state().doc.as_ref().unwrap();
+    let got = String::from_utf8_lossy(&d.src.read_range(0, d.src.len())).into_owned();
+    assert_eq!(got, want, "{steps:?}: restored {:?}", h.state().error);
+}
+
+/// Undo and redo past a save, in every order, then a crash.
+#[test]
+fn crash_recovery_after_undo_and_redo_past_a_save() {
+    for (i, steps) in [
+        &["x", "^S", "^Z"][..],
+        &["x", "^S", "^Z", "z"],
+        &["x", "^S", "^Z", "^Y", "z"],
+        &["x", "^S", "<", "^Z", "^Z", "^Y"],
+        &["x", "^S", "<", "^Z", "^Z", "^Y", "^Y"],
+        &["x", "^S", "^Z", "z", "^Z"],
+        &["x", "^S", "^Z", "z", "^Z", "^Y"],
+        &["x", "^S", "y", "^S", "^Z", "^Z", "q"],
+        &["x", "^S", "y", "^Z", "^Z", "^Y"],
+        // No save: everything undone (the sidecar goes), then redone step by step.
+        &["x", "Home", "y", "^Z", "^Z", "^Y", "^Y"],
+        &["x", "Home", "y", "^Z", "^Z", "^Y", "^Y", "^Z"],
+        &["x", "Home", "y", "^Z", "^Z", "^Y", "q"],
+        &["x", "^S", "^Z", "^Y", "Home", "q", "^Z", "^Z", "^Y", "^Y"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        crash_after(&format!("crash-past-save-{i}.json"), steps);
+    }
+}
