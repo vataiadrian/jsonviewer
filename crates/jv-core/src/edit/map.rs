@@ -638,6 +638,9 @@ pub struct EditMap {
     spill_end: u64,
     /// [`Self::keep_spill`]: also applies to a spill file attached later.
     spill_keep: bool,
+    /// The spans of the spill file the document took in: (start, len, CRC32). A sidecar names
+    /// them before a transaction with spilled pieces ([`Self::adopt_spill_spans`] on replay).
+    spill_spans: Vec<(u64, u64, u32)>,
 }
 
 impl EditMap {
@@ -662,6 +665,7 @@ impl EditMap {
             spill: self.spill.clone(),
             spill_end: self.spill_end,
             spill_keep: self.spill_keep,
+            spill_spans: self.spill_spans.clone(),
         }
     }
 
@@ -685,6 +689,7 @@ impl EditMap {
             spill: None,
             spill_end: 0,
             spill_keep: false,
+            spill_spans: Vec::new(),
         }
     }
 
@@ -737,9 +742,39 @@ impl EditMap {
         self.next_seq = self.next_seq.max(n);
     }
 
-    /// Whether a piece refers to the spill file (a sidecar transaction cannot name it).
+    /// Whether a piece refers to the spill file.
     pub fn has_spill_pieces(&self) -> bool {
         self.pieces.pieces().iter().any(|p| p.buf == Buf::Spill)
+    }
+
+    /// The spill file's spans the document took in: (start, len, CRC32).
+    pub fn spill_spans(&self) -> &[(u64, u64, u32)] {
+        &self.spill_spans
+    }
+
+    /// Sidecar replay: attaches the spill file at `path` and takes in `spans` (checked against
+    /// their CRCs: a torn spill file is an error, never wrong bytes), so transactions with
+    /// spilled pieces can be applied.
+    pub fn adopt_spill_spans(
+        &mut self,
+        path: &std::path::Path,
+        spans: &[(u64, u64, u32)],
+    ) -> Result<(), String> {
+        self.attach_spill(path)
+            .map_err(|e| format!("the spill file cannot be opened: {e}"))?;
+        let f = self.spill.clone().ok_or("no spill file")?;
+        for &(start, len, crc) in spans {
+            match f.crc_of(start, len) {
+                Ok(c) if c == crc => {}
+                _ => return Err("the spill file does not hold the edit's bytes".to_owned()),
+            }
+            let _ = f.index_span(start, len);
+            self.spill_end = self.spill_end.max(start + len);
+            if !self.spill_spans.contains(&(start, len, crc)) {
+                self.spill_spans.push((start, len, crc));
+            }
+        }
+        Ok(())
     }
 
     /// Takes back the step just made (it could not be journaled): as if it never happened,
@@ -1106,6 +1141,10 @@ impl EditMap {
             });
         }
         self.spill_end = self.spill_end.max(span.start + span.len);
+        let known = (span.start, span.len, span.crc);
+        if span.len > 0 && !self.spill_spans.contains(&known) {
+            self.spill_spans.push(known);
+        }
         let aligned = span.start.is_multiple_of(SPILL_BLOCK);
         if let Some(s) = &self.spill {
             if aligned && !span.lf.is_empty() {

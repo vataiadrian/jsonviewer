@@ -501,6 +501,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join(name);
         std::fs::write(&p, text).unwrap();
+        // A process id can come back: an earlier run's sidecar would be restored.
+        let _ = std::fs::remove_file(jv_core::edit::sidecar::beside(&p));
         let cfg = IndexConfig::new(format);
         let skel = jv_core::index::index_slice(text.as_bytes(), &cfg).unwrap();
         let src = EditedSource::new(Source::open(&p, SrcMode::Pread).unwrap());

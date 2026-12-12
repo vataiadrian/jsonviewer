@@ -3361,3 +3361,116 @@ fn qa3_multi_crash_random() {
         fails.join("\n")
     );
 }
+
+/// QA probe: Format Document through the spill, value edits, save, undo past the save, crash.
+fn qasp_run(name: &str, steps: &[&str]) -> Result<(), String> {
+    let mut body = Vec::new();
+    minified(FORMAT_IN_MEMORY + (1 << 20), &mut body);
+    let f = fixture(name, std::str::from_utf8(&body).unwrap());
+    let spill = spill_of(&f);
+    let side = sidecar_of(&f);
+    let _ = std::fs::remove_file(&spill);
+    let _ = std::fs::remove_file(&side);
+    let mut h = harness(Some(f.clone()));
+    settle(&mut h, "index finished", indexed);
+    fn text(a: &App) -> Vec<u8> {
+        let d = a.doc.as_ref().unwrap();
+        d.src.read_range(0, d.src.len()).to_vec()
+    }
+    let mut v = 100;
+    for (i, &s) in steps.iter().enumerate() {
+        match s {
+            "F" => press_format(&mut h),
+            "S" => {
+                if !crate::editing::is_dirty(h.state().doc.as_ref().unwrap()) {
+                    continue;
+                }
+                h.key_press_modifiers(Modifiers::COMMAND, Key::S);
+                settle(&mut h, "saved", |a| saved(a) && indexed(a));
+            }
+            "Z" => {
+                h.state_mut().doc.as_mut().unwrap().undo_edit();
+            }
+            "Y" => {
+                h.state_mut().doc.as_mut().unwrap().redo_edit();
+            }
+            "!" => {
+                let want = text(h.state());
+                let d = h.state().doc.as_ref().unwrap();
+                let dirty = crate::editing::is_dirty(d);
+                let unj = false;
+                let _ = d.flush_sidecar();
+                drop(h);
+                let (sd, sp) = (side.exists(), spill.exists());
+                h = harness(Some(f.clone()));
+                settle(&mut h, "reopened", indexed);
+                let got = text(h.state());
+                let c = h
+                    .state()
+                    .doc
+                    .as_ref()
+                    .unwrap()
+                    .edit
+                    .conflict
+                    .as_ref()
+                    .map(|c| c.reason.clone());
+                if got != want || c.is_some() {
+                    return Err(format!(
+                        "{steps:?} @{i}: restored {} bytes want {} (dirty {dirty} unj {unj} sidecar {sd} spill {sp}) conflict {c:?}",
+                        got.len(),
+                        want.len()
+                    ));
+                }
+            }
+            k => {
+                let idx: u64 = k[1..].parse().unwrap();
+                v += 1;
+                let r =
+                    h.state_mut()
+                        .doc
+                        .as_mut()
+                        .unwrap()
+                        .commit(&jv_core::edit::ops::Op::Replace {
+                            path: vec![0, idx, 0],
+                            value: v.to_string(),
+                        });
+                if let Err(e) = r {
+                    return Err(format!("{steps:?} @{i}: value edit refused: {e}"));
+                }
+            }
+        }
+        h.run_steps(2);
+    }
+    drop(h);
+    let (sd, sp) = (side.exists(), spill.exists());
+    let _ = std::fs::remove_file(&side);
+    let _ = std::fs::remove_file(&spill);
+    if sd && !sp {
+        return Err(format!("{steps:?}: sidecar left without its spill file"));
+    }
+    Ok(())
+}
+
+#[test]
+fn qasp_save_paths() {
+    let cases: &[&[&str]] = &[
+        &["F", "V0", "S", "Z", "V1", "!"],
+        &["F", "V0", "S", "Z", "Z", "Y", "V1", "!"],
+        &["F", "S", "Z", "Y", "V1", "!", "V2", "!"],
+        &["F", "V0", "S", "Z", "Z", "!", "Y", "Y", "!"],
+        &[
+            "F", "V0", "S", "F", "V3", "Z", "Z", "Z", "V2", "!", "Z", "!",
+        ],
+        &["F", "S", "F", "S", "Z", "Z", "V1", "!"],
+        &["F", "V0", "!", "S", "Z", "V5", "!"],
+        &["F", "V0", "S", "Z", "Y", "!"],
+    ];
+    let mut fails = Vec::new();
+    for (i, c) in cases.iter().enumerate() {
+        if let Err(e) = qasp_run(&format!("qasp-{i}.json"), c) {
+            eprintln!("QASP FAIL {i}: {e}");
+            fails.push(e);
+        }
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}

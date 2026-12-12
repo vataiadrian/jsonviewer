@@ -1749,6 +1749,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join(name);
         std::fs::write(&p, content).unwrap();
+        // A process id can come back: an earlier run's sidecar would be restored.
+        let _ = std::fs::remove_file(jv_core::edit::sidecar::beside(&p));
         let mut d = OpenDoc::open(&p, jv_core::source::Mode::Pread, Arc::new(|| {})).unwrap();
         let t = Instant::now();
         while d.indexing() && t.elapsed() < Duration::from_secs(10) {
@@ -1905,6 +1907,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("result.json");
         std::fs::write(&f, "{\"a\": [1,\n 2]}").unwrap();
+        // A process id can come back: an earlier run's sidecar would be restored.
+        let _ = std::fs::remove_file(jv_core::edit::sidecar::beside(&f));
         assert_eq!(read_replacement(&f, false).unwrap(), "{\"a\": [1,\n 2]}");
         assert!(!read_replacement(&f, true).unwrap().contains('\n'));
         std::fs::write(&f, "{\"a\": }").unwrap();

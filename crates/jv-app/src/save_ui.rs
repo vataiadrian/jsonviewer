@@ -395,6 +395,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("s.json");
         std::fs::write(&p, b"[1,2,3]").unwrap();
+        // A process id can come back: an earlier run's sidecar would be restored.
+        let _ = std::fs::remove_file(jv_core::edit::sidecar::beside(&p));
         let input = SaveInput {
             path: p.clone(),
             base_len: 7,
