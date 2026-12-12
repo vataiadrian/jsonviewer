@@ -54,6 +54,8 @@ pub struct RawState {
     pub status: Option<String>,
     /// This frame's work, when it handled input: (inputs, edit, line index, paint) in µs.
     timing: Option<(usize, u128, u128, u128)>,
+    /// The search hits' rows, for their ticks on the scrollbar.
+    pub(crate) hit_marks: crate::search_marks::HitMarks,
 }
 
 impl RawState {
@@ -367,6 +369,36 @@ impl OpenDoc {
         rows_from(self.raw_text(), rows, r).next()
     }
 
+    /// The search hits as ticks on the scrollbar track `rect` (`total` rows). A hit's row
+    /// comes from the line index, so they are cheap here.
+    fn raw_hit_ticks(
+        &mut self,
+        ui: &Ui,
+        rect: Rect,
+        total: u64,
+        hits: crate::search_marks::Hits<'_>,
+    ) {
+        if hits.hidden || (hits.all.is_empty() && self.raw.hit_marks.is_empty()) {
+            return;
+        }
+        let map = &self.src.map;
+        let wb = self.raw.rows.as_ref().map_or(0, |r| r.0.1);
+        let key = (hits.search, map.version, map.add.len(), wb, true);
+        let track = crate::search_marks::Track {
+            total,
+            height: rect.height(),
+        };
+        let mut marks = std::mem::take(&mut self.raw.hit_marks);
+        let done = marks.update(hits, key, self.skel.indexed_until, track, |off| {
+            self.raw_row_of(off)
+        });
+        if !done {
+            ui.ctx().request_repaint();
+        }
+        marks.paint(ui, rect, total, hits.current);
+        self.raw.hit_marks = marks;
+    }
+
     fn raw_row_of(&self, off: u64) -> Option<u64> {
         let rows = &self.raw.rows.as_ref()?.1;
         row_of_offset(&self.raw_text(), rows, off)
@@ -465,7 +497,13 @@ impl OpenDoc {
     }
 
     /// Draws the raw text view and handles its input.
-    pub fn show_raw(&mut self, ui: &mut Ui, pal: &Palette, keyboard: bool) -> Vec<TreeAction> {
+    pub fn show_raw(
+        &mut self,
+        ui: &mut Ui,
+        pal: &Palette,
+        keyboard: bool,
+        hits: crate::search_marks::Hits<'_>,
+    ) -> Vec<TreeAction> {
         let mut actions = Vec::new();
         let full = ui.available_rect_before_wrap();
         let font = FontId::monospace(FONT);
@@ -808,6 +846,7 @@ impl OpenDoc {
                 pal.dim.gamma_multiply(0.5),
             );
         }
+        self.raw_hit_ticks(ui, sb_rect, total, hits);
         if n_inputs > 0 || moved {
             self.raw.timing = Some((n_inputs, edit_us, prep_us, t_paint.elapsed().as_micros()));
         }
