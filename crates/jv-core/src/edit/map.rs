@@ -492,6 +492,15 @@ impl Txn {
         self.splices.len() != 1 || self.rows.len() != 1
     }
 
+    /// Whether a piece it removes or inserts is in the spill file (a sidecar transaction cannot
+    /// name it).
+    pub fn touches_spill(&self) -> bool {
+        self.splices
+            .iter()
+            .flat_map(|s| s.removed.iter().chain(&s.inserted))
+            .any(|p| p.buf == Buf::Spill)
+    }
+
     /// A text edit (no row-model adjustment; every value-level operation has one).
     pub fn is_text(&self) -> bool {
         self.rows.is_empty()
@@ -731,6 +740,19 @@ impl EditMap {
     /// Whether a piece refers to the spill file (a sidecar transaction cannot name it).
     pub fn has_spill_pieces(&self) -> bool {
         self.pieces.pieces().iter().any(|p| p.buf == Buf::Spill)
+    }
+
+    /// Takes back the step just made (it could not be journaled): as if it never happened,
+    /// its sequence number included (a sidecar replay numbers later text edits without it).
+    pub fn retract(&mut self) {
+        if self.undo().is_none() {
+            return;
+        }
+        if let Some(t) = self.redo.pop()
+            && t.seq + 1 == self.next_seq
+        {
+            self.next_seq = t.seq;
+        }
     }
 
     /// The latest sequence number handed out (0: none yet).

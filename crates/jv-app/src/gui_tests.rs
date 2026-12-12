@@ -3199,3 +3199,165 @@ fn qa_restart_cost_past_a_save() {
         "big undo past a save not restored"
     );
 }
+
+// ---- QA3 (crash, reopen, continue) ----
+
+/// Steps as in `qa_crash_after`, plus "!" = crash and reopen in the middle (the restored
+/// document must equal the one before; the work continues on it). A final crash at the end.
+fn qa3_multi_crash(name: &str, steps: &[&str]) -> Result<(), String> {
+    let body = std::env::var("QA_BODY").unwrap_or_else(|_| "[1]\n".into());
+    let f = fixture(name, &body);
+    let _ = std::fs::remove_file(sidecar_of(&f));
+    let mut h = harness(Some(f.clone()));
+    settle(&mut h, "index finished", indexed);
+    h.state_mut().text_view = true;
+    h.state_mut().formatted = Some(false);
+    h.run_steps(3);
+    let mut all: Vec<&str> = steps.to_vec();
+    all.push("!");
+    for (i, &s) in all.iter().enumerate() {
+        match s {
+            "!" => {
+                let want = qa_doc_text(h.state());
+                let file = String::from_utf8_lossy(&std::fs::read(&f).unwrap()).into_owned();
+                let dirty = crate::editing::is_dirty(h.state().doc.as_ref().unwrap());
+                let side = sidecar_of(&f).exists();
+                if dirty && !side {
+                    return Err(format!(
+                        "{steps:?} @{i}: dirty, no sidecar ({want:?} vs {file:?})"
+                    ));
+                }
+                drop(h);
+                h = harness(Some(f.clone()));
+                settle(&mut h, "reopened", indexed);
+                let got = qa_doc_text(h.state());
+                let d = h.state().doc.as_ref().unwrap();
+                let c = d.edit.conflict.as_ref().map(|c| c.reason.clone());
+                if got != want || c.is_some() {
+                    return Err(format!(
+                        "{steps:?} @{i}: restored {got:?} want {want:?} file {file:?} conflict {c:?} error {:?}",
+                        h.state().error
+                    ));
+                }
+                h.state_mut().text_view = true;
+                h.state_mut().formatted = Some(false);
+                h.run_steps(3);
+                continue;
+            }
+            "^S" => {
+                if !crate::editing::is_dirty(h.state().doc.as_ref().unwrap()) {
+                    continue;
+                }
+                let before = std::fs::read(&f).unwrap();
+                h.key_press_modifiers(Modifiers::COMMAND, Key::S);
+                settle(&mut h, "save started", |a| {
+                    a.save.is_some() || std::fs::read(&f).is_ok_and(|b| b != before)
+                });
+                settle(&mut h, "saved", |a| saved(a) && indexed(a));
+                h.state_mut().text_view = true;
+                h.state_mut().formatted = Some(false);
+                h.run_steps(3);
+            }
+            "^Z" => h.key_press_modifiers(Modifiers::COMMAND, Key::Z),
+            "^Y" => h.key_press_modifiers(Modifiers::COMMAND, Key::Y),
+            "<" => h.key_press(Key::Backspace),
+            "Home" => h.key_press(Key::Home),
+            "End" => h.key_press(Key::End),
+            "Left" => h.key_press(Key::ArrowLeft),
+            t => h.event(egui::Event::Text(t.into())),
+        }
+        h.run_steps(3);
+    }
+    // After the final reopen: undo all gives the file, redo all the document.
+    let want = qa_doc_text(h.state());
+    let file = String::from_utf8_lossy(&std::fs::read(&f).unwrap()).into_owned();
+    let mut k = 0;
+    while k < 100 && h.state_mut().doc.as_mut().unwrap().undo_edit().is_some() {
+        k += 1;
+    }
+    let u = qa_doc_text(h.state());
+    if u != file {
+        return Err(format!(
+            "{steps:?}: final undo all ({k}) gives {u:?}, file {file:?}"
+        ));
+    }
+    for _ in 0..k {
+        h.state_mut().doc.as_mut().unwrap().redo_edit();
+    }
+    if qa_doc_text(h.state()) != want {
+        return Err(format!(
+            "{steps:?}: final redo all gives {:?} want {want:?}",
+            qa_doc_text(h.state())
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn qa3_recovered_base_step_then_save_and_undo_past_it() {
+    let cases: &[&[&str]] = &[
+        &["x", "Home", "y", "^Z", "^Z", "^Y", "!", "^S", "^Z"],
+        &["x", "Home", "y", "^Z", "^Z", "^Y", "!", "^S", "^Z", "^Y"],
+        &[
+            "x", "Home", "y", "^Z", "^Z", "^Y", "!", "q", "^S", "^Z", "^Z",
+        ],
+        &[
+            "x", "Home", "y", "^Z", "^Z", "^Y", "!", "q", "^S", "^Z", "^Z", "^Y",
+        ],
+        &[
+            "x", "Home", "y", "^Z", "^Z", "^Y", "!", "^Z", "^Y", "!", "^Z",
+        ],
+        &["x", "^S", "^Z", "!", "^Y", "!", "^Z"],
+        &["x", "^S", "^Z", "!", "q", "!", "^Z", "^Z", "!"],
+        &["x", "^S", "^Z", "!", "^S", "^Z", "!", "^Y"],
+    ];
+    let mut fails = Vec::new();
+    for (i, c) in cases.iter().enumerate() {
+        if let Err(e) = qa3_multi_crash(&format!("qa3-multi-{i}.json"), c) {
+            eprintln!("QA3 FAIL {i}: {e}");
+            fails.push(e);
+        }
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+#[test]
+fn qa3_multi_crash_random() {
+    let n: u64 = std::env::var("QA_N")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(30);
+    let seed0: u64 = std::env::var("QA_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+    let alphabet = [
+        "x", "y", "<", "Home", "End", "^Z", "^Z", "^Y", "^Y", "^S", "!",
+    ];
+    let mut fails = Vec::new();
+    for case in 0..n {
+        let mut s = (seed0 + case)
+            .wrapping_mul(0x9E3779B97F4A7C15)
+            .wrapping_add(7);
+        let mut next = || {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (s >> 33) as usize
+        };
+        let len = 4 + next() % 16;
+        let steps: Vec<&str> = (0..len)
+            .map(|_| alphabet[next() % alphabet.len()])
+            .collect();
+        if let Err(e) = qa3_multi_crash(&format!("qa3-mr-{seed0}-{case}.json"), &steps) {
+            eprintln!("QA3 FAIL case {case}: {e}");
+            fails.push(e);
+        }
+    }
+    assert!(
+        fails.is_empty(),
+        "{} of {n} failed:\n{}",
+        fails.len(),
+        fails.join("\n")
+    );
+}
