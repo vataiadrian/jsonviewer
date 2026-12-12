@@ -535,6 +535,51 @@ impl EditedSource {
         self.map.pieces.is_identity()
     }
 
+    /// Whether the logical document has the same bytes as the base file, read cheaply: the
+    /// lengths must match, an original piece must sit at its own offset, and only the other
+    /// pieces' bytes are compared with the file. `None`: more than `limit` such bytes (not
+    /// checked).
+    pub fn same_as_base(&self, limit: u64) -> Option<bool> {
+        if self.len() != self.base.len() {
+            return Some(false);
+        }
+        let mut other = 0u64;
+        let mut pos = 0u64;
+        for p in self.map.pieces.pieces() {
+            match p.buf {
+                Buf::Orig if p.start != pos => return Some(false),
+                Buf::Orig => {}
+                _ => {
+                    other += p.len;
+                    if other > limit {
+                        return None;
+                    }
+                }
+            }
+            pos += p.len;
+        }
+        const CHUNK: u64 = 1 << 20;
+        let mut pos = 0u64;
+        for p in self.map.pieces.pieces() {
+            if p.buf != Buf::Orig {
+                let mut done = 0;
+                while done < p.len {
+                    let n = (p.len - done).min(CHUNK);
+                    let mine = self
+                        .map
+                        .buf_bytes(p.buf, p.start + done, p.start + done + n);
+                    let file = self.base.read_range(pos + done, pos + done + n);
+                    if mine[..] != file[..] {
+                        return Some(false);
+                    }
+                    done += n;
+                }
+            }
+            pos += p.len;
+        }
+        Some(true)
+    }
+
     /// Append logical `[a, b)` to `out`, piece by piece.
     fn read_into(&self, a: u64, b: u64, out: &mut Vec<u8>) {
         let b = b.min(self.len());

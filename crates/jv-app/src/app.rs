@@ -698,6 +698,11 @@ impl App {
 
     /// Runs a pending action once the unsaved changes are dealt with.
     fn perform(&mut self, after: After) {
+        if !matches!(after, After::Nothing)
+            && let Some(d) = &mut self.doc
+        {
+            d.drop_clean_session();
+        }
         match after {
             After::Nothing => {}
             After::Close => {
@@ -1427,7 +1432,7 @@ impl App {
         let Some(d) = &mut self.doc else { return };
         let msg = match d.undo_edit() {
             Some(l) => {
-                let tail = if !d.src.map.is_dirty() {
+                let tail = if !is_dirty(d) {
                     " — no unsaved changes left".to_owned()
                 } else {
                     String::new()
@@ -3074,6 +3079,13 @@ impl eframe::App for App {
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.request(After::Close);
+        }
+        // Closing without a question: a clean document's sidecar goes with it.
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.save.is_none()
+            && let Some(d) = &mut self.doc
+        {
+            d.drop_clean_session();
         }
         let dialogs = self.dialog.is_some()
             || self.query.replacement.is_some()
