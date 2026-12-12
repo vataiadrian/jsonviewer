@@ -5,8 +5,373 @@
 use super::patch::{
     ChildDelta, ContainerId, Deltas, ExtraCheckpoint, OverlayContainer, Reloc, StructPatch,
 };
-use super::pieces::{Anchor, Buf, Piece, PieceTable};
+use super::pieces::{Anchor, Buf, Piece, PieceTable, cut, merged};
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// A piece inside a history transaction that lives in an undo stash file (old bytes kept by a
+/// save): `Buf::Add` with this bit set, the stash's index in bits 48..63 and the offset in the
+/// low 48 bits. Never in the live table: undo / redo read it into the add buffer first.
+const STASH_BIT: u64 = 1 << 63;
+const STASH_SHIFT: u32 = 48;
+const STASH_OFF: u64 = (1 << STASH_SHIFT) - 1;
+
+fn stash_ref(p: &Piece) -> Option<(usize, u64)> {
+    (p.buf == Buf::Add && p.start & STASH_BIT != 0).then_some((
+        ((p.start & !STASH_BIT) >> STASH_SHIFT) as usize,
+        p.start & STASH_OFF,
+    ))
+}
+
+/// An undo stash file the history refers to; deleted when the last reference goes.
+#[derive(Debug)]
+struct StashFile {
+    path: PathBuf,
+    file: std::fs::File,
+}
+
+impl Drop for StashFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+impl StashFile {
+    fn read(&self, off: u64, len: u64) -> std::io::Result<Vec<u8>> {
+        let mut buf = vec![0u8; usize::try_from(len).map_err(std::io::Error::other)?];
+        let mut done = 0usize;
+        while done < buf.len() {
+            let Some(rest) = buf.get_mut(done..) else {
+                break;
+            };
+            #[cfg(windows)]
+            let n = std::os::windows::fs::FileExt::seek_read(&self.file, rest, off + done as u64)?;
+            #[cfg(unix)]
+            let n = std::os::unix::fs::FileExt::read_at(&self.file, rest, off + done as u64)?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "the undo stash file is shorter than expected",
+                ));
+            }
+            done += n;
+        }
+        Ok(buf)
+    }
+}
+
+/// The undo stash a save wrote: old-file `[old, old + len)` is at `at` in the file at `path`
+/// (`ranges`: `(old, len, at)`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedStash {
+    pub path: PathBuf,
+    pub ranges: Vec<(u64, u64, u64)>,
+}
+
+/// The spill file: bytes too big to keep in memory (`Buf::Spill` pieces point into it), e.g. the
+/// output of Format Document on a multi-GB file. Append-only. Deleted when the last map that
+/// refers to it goes, unless it is kept for crash recovery ([`EditMap::keep_spill`]).
+#[derive(Debug)]
+pub struct SpillFile {
+    path: PathBuf,
+    file: std::fs::File,
+    keep: std::sync::atomic::AtomicBool,
+    /// Line feeds per [`SPILL_BLOCK`] of the file (blocks the pieces cover), and their running
+    /// sum: line counts over GBs of spilled text without reading it.
+    lf: std::sync::RwLock<LfIndex>,
+}
+
+/// Block of the spill file's line-feed index; appenders start on a block boundary.
+pub const SPILL_BLOCK: u64 = 64 * 1024;
+
+#[derive(Debug, Default)]
+struct LfIndex {
+    /// `cum[k]`: line feeds in blocks `0..k` (`cum[0] = 0`).
+    cum: Vec<u64>,
+}
+
+impl LfIndex {
+    fn set(&mut self, first_block: u64, counts: &[u32]) {
+        let first = usize::try_from(first_block).unwrap_or(usize::MAX);
+        if self.cum.is_empty() {
+            self.cum.push(0);
+        }
+        // Blocks no piece covers (an abandoned appender) count as empty.
+        while self.cum.len() <= first {
+            let last = self.cum.last().copied().unwrap_or(0);
+            self.cum.push(last);
+        }
+        self.cum.truncate(first + 1);
+        let mut acc = self.cum.last().copied().unwrap_or(0);
+        for &c in counts {
+            acc += u64::from(c);
+            self.cum.push(acc);
+        }
+    }
+
+    /// Line feeds in whole blocks `a..b` (`None`: not indexed).
+    fn blocks(&self, a: u64, b: u64) -> Option<u64> {
+        let (a, b) = (usize::try_from(a).ok()?, usize::try_from(b).ok()?);
+        Some(self.cum.get(b)? - self.cum.get(a)?)
+    }
+}
+
+impl Drop for SpillFile {
+    fn drop(&mut self) {
+        if !self.keep.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+impl SpillFile {
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    /// Fills `buf` from offset `off`.
+    pub fn read_exact_at(&self, buf: &mut [u8], off: u64) -> std::io::Result<()> {
+        let mut done = 0usize;
+        while done < buf.len() {
+            let Some(rest) = buf.get_mut(done..) else {
+                break;
+            };
+            #[cfg(windows)]
+            let n = std::os::windows::fs::FileExt::seek_read(&self.file, rest, off + done as u64)?;
+            #[cfg(unix)]
+            let n = std::os::unix::fs::FileExt::read_at(&self.file, rest, off + done as u64)?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "the spill file is shorter than expected",
+                ));
+            }
+            done += n;
+        }
+        Ok(())
+    }
+
+    /// `[off, off + len)` of the file (zeros past a short file: a reader never fails).
+    pub fn read(&self, off: u64, len: u64) -> Vec<u8> {
+        let mut v = vec![0u8; usize::try_from(len).unwrap_or(0)];
+        let _ = self.read_exact_at(&mut v, off);
+        v
+    }
+
+    pub fn len(&self) -> u64 {
+        self.file.metadata().map_or(0, |m| m.len())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Makes the written bytes durable (with the sidecar's Ctrl+S flush).
+    pub fn sync(&self) -> std::io::Result<()> {
+        self.file.sync_data()
+    }
+
+    /// CRC32 of `[start, start + len)` (an error if the file is shorter).
+    pub fn crc_of(&self, start: u64, len: u64) -> std::io::Result<u32> {
+        let mut h = crc32fast::Hasher::new();
+        let mut buf = vec![0u8; 1 << 20];
+        let mut at = start;
+        while at < start + len {
+            let n = (start + len - at).min(buf.len() as u64);
+            let b = buf.get_mut(..n as usize).unwrap_or(&mut []);
+            self.read_exact_at(b, at)?;
+            h.update(b);
+            at += n;
+        }
+        Ok(h.finalize())
+    }
+
+    /// Indexes `[start, start + len)` by reading it (a span replayed from the sidecar).
+    pub fn index_span(&self, start: u64, len: u64) -> std::io::Result<()> {
+        let first = start / SPILL_BLOCK;
+        let end = start + len;
+        let mut counts = Vec::new();
+        let mut buf = vec![0u8; SPILL_BLOCK as usize];
+        let mut k = first;
+        while k * SPILL_BLOCK < end {
+            let a = k * SPILL_BLOCK;
+            let n = SPILL_BLOCK.min(self.len().saturating_sub(a));
+            let b = buf.get_mut(..n as usize).unwrap_or(&mut []);
+            self.read_exact_at(b, a)?;
+            counts.push(memchr::memchr_iter(b'\n', b).count() as u32);
+            k += 1;
+        }
+        if let Ok(mut ix) = self.lf.write() {
+            ix.set(first, &counts);
+        }
+        Ok(())
+    }
+
+    fn scan(&self, a: u64, b: u64) -> Vec<u8> {
+        self.read(a, b.saturating_sub(a))
+    }
+
+    /// Line feeds in `[a, b)`.
+    pub fn count_lf(&self, a: u64, b: u64) -> u64 {
+        if a >= b {
+            return 0;
+        }
+        let (ka, kb) = (a.div_ceil(SPILL_BLOCK), b / SPILL_BLOCK);
+        if ka < kb
+            && let Some(mid) = self.lf.read().ok().and_then(|ix| ix.blocks(ka, kb))
+        {
+            let n = |x: &[u8]| memchr::memchr_iter(b'\n', x).count() as u64;
+            return n(&self.scan(a, ka * SPILL_BLOCK)) + mid + n(&self.scan(kb * SPILL_BLOCK, b));
+        }
+        memchr::memchr_iter(b'\n', &self.scan(a, b)).count() as u64
+    }
+
+    /// The `j`-th line feed (0-based) in `[a, b)`.
+    pub fn nth_lf(&self, a: u64, b: u64, mut j: u64) -> Option<u64> {
+        let mut pos = a;
+        while pos < b {
+            let k = pos / SPILL_BLOCK;
+            // Skip whole blocks by their counts.
+            if pos == k * SPILL_BLOCK
+                && let Ok(ix) = self.lf.read()
+            {
+                let lim = b / SPILL_BLOCK;
+                if k < lim && ix.blocks(k, lim).is_some() {
+                    // Last block start with fewer than j + 1 line feeds before it.
+                    let (mut lo, mut hi) = (k, lim);
+                    while lo < hi {
+                        let mid = (lo + hi).div_ceil(2);
+                        if ix.blocks(k, mid).is_some_and(|c| c <= j) {
+                            lo = mid;
+                        } else {
+                            hi = mid - 1;
+                        }
+                    }
+                    j -= ix.blocks(k, lo).unwrap_or(0);
+                    pos = lo * SPILL_BLOCK;
+                    if pos >= b {
+                        return None;
+                    }
+                }
+            }
+            let end = ((pos / SPILL_BLOCK + 1) * SPILL_BLOCK).min(b);
+            let bytes = self.scan(pos, end);
+            let mut it = memchr::memchr_iter(b'\n', &bytes);
+            let jj = usize::try_from(j).ok()?;
+            match it.nth(jj) {
+                Some(i) => return Some(pos + i as u64),
+                None => j -= memchr::memchr_iter(b'\n', &bytes).count() as u64,
+            }
+            pos = end;
+        }
+        None
+    }
+}
+
+/// Appends to the spill file, on any thread ([`EditMap::spill_appender`]).
+#[derive(Debug)]
+pub struct SpillAppender {
+    file: std::fs::File,
+    start: u64,
+    pos: u64,
+    /// Line feeds per block from `start` (block aligned).
+    lf: Vec<u32>,
+    crc: crc32fast::Hasher,
+    /// Finished: the bytes belong to a span. Otherwise dropping cuts them off again.
+    done: bool,
+}
+
+impl Drop for SpillAppender {
+    fn drop(&mut self) {
+        if !self.done && self.pos > self.start {
+            // Aborted (Format cancelled): the tail is nobody's.
+            let _ = self.file.set_len(self.start);
+        }
+    }
+}
+
+/// Bytes an appender wrote: `[start, start + len)` of the spill file, their CRC32 (the
+/// sidecar record carries it: a torn spill file is detected, never read as wrong bytes) and
+/// their line-feed index ([`EditMap::splice_spill`] installs it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpillSpan {
+    pub start: u64,
+    pub len: u64,
+    pub crc: u32,
+    lf: Vec<u32>,
+}
+
+impl SpillAppender {
+    pub fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        // Count the line feeds per block before the bytes go out.
+        let mut at = self.pos;
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let k = usize::try_from((at - self.start) / SPILL_BLOCK).unwrap_or(usize::MAX);
+            let room = usize::try_from(SPILL_BLOCK - at % SPILL_BLOCK).unwrap_or(usize::MAX);
+            let (head, tail) = rest.split_at(room.min(rest.len()));
+            if self.lf.len() <= k {
+                self.lf.resize(k + 1, 0);
+            }
+            if let Some(c) = self.lf.get_mut(k) {
+                *c += memchr::memchr_iter(b'\n', head).count() as u32;
+            }
+            at += head.len() as u64;
+            rest = tail;
+        }
+        self.crc.update(bytes);
+        let mut buf = bytes;
+        while !buf.is_empty() {
+            #[cfg(windows)]
+            let n = std::os::windows::fs::FileExt::seek_write(&self.file, buf, self.pos)?;
+            #[cfg(unix)]
+            let n = std::os::unix::fs::FileExt::write_at(&self.file, buf, self.pos)?;
+            if n == 0 {
+                return Err(std::io::ErrorKind::WriteZero.into());
+            }
+            buf = buf.get(n..).unwrap_or(&[]);
+            self.pos += n as u64;
+        }
+        Ok(())
+    }
+
+    /// Bytes written so far.
+    pub fn written(&self) -> u64 {
+        self.pos - self.start
+    }
+
+    pub fn finish(mut self) -> SpillSpan {
+        self.done = true;
+        SpillSpan {
+            start: self.start,
+            len: self.pos - self.start,
+            crc: std::mem::take(&mut self.crc).finalize(),
+            lf: std::mem::take(&mut self.lf),
+        }
+    }
+}
+
+impl std::io::Write for SpillAppender {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        SpillAppender::write(self, buf)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// What [`EditMap::rebase_after_save`] did with the history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rebased {
+    /// Undo / redo still work across the save.
+    Kept,
+    /// The history referred to old bytes that were not kept (no stash, or a range missing from
+    /// it): it is gone, the saved state is the new start.
+    Dropped,
+}
 
 /// Row-model adjustment (applied to the jv-app `RowModel`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -47,6 +412,57 @@ pub struct Step {
     pub insert: Vec<Piece>,
 }
 
+/// How a text edit joins the previous one: a run of typing (same id, adjacent position) is one
+/// undo step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Group {
+    New,
+    Typing(u64),
+}
+
+/// The effect of a text edit, in logical coordinates: `[at, at + removed)` became `inserted`
+/// bytes. `seq`: the undo step it belongs to (an earlier one when `merged`; 0 when the step
+/// cancelled out and was dropped).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextChange {
+    pub at: u64,
+    pub removed: u64,
+    pub inserted: u64,
+    pub version: u64,
+    pub seq: u64,
+    pub merged: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EditError {
+    /// `[at, at + remove)` does not lie within the document of length `len`.
+    OutOfRange { at: u64, remove: u64, len: u64 },
+}
+
+impl std::fmt::Display for EditError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OutOfRange { at, remove, len } => write!(
+                f,
+                "the range {at}..{} is outside the document (length {len})",
+                at.saturating_add(*remove)
+            ),
+        }
+    }
+}
+
+impl std::error::Error for EditError {}
+
+/// Whether the Skeleton (plus the structural patch) still describes the logical document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Structure {
+    Clean,
+    /// A text edit touched the document at `from`; the structure before it is still valid.
+    Stale {
+        from: u64,
+    },
+}
+
 /// One undoable change: a single edit, or a batch of non-overlapping edits (one Ctrl+Z).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Txn {
@@ -74,6 +490,16 @@ impl Txn {
     /// More than one splice (a `K_BATCH` record in the sidecar).
     pub fn is_batch(&self) -> bool {
         self.splices.len() != 1 || self.rows.len() != 1
+    }
+
+    /// A text edit (no row-model adjustment; every value-level operation has one).
+    pub fn is_text(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    /// The first logical position the transaction touches.
+    pub fn first_at(&self) -> u64 {
+        self.splices.iter().map(|s| s.at).min().unwrap_or(0)
     }
 
     /// The splices in ascending order, in coordinates BEFORE the transaction:
@@ -180,6 +606,29 @@ pub struct EditMap {
     baseline: usize,
     /// Bumped on every change (cache key).
     pub version: u64,
+    /// Parallel to `undo`: the lowest position a text edit touched in `undo[..=i]`
+    /// (`u64::MAX`: none).
+    stale: Vec<u64>,
+    /// (group, seq): the top undo step is a run of typing that a further keystroke may extend.
+    typing: Option<(u64, u64)>,
+    /// The undo position (top seq, 0: empty) and baseline the file on disk matches; `None`: no
+    /// reachable state does.
+    saved: Option<u64>,
+    saved_baseline: usize,
+    /// Undo stash files the history refers to (index = the stash index in a stash piece).
+    stashes: Vec<Arc<StashFile>>,
+    /// Transactions up to this seq were made before the last save: their pieces are stash or
+    /// add bytes, so a redo checks only their lengths against the table.
+    rebased_upto: u64,
+    /// Lowest position where the document may differ from the last saved file because an
+    /// undo went back past the save (`u64::MAX`: never).
+    base_stale: u64,
+    /// The spill file `Buf::Spill` pieces read from.
+    pub spill: Option<Arc<SpillFile>>,
+    /// Where the next spill appender starts (one at a time).
+    spill_end: u64,
+    /// [`Self::keep_spill`]: also applies to a spill file attached later.
+    spill_keep: bool,
 }
 
 impl EditMap {
@@ -194,6 +643,16 @@ impl EditMap {
             next_seq: self.next_seq,
             baseline: self.baseline,
             version: self.version,
+            stale: Vec::new(),
+            typing: None,
+            saved: self.saved,
+            saved_baseline: self.saved_baseline,
+            stashes: Vec::new(),
+            rebased_upto: self.rebased_upto,
+            base_stale: self.base_stale,
+            spill: self.spill.clone(),
+            spill_end: self.spill_end,
+            spill_keep: self.spill_keep,
         }
     }
 
@@ -207,6 +666,16 @@ impl EditMap {
             next_seq: 1,
             baseline: 0,
             version: 0,
+            stale: Vec::new(),
+            typing: None,
+            saved: Some(0),
+            saved_baseline: 0,
+            stashes: Vec::new(),
+            rebased_upto: 0,
+            base_stale: u64::MAX,
+            spill: None,
+            spill_end: 0,
+            spill_keep: false,
         }
     }
 
@@ -244,6 +713,11 @@ impl EditMap {
 
     pub fn applied(&self) -> &[Txn] {
         &self.undo
+    }
+
+    /// The step the next redo re-applies (the last one undone).
+    pub fn last_undone(&self) -> Option<&Txn> {
+        self.redo.last()
     }
 
     pub fn last_label(&self) -> Option<&str> {
@@ -412,8 +886,322 @@ impl EditMap {
         self.redo.clear();
         self.version += 1;
         let seq = txn.seq;
-        self.undo.push(txn);
+        self.typing = None;
+        self.push_undo(txn);
         seq
+    }
+
+    fn push_undo(&mut self, txn: Txn) {
+        let prev = self.stale.last().copied().unwrap_or(u64::MAX);
+        self.stale.push(if txn.is_text() {
+            prev.min(txn.first_at())
+        } else {
+            prev
+        });
+        self.undo.push(txn);
+    }
+
+    fn pop_undo(&mut self) -> Option<Txn> {
+        self.stale.pop();
+        self.typing = None;
+        self.undo.pop()
+    }
+
+    fn top_seq(&self) -> u64 {
+        self.undo.last().map_or(0, |t| t.seq)
+    }
+
+    /// Text edit: logical `[at, at + remove)` becomes `bytes`. One undo step, or folded into the
+    /// previous one when that is a run of typing with the same `Typing` id and this edit touches
+    /// its inserted text (adjacent or overlapping). Clears the redo stack; the structure becomes
+    /// stale from `at`.
+    pub fn splice_text(
+        &mut self,
+        at: u64,
+        remove: u64,
+        bytes: &[u8],
+        group: Group,
+    ) -> Result<TextChange, EditError> {
+        let len = self.len();
+        if at > len || remove > len - at {
+            return Err(EditError::OutOfRange { at, remove, len });
+        }
+        let insert = if bytes.is_empty() {
+            Vec::new()
+        } else {
+            vec![self.push_add(bytes)]
+        };
+        Ok(self.splice_pieces(at, remove, insert, group))
+    }
+
+    /// Opens (or creates) the spill file at `path` for `Buf::Spill` pieces; an existing one is
+    /// kept as it is (sidecar replay). Only one per map: a different path is refused.
+    pub fn attach_spill(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+        if let Some(s) = &self.spill {
+            return if s.path == path {
+                Ok(())
+            } else {
+                Err(std::io::Error::other(
+                    "this document already has another spill file",
+                ))
+            };
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        let len = file.metadata()?.len();
+        self.spill = Some(Arc::new(SpillFile {
+            path: path.to_path_buf(),
+            file,
+            keep: std::sync::atomic::AtomicBool::new(self.spill_keep),
+            lf: Default::default(),
+        }));
+        self.spill_end = self.spill_end.max(len);
+        Ok(())
+    }
+
+    /// An appender at the end of the spill file (attach one first, [`Self::attach_spill`]):
+    /// write the bytes, possibly on another thread, then [`Self::splice_spill`] the span. Only
+    /// one at a time; an appender dropped without a splice leaves unused bytes in the file.
+    pub fn spill_appender(&mut self) -> std::io::Result<SpillAppender> {
+        let s = self
+            .spill
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("no spill file attached"))?;
+        let start = self.spill_end.max(s.len()).next_multiple_of(SPILL_BLOCK);
+        Ok(SpillAppender {
+            file: s.file.try_clone()?,
+            start,
+            pos: start,
+            lf: Vec::new(),
+            crc: crc32fast::Hasher::new(),
+            done: false,
+        })
+    }
+
+    /// A span of the attached spill file without its index (sidecar replay; indexed by reading
+    /// when spliced).
+    pub fn spill_span(start: u64, len: u64, crc: u32) -> SpillSpan {
+        SpillSpan {
+            start,
+            len,
+            crc,
+            lf: Vec::new(),
+        }
+    }
+
+    /// Keep the spill file on disk when the map goes (a sidecar refers to it), or not.
+    pub fn keep_spill(&mut self, keep: bool) {
+        self.spill_keep = keep;
+        if let Some(s) = &self.spill {
+            s.keep.store(keep, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Replaces logical `[at, at + remove)` with spill bytes `span` (written by an appender):
+    /// one undo step, like [`Self::splice_text`] with `Group::New`.
+    pub fn splice_spill(
+        &mut self,
+        at: u64,
+        remove: u64,
+        span: &SpillSpan,
+    ) -> Result<TextChange, EditError> {
+        let len = self.len();
+        if at > len || remove > len - at {
+            return Err(EditError::OutOfRange { at, remove, len });
+        }
+        let file_len = self.spill.as_ref().map_or(0, |s| s.len());
+        if span.len > 0 && span.start.saturating_add(span.len) > file_len {
+            return Err(EditError::OutOfRange {
+                at: span.start,
+                remove: span.len,
+                len: file_len,
+            });
+        }
+        self.spill_end = self.spill_end.max(span.start + span.len);
+        let aligned = span.start.is_multiple_of(SPILL_BLOCK);
+        if let Some(s) = &self.spill {
+            if aligned && !span.lf.is_empty() {
+                if let Ok(mut ix) = s.lf.write() {
+                    ix.set(span.start / SPILL_BLOCK, &span.lf);
+                }
+            } else if span.len > 0 {
+                // Not from an appender here (a replayed span): index it by reading.
+                let _ = s.index_span(span.start, span.len);
+            }
+        }
+        let insert = if span.len == 0 {
+            Vec::new()
+        } else {
+            vec![Piece {
+                buf: Buf::Spill,
+                start: span.start,
+                len: span.len,
+            }]
+        };
+        Ok(self.splice_pieces(at, remove, insert, Group::New))
+    }
+
+    /// Bytes of one piece's `[from, to)` (offsets in its buffer; `Orig` is not here).
+    pub fn buf_bytes(&self, buf: Buf, from: u64, to: u64) -> std::borrow::Cow<'_, [u8]> {
+        match buf {
+            Buf::Add => {
+                std::borrow::Cow::Borrowed(self.add.get(from as usize..to as usize).unwrap_or(&[]))
+            }
+            Buf::Spill => std::borrow::Cow::Owned(
+                self.spill
+                    .as_ref()
+                    .map_or_else(Vec::new, |s| s.read(from, to.saturating_sub(from))),
+            ),
+            Buf::Orig => std::borrow::Cow::Borrowed(&[]),
+        }
+    }
+
+    fn splice_pieces(
+        &mut self,
+        at: u64,
+        remove: u64,
+        insert: Vec<Piece>,
+        group: Group,
+    ) -> TextChange {
+        let inserted: u64 = insert.iter().map(|p| p.len).sum();
+        if remove == 0 && insert.is_empty() {
+            return TextChange {
+                at,
+                removed: 0,
+                inserted: 0,
+                version: self.version,
+                seq: self.top_seq(),
+                merged: false,
+            };
+        }
+        let join = match (group, self.typing, self.undo.last()) {
+            (Group::Typing(g), Some((tg, ts)), Some(top))
+                if g == tg
+                    && ts == top.seq
+                    && self.saved != Some(top.seq)
+                    && top.is_text()
+                    && matches!(top.splices.as_slice(),
+                        [p] if at <= p.at + p.inserted_len() && at + remove >= p.at) =>
+            {
+                Some(g)
+            }
+            _ => None,
+        };
+        let step = Step { at, remove, insert };
+        let label = match group {
+            Group::Typing(_) => "Typing",
+            Group::New => "Text edit",
+        };
+        let seq = self.commit_batch(vec![step], &Facts::default(), Vec::new(), label.into());
+        let seq = match join {
+            Some(g) => self.fold_top(g),
+            None => {
+                if let Group::Typing(g) = group {
+                    self.typing = Some((g, seq));
+                }
+                seq
+            }
+        };
+        TextChange {
+            at,
+            removed: remove,
+            inserted,
+            version: self.version,
+            seq,
+            merged: join.is_some(),
+        }
+    }
+
+    /// Fold the top undo step (one text splice) into the one below it (also one text splice,
+    /// whose inserted text the top one touches); returns the surviving seq, 0 if the two cancel
+    /// out.
+    fn fold_top(&mut self, group: u64) -> u64 {
+        let (Some(n), Some(mut p)) = (self.pop_undo(), self.pop_undo()) else {
+            return self.top_seq();
+        };
+        let (Some(ns), Some(ps)) = (n.splices.first(), p.splices.first()) else {
+            self.push_undo(p);
+            self.push_undo(n);
+            return self.top_seq();
+        };
+        // In the state between the two: `ns` replaced [a, a + r), `ps` had inserted [pp, pp + pi).
+        let (a, r) = (ns.at, ns.removed_len());
+        let (pp, pi) = (ps.at, ps.inserted_len());
+        let start = a.min(pp);
+        let end_mid = (a + r).max(pp + pi);
+        let mut removed = cut(&ns.removed, 0, pp.saturating_sub(a));
+        removed.extend(ps.removed.iter().copied());
+        removed.extend(cut(&ns.removed, (pp + pi).saturating_sub(a), r));
+        let end_now = end_mid + ns.inserted_len() - r;
+        let inserted = self.pieces.slice(start, end_now);
+        p.splices = vec![Splice {
+            at: start,
+            removed: merged(removed),
+            inserted,
+        }];
+        p.reanchored.extend(n.reanchored);
+        p.committed_reanchored.extend(n.committed_reanchored);
+        // Undo re-inserts in list order: the later step's checkpoints first.
+        let mut xr = n.extras_removed;
+        xr.append(&mut p.extras_removed);
+        p.extras_removed = xr;
+        let mut cxr = n.committed_extras_removed;
+        cxr.append(&mut p.committed_extras_removed);
+        p.committed_extras_removed = cxr;
+        p.deltas.extend(n.deltas);
+        p.extras.extend(n.extras);
+        p.overlays.extend(n.overlays);
+        let no_effect = p
+            .splices
+            .iter()
+            .all(|s| s.removed.is_empty() && s.inserted.is_empty())
+            && p.reanchored.is_empty()
+            && p.committed_reanchored.is_empty()
+            && p.extras_removed.is_empty()
+            && p.committed_extras_removed.is_empty()
+            && p.deltas.is_empty()
+            && p.extras.is_empty()
+            && p.overlays.is_empty();
+        if no_effect {
+            // Typed and erased again: the step does nothing, drop it.
+            return 0;
+        }
+        let seq = p.seq;
+        self.push_undo(p);
+        self.typing = Some((group, seq));
+        seq
+    }
+
+    /// Whether the logical document differs from the file on disk (as of the last
+    /// [`Self::mark_saved`], or the opening).
+    pub fn is_dirty(&self) -> bool {
+        self.saved != Some(self.top_seq()) || self.baseline != self.saved_baseline
+    }
+
+    /// The file on disk now holds the logical document (after a successful save).
+    pub fn mark_saved(&mut self) {
+        self.saved = Some(self.top_seq());
+        self.saved_baseline = self.baseline;
+        self.typing = None;
+    }
+
+    /// Whether the Skeleton still describes the document, or from where it does not.
+    pub fn structure(&self) -> Structure {
+        let from = self
+            .stale
+            .last()
+            .copied()
+            .unwrap_or(u64::MAX)
+            .min(self.base_stale);
+        if from == u64::MAX {
+            Structure::Clean
+        } else {
+            Structure::Stale { from }
+        }
     }
 
     /// Add overlay containers to the latest transaction (promotion after the splice).
@@ -444,10 +1232,18 @@ impl EditMap {
         }
         let before = self.pieces.clone();
         let removed = self.pieces.splice_many(&txn.forward());
-        if !removed
-            .iter()
-            .eq(txn.splices.iter().rev().map(|s| &s.removed))
-        {
+        let same = if txn.seq <= self.rebased_upto {
+            // Made before a save: the same bytes, now in the saved file.
+            removed
+                .iter()
+                .map(|v| v.iter().map(|p| p.len).sum::<u64>())
+                .eq(txn.splices.iter().rev().map(Splice::removed_len))
+        } else {
+            removed
+                .iter()
+                .eq(txn.splices.iter().rev().map(|s| &s.removed))
+        };
+        if !same {
             self.pieces = before;
             return Err(format!(
                 "the removed pieces of transaction {} differ",
@@ -491,7 +1287,16 @@ impl EditMap {
 
     /// Undo; returns the undone transaction (an `Undo` record goes to the sidecar).
     pub fn undo(&mut self) -> Option<&Txn> {
-        let t = self.undo.pop()?;
+        let mut t = self.pop_undo()?;
+        if self.load_stashed(&mut t).is_err() {
+            // The old bytes cannot be read back: the step stays where it was.
+            self.push_undo(t);
+            return None;
+        }
+        if t.seq <= self.rebased_upto {
+            // Back past the save: the document now differs from the saved file here.
+            self.base_stale = self.base_stale.min(t.first_at());
+        }
         let n = |v: usize, k: usize| v.saturating_sub(k);
         self.patch
             .overlays
@@ -533,11 +1338,16 @@ impl EditMap {
 
     /// Redo; returns the re-applied transaction.
     pub fn redo(&mut self) -> Option<&Txn> {
-        let t = self.redo.pop()?;
+        let mut t = self.redo.pop()?;
+        if self.load_stashed(&mut t).is_err() {
+            self.redo.push(t);
+            return None;
+        }
         if self.apply_forward(&t).is_err() {
             return None;
         }
-        self.undo.push(t);
+        self.typing = None;
+        self.push_undo(t);
         self.undo.last()
     }
 
@@ -545,7 +1355,8 @@ impl EditMap {
     pub fn replay(&mut self, txn: Txn) -> Result<(), String> {
         self.apply_forward(&txn)?;
         self.redo.clear();
-        self.undo.push(txn);
+        self.typing = None;
+        self.push_undo(txn);
         Ok(())
     }
 
@@ -557,6 +1368,142 @@ impl EditMap {
     /// Drop all edits (discarding the sidecar).
     pub fn reset(&mut self) {
         *self = Self::new(self.pieces.base_len());
+    }
+
+    /// The old-file ranges `(start, len)` the undo / redo history refers to, sorted and merged:
+    /// a save keeps these in an undo stash before it overwrites them
+    /// (`SaveInput::preserve`).
+    pub fn preserve_ranges(&self) -> Vec<(u64, u64)> {
+        let mut v: Vec<(u64, u64)> = self
+            .undo
+            .iter()
+            .chain(&self.redo)
+            .flat_map(|t| &t.splices)
+            .flat_map(|s| s.removed.iter().chain(&s.inserted))
+            .filter(|p| p.buf == Buf::Orig && p.len > 0)
+            .map(|p| (p.start, p.end()))
+            .collect();
+        v.sort_unstable();
+        let mut out: Vec<(u64, u64)> = Vec::new();
+        for (a, b) in v {
+            match out.last_mut() {
+                Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                _ => out.push((a, b)),
+            }
+        }
+        out.into_iter().map(|(a, b)| (a, b - a)).collect()
+    }
+
+    /// After a successful save: the file now holds the logical document (`new_len` bytes), so
+    /// the table becomes its identity and the history moves onto the stash the save wrote
+    /// (the map takes the file over and deletes it when the history no longer needs it). Every
+    /// history step becomes a text step (the structure is indexed again from the new file).
+    /// Marks the state saved.
+    pub fn rebase_after_save(&mut self, new_len: u64, stash: Option<SavedStash>) -> Rebased {
+        let mut ranges = Vec::new();
+        let mut file = None;
+        if let Some(SavedStash { path, ranges: r }) = stash {
+            ranges = r;
+            ranges.sort_unstable();
+            match std::fs::File::open(&path) {
+                Ok(f) => file = Some(StashFile { path, file: f }),
+                Err(_) => {
+                    let _ = std::fs::remove_file(&path);
+                    ranges.clear();
+                }
+            }
+        }
+        let idx = self.stashes.len() as u64;
+        // An old-file piece → its place in the stash (split where the ranges split).
+        let translate = |p: &Piece| -> Option<Vec<Piece>> {
+            if p.buf != Buf::Orig {
+                return Some(vec![*p]);
+            }
+            let i = ranges.partition_point(|r| r.0 + r.1 <= p.start);
+            let &(old, len, at) = ranges.get(i)?;
+            (old <= p.start && p.end() <= old + len && file.is_some()).then(|| {
+                vec![Piece {
+                    buf: Buf::Add,
+                    start: STASH_BIT | (idx << STASH_SHIFT) | (at + (p.start - old)),
+                    len: p.len,
+                }]
+            })
+        };
+        let mut kept = true;
+        let mut undo = std::mem::take(&mut self.undo);
+        let mut redo = std::mem::take(&mut self.redo);
+        'all: for t in undo.iter_mut().chain(redo.iter_mut()) {
+            for s in &mut t.splices {
+                for v in [&mut s.removed, &mut s.inserted] {
+                    let mut out = Vec::with_capacity(v.len());
+                    for p in v.iter() {
+                        match translate(p) {
+                            Some(x) => out.extend(x),
+                            None => {
+                                kept = false;
+                                break 'all;
+                            }
+                        }
+                    }
+                    *v = out;
+                }
+            }
+            // A text step from now on: the patch is rebuilt from the new file's index.
+            t.reanchored.clear();
+            t.extras_removed.clear();
+            t.committed_reanchored.clear();
+            t.committed_extras_removed.clear();
+            t.deltas.clear();
+            t.extras.clear();
+            t.overlays.clear();
+            t.rows.clear();
+        }
+        self.pieces = PieceTable::identity(new_len);
+        self.patch = StructPatch::default();
+        self.baseline = 0;
+        self.stale.clear();
+        self.typing = None;
+        self.base_stale = u64::MAX;
+        self.version += 1;
+        if kept {
+            if let Some(f) = file {
+                self.stashes.push(Arc::new(f));
+            }
+            self.rebased_upto = self.next_seq.saturating_sub(1);
+            // The steps in effect are the saved file now: nothing stale below them.
+            self.stale = vec![u64::MAX; undo.len()];
+            self.undo = undo;
+            self.redo = redo;
+        } else {
+            // `file` drops here and deletes the stash; older stashes go with the history.
+            self.stashes.clear();
+        }
+        self.saved = Some(self.undo.last().map_or(0, |t| t.seq));
+        self.saved_baseline = 0;
+        if kept {
+            Rebased::Kept
+        } else {
+            Rebased::Dropped
+        }
+    }
+
+    /// Reads a transaction's stash pieces into the add buffer (before it is applied again).
+    fn load_stashed(&mut self, t: &mut Txn) -> std::io::Result<()> {
+        for s in &mut t.splices {
+            for v in [&mut s.removed, &mut s.inserted] {
+                for p in v.iter_mut() {
+                    let Some((i, off)) = stash_ref(p) else {
+                        continue;
+                    };
+                    let f = self.stashes.get(i).cloned().ok_or_else(|| {
+                        std::io::Error::other("the undo stash of this step is gone")
+                    })?;
+                    let bytes = f.read(off, p.len)?;
+                    *p = self.push_add(&bytes);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Snapshot to write to the sidecar (the pending state that remained after a commit).
@@ -578,6 +1525,7 @@ impl EditMap {
             let ok = match p.buf {
                 Buf::Orig => p.end() <= s.base_len,
                 Buf::Add => p.end() <= add_len,
+                Buf::Spill => self.spill.as_ref().is_some_and(|f| p.end() <= f.len()),
             };
             if !ok {
                 return Err("the snapshot pieces are out of bounds".into());
@@ -591,6 +1539,8 @@ impl EditMap {
         self.patch = patch;
         self.patch.resolve(&self.pieces);
         self.undo.clear();
+        self.stale.clear();
+        self.typing = None;
         self.redo.clear();
         self.baseline = usize::try_from(s.baseline).unwrap_or(0);
         self.version += 1;
@@ -957,7 +1907,12 @@ impl EditMap {
         self.pieces.set_base_len(new_base_len);
         self.baseline = spans.iter().filter(|s| !s.written).count();
         self.undo.clear();
+        self.stale.clear();
+        self.typing = None;
         self.redo.clear();
+        // The disk now holds everything but the leftover sections.
+        self.saved = Some(0);
+        self.saved_baseline = 0;
         self.patch.resolve(&self.pieces);
         self.version += 1;
     }

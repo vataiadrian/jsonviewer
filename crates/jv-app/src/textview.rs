@@ -93,7 +93,7 @@ pub struct TextState {
     /// Layout of the last frame: switching it keeps the top line and the cursor on their nodes.
     layout: Option<Layout>,
     /// Where the text was drawn last frame (tests aim the pointer with it).
-    text_rect: Option<Rect>,
+    pub text_rect: Option<Rect>,
     /// Status bar text (`Ln …, Col …`), refreshed every frame the view is drawn.
     pub status: Option<String>,
     /// Line ends of the file (`LF` / `CRLF`, from its first line break; `None`: none seen).
@@ -787,8 +787,7 @@ impl Ctx<'_, '_> {
         if self.editing {
             let (edit, ins_after, ins_into, del) = ui.input_mut(|i| {
                 (
-                    i.consume_key(Modifiers::NONE, Key::Enter)
-                        || i.consume_key(Modifiers::NONE, Key::F2),
+                    i.consume_key(Modifiers::NONE, Key::F2),
                     i.consume_key(Modifiers::NONE, Key::Insert),
                     i.consume_key(Modifiers::SHIFT, Key::Insert),
                     i.consume_key(Modifiers::NONE, Key::Delete),
@@ -872,6 +871,15 @@ impl Ctx<'_, '_> {
             };
             return true;
         }
+        // Like VS Code: with a selection, Up starts from its start and Down from its end
+        // (Ctrl+A then Up goes to the top).
+        let c = match self.st.selection() {
+            Some((a, b)) if !shift && (up || pgup || down || pgdn) => {
+                self.st.goal_col = None;
+                if up || pgup { a } else { b }
+            }
+            _ => c,
+        };
         let at = |line: u64, col: usize| TextPos { line, col };
         let vertical = |line: u64, this: &mut Self| {
             let goal = *this.st.goal_col.get_or_insert(c.col);
@@ -1296,7 +1304,7 @@ fn show(
     let full_rect = ui.available_rect_before_wrap();
     if !cx.doc.text_supported() {
         cx.st.status = None;
-        let saved = cx.doc.src.map.pending() == 0;
+        let saved = !cx.doc.src.map.is_dirty();
         let msg = if saved {
             "Saved. The text view needs the file indexed again."
         } else if indexing {

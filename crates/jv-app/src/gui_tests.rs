@@ -21,13 +21,17 @@ fn fixture(name: &str, body: &str) -> PathBuf {
 }
 
 fn harness(file: Option<PathBuf>) -> Harness<'static, App> {
+    harness_with(file, false)
+}
+
+fn harness_with(file: Option<PathBuf>, no_mmap: bool) -> Harness<'static, App> {
     let args = Args {
         file,
         measure_out: None,
         measure_search: None,
         measure_mutate: None,
         screenshot: None,
-        no_mmap: false,
+        no_mmap,
         mmap: false,
         export: None,
     };
@@ -184,22 +188,12 @@ fn a_missing_file_shows_an_error_not_a_panic() {
     assert!(e.starts_with("Could not open"), "{e}");
 }
 
-/// Tree view, editor mode, select the `row`-th row (1 = first child of the root) and edit its
-/// value to `value` through F2 and the dialog's "Save to sidecar", as a user would.
+/// Tree view, select the `row`-th row (1 = first child of the root) and edit its value to
+/// `value` through F2 and the dialog's "Apply", as a user would (no mode to switch on).
 #[track_caller]
 fn edit_value(h: &mut Harness<'_, App>, row: usize, value: &str) {
     h.key_press_modifiers(Modifiers::COMMAND, Key::Num1);
     h.run_steps(2);
-    if !h.state().editing {
-        h.key_press_modifiers(Modifiers::COMMAND, Key::E);
-        h.run_steps(3);
-    }
-    assert!(
-        h.state().editing,
-        "Ctrl+E: editor mode
-{}",
-        dump(h)
-    );
     // The first Down selects the root row, each further one the next row.
     for _ in 0..=row {
         h.key_press(Key::ArrowDown);
@@ -218,7 +212,7 @@ fn edit_value(h: &mut Harness<'_, App>, row: usize, value: &str) {
     h.get_by(|n| n.role() == egui::accesskit::Role::MultilineTextInput || n.is_focused())
         .type_text(value);
     h.run_steps(2);
-    h.get_by_label("Save to sidecar").click();
+    h.get_by_label("Apply").click();
     h.run_steps(3);
     assert!(h.state().dialog.is_none(), "{}", dump(h));
 }
@@ -231,26 +225,47 @@ fn sidecar_of(f: &std::path::Path) -> PathBuf {
     jv_core::edit::sidecar::beside(f)
 }
 
-/// Retest "edit + commit": tree, editor mode, F2 on a value, new value, save to the sidecar,
-/// Commit to .json; the file on disk has the new value and the sidecar is gone.
+/// A save has finished and the file is open again.
+fn saved(a: &App) -> bool {
+    a.save.is_none() && a.doc.as_ref().is_some_and(|d| !d.src.map.is_dirty())
+}
+
+/// Retest "edit + save": tree, F2 on a value, new value, Apply, Ctrl+S; the file on disk has
+/// exactly the new bytes and the crash-recovery sidecar is gone.
 #[test]
-fn editing_a_value_and_committing_writes_the_file() {
+fn editing_a_value_and_saving_writes_the_file() {
     let f = fixture("edit.json", r#"{"version": 41, "name": "x"}"#);
     let mut h = harness(Some(f.clone()));
     settle(&mut h, "index finished", indexed);
     edit_value(&mut h, 1, "42");
     assert_eq!(pending(h.state()), 1);
-    assert!(sidecar_of(&f).exists(), "the edit is kept in the sidecar");
+    assert!(
+        sidecar_of(&f).exists(),
+        "the edit is journalled for crash recovery"
+    );
 
-    h.get_by_label("Commit to .json").click();
-    settle(&mut h, "commit finished", |a| pending(a) == 0);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    settle(&mut h, "save finished", saved);
     let on_disk = std::fs::read_to_string(&f).unwrap();
-    let v: serde_json::Value = serde_json::from_str(&on_disk).unwrap();
-    assert_eq!(v["version"], 42, "{on_disk}");
-    assert_eq!(v["name"], "x");
+    assert_eq!(on_disk, r#"{"version": 42, "name": "x"}"#, "byte-exact");
     assert!(
         !sidecar_of(&f).exists(),
-        "the sidecar is removed after the commit"
+        "the sidecar is removed after the save"
+    );
+    assert_eq!(h.state().title_text(), "edit.json — jsonviewer");
+
+    // The undo history survives the save: Ctrl+Z goes back to 41, saving again writes it.
+    settle(&mut h, "reindexed", indexed);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    settle(&mut h, "undone past the save", |a| {
+        a.doc.as_ref().is_some_and(|d| d.src.map.is_dirty())
+    });
+    assert_eq!(h.state().title_text(), "● edit.json — jsonviewer");
+    h.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    settle(&mut h, "saved again", saved);
+    assert_eq!(
+        std::fs::read_to_string(&f).unwrap(),
+        r#"{"version": 41, "name": "x"}"#
     );
 }
 
@@ -341,7 +356,7 @@ fn clickables(h: &Harness<'_, App>) -> Vec<(String, Rect)> {
 }
 
 /// Retest "toolbar at 840 px": no two buttons of the toolbar or the search bar overlap or
-/// stick out of the window, in either view, editor mode on or off.
+/// stick out of the window, in either view, formatted or not.
 #[test]
 fn toolbar_buttons_never_overlap_in_a_narrow_window() {
     let f = fixture("narrow.json", r#"{"a":[1,2,3],"b":{"c":"d"}}"#);
@@ -351,7 +366,7 @@ fn toolbar_buttons_never_overlap_in_a_narrow_window() {
     h.run_steps(3);
     for width in [1100.0, 840.0] {
         h.set_size(egui::vec2(width, 760.0));
-        for (view, editing) in [
+        for (view, formatted) in [
             (Key::Num1, false),
             (Key::Num2, false),
             (Key::Num1, true),
@@ -359,9 +374,7 @@ fn toolbar_buttons_never_overlap_in_a_narrow_window() {
         ] {
             h.key_press_modifiers(Modifiers::COMMAND, view);
             h.run_steps(2);
-            if h.state().editing != editing {
-                h.key_press_modifiers(Modifiers::COMMAND, Key::E);
-            }
+            h.state_mut().formatted = Some(formatted);
             h.run_steps(4);
             let bars: Vec<(String, Rect)> = clickables(&h)
                 .into_iter()
@@ -371,14 +384,14 @@ fn toolbar_buttons_never_overlap_in_a_narrow_window() {
             for (i, (an, a)) in bars.iter().enumerate() {
                 assert!(
                     a.right() <= width + 0.5,
-                    "{width} px, {view:?}, editing {editing}: {an:?} sticks out ({a:?})\n{}",
+                    "{width} px, {view:?}, formatted {formatted}: {an:?} sticks out ({a:?})\n{}",
                     dump(&h)
                 );
                 for (bn, b) in &bars[i + 1..] {
                     let o = a.intersect(*b);
                     assert!(
                         !(o.width() > 1.0 && o.height() > 1.0),
-                        "{width} px, {view:?}, editing {editing}: {an:?} {a:?} overlaps {bn:?} {b:?}"
+                        "{width} px, {view:?}, formatted {formatted}: {an:?} {a:?} overlaps {bn:?} {b:?}"
                     );
                 }
             }
@@ -410,30 +423,42 @@ fn a_second_window_on_the_same_file_leaves_the_first_ones_edits_alone() {
         b.query_by_label("Set sidecar aside (.bak)").is_none(),
         "a live sidecar is never set aside"
     );
-    b.key_press_modifiers(Modifiers::COMMAND, Key::E);
+    // F2 in B: refused, with the reason.
+    b.key_press_modifiers(Modifiers::COMMAND, Key::Num1);
+    b.run_steps(2);
+    b.key_press(Key::ArrowDown);
+    b.key_press(Key::ArrowDown);
+    b.run_steps(2);
+    b.key_press(Key::F2);
     b.run_steps(3);
-    assert!(!b.state().editing, "{:?}", b.state().status);
+    assert!(b.state().dialog.is_none(), "{:?}", b.state().status);
+    assert_eq!(pending(b.state()), 0);
     drop(b);
 
-    a.get_by_label("Commit to .json").click();
-    settle(&mut a, "A committed", |s| pending(s) == 0);
+    a.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    settle(&mut a, "A saved", saved);
     let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
     assert_eq!(v["v"], 11);
     assert_eq!(v["w"], 2);
 }
 
-/// New-user test: a read-only file refuses editor mode up front, with the reason on screen.
+/// New-user test: a read-only file refuses editing up front, with the reason on screen.
 #[test]
-fn a_read_only_file_refuses_editor_mode_with_the_reason() {
+fn a_read_only_file_refuses_editing_with_the_reason() {
     let f = fixture("ro.json", r#"{"a": 1}"#);
     let mut perm = std::fs::metadata(&f).unwrap().permissions();
     perm.set_readonly(true);
     std::fs::set_permissions(&f, perm.clone()).unwrap();
     let mut h = harness(Some(f.clone()));
     settle(&mut h, "index finished", indexed);
-    h.key_press_modifiers(Modifiers::COMMAND, Key::E);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Num1);
+    h.run_steps(2);
+    h.key_press(Key::ArrowDown);
+    h.key_press(Key::ArrowDown);
+    h.run_steps(2);
+    h.key_press(Key::F2);
     h.run_steps(3);
-    let editing = h.state().editing;
+    let editing = h.state().dialog.is_some();
     let on_screen = shows(&h, "read-only");
     let tree = dump(&h);
     #[allow(clippy::permissions_set_readonly_false)]
@@ -443,7 +468,7 @@ fn a_read_only_file_refuses_editor_mode_with_the_reason() {
     if editing && std::fs::OpenOptions::new().write(true).open(&f).is_ok() && cfg!(unix) {
         return;
     }
-    assert!(!editing, "editor mode refused");
+    assert!(!editing, "editing refused");
     assert!(on_screen, "the reason is on screen\n{tree}");
 }
 
@@ -456,11 +481,11 @@ fn undoing_the_only_edit_removes_the_sidecar() {
     settle(&mut h, "index finished", indexed);
     edit_value(&mut h, 2, "3");
     assert_eq!(pending(h.state()), 1);
-    assert!(shows(&h, "uncommitted modification"), "{}", dump(&h));
+    assert!(shows(&h, "Unsaved changes"), "{}", dump(&h));
     h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
     settle(&mut h, "undone", |a| pending(a) == 0);
     assert!(!sidecar_of(&f).exists());
-    assert!(!shows(&h, "uncommitted modification"), "{}", dump(&h));
+    assert!(!shows(&h, "Unsaved changes"), "{}", dump(&h));
     assert_eq!(std::fs::read_to_string(&f).unwrap(), body);
 }
 
@@ -475,6 +500,8 @@ fn ctrl_g_then_ctrl_1_selects_the_text_cursors_node_in_the_tree() {
     let mut h = harness(Some(f));
     settle(&mut h, "index finished", indexed);
     h.key_press_modifiers(Modifiers::COMMAND, Key::Num2);
+    // The pretty-printed layout (a multi-line file opens with its real bytes).
+    h.state_mut().formatted = Some(true);
     h.run_steps(3);
     // Every value on its own line, as in the file (the default puts {"c": 2, "d": 3} on one).
     if h.state().inline {
@@ -567,10 +594,7 @@ fn the_palette_greys_out_what_cannot_run_and_says_why() {
     h.run_steps(3);
     assert!(!h.state().palette.open);
     let status = h.state().status.as_ref().map(|(m, _)| m.clone());
-    assert_eq!(
-        status.as_deref(),
-        Some("Turn on editor mode first (Ctrl+E)")
-    );
+    assert_eq!(status.as_deref(), Some("Open a file first"));
 }
 
 #[test]
@@ -762,9 +786,9 @@ fn delete_in_the_text_view_removes_the_cursors_value() {
     let mut h = harness(Some(f));
     settle(&mut h, "index finished", indexed);
     assert!(h.state().text_view);
-    h.key_press_modifiers(Modifiers::COMMAND, Key::E);
-    h.run_steps(3);
-    assert!(h.state().editing, "{}", status(h.state()));
+    // Node deletion from the text view (the formatted layout).
+    h.state_mut().formatted = Some(true);
+    h.run_steps(2);
     if h.state().inline {
         h.get_by_label("Short arrays on one line").click();
         h.run_steps(3);
@@ -880,14 +904,12 @@ fn a_380_px_window_keeps_the_toolbar_status_bar_and_jq_help_usable() {
     settle(&mut h, "index finished", indexed);
     let (width, height) = (380.0, 700.0);
     h.set_size(egui::vec2(width, height));
-    for (view, editing) in [(Key::Num2, false), (Key::Num1, false), (Key::Num2, true)] {
+    for (view, formatted) in [(Key::Num2, true), (Key::Num1, true), (Key::Num2, false)] {
         h.key_press_modifiers(Modifiers::COMMAND, view);
         h.run_steps(2);
-        if h.state().editing != editing {
-            h.key_press_modifiers(Modifiers::COMMAND, Key::E);
-        }
+        h.state_mut().formatted = Some(formatted);
         h.run_steps(4);
-        let what = format!("{view:?}, editing {editing}");
+        let what = format!("{view:?}, formatted {formatted}");
         // Every toolbar button there and inside the window (on a second row if need be).
         let bar: Vec<_> = clickables(&h)
             .into_iter()
@@ -897,7 +919,7 @@ fn a_380_px_window_keeps_the_toolbar_status_bar_and_jq_help_usable() {
             "Open…",
             "Search",
             "Query (jq)",
-            "Edit",
+            "Undo",
             "Light theme",
             "No mmap",
         ] {
@@ -913,7 +935,10 @@ fn a_380_px_window_keeps_the_toolbar_status_bar_and_jq_help_usable() {
         assert!(!status.is_empty(), "{what}: no status bar\n{}", dump(&h));
         assert_apart(&h, &format!("status bar, {what}"), width, &status);
     }
-    // A message in the status bar, then the jq panel and its help box.
+    // A message in the status bar, then the jq panel and its help box. (The formatted view
+    // copies the node at the caret; the raw view copies only a selection.)
+    h.state_mut().formatted = Some(true);
+    h.run_steps(2);
     h.event(egui::Event::Copy);
     h.run_steps(2);
     let status = widgets_in(&h, height - 26.0, height);
@@ -973,6 +998,8 @@ fn a_search_hit_is_selected_in_its_line() {
     let mut h = harness(Some(f));
     settle(&mut h, "index finished", indexed);
     assert!(h.state().text_view);
+    // The pretty-printed layout (a multi-line file opens with its real bytes).
+    h.state_mut().formatted = Some(true);
     h.key_press_modifiers(Modifiers::COMMAND, Key::F);
     h.run_steps(3);
     h.get_by_role(egui::accesskit::Role::TextInput)
@@ -1123,5 +1150,1026 @@ fn one_limit_for_every_copy_a_12_mib_node_copies_a_17_mib_selection_does_not() {
     assert!(
         msg.starts_with("Not copied: the selection is about 17.") && msg.contains("16.0 MiB"),
         "{msg}"
+    );
+}
+
+// ---------------- v0.5: unsaved changes, save, restore, formatted view ----------------
+
+/// The window's close button, as the platform reports it (one frame).
+fn request_close(h: &mut Harness<'_, App>) {
+    h.input_mut()
+        .viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default()
+        .events
+        .push(egui::ViewportEvent::Close);
+    h.run_steps(3);
+}
+
+/// A file with one unsaved edit (`"a": 1` → `"a": 5`), open in a harness.
+fn dirty(name: &str) -> (Harness<'static, App>, PathBuf, &'static str) {
+    let body = r#"{"a": 1, "b": 2}"#;
+    let f = fixture(name, body);
+    let mut h = harness(Some(f.clone()));
+    settle(&mut h, "index finished", indexed);
+    edit_value(&mut h, 1, "5");
+    assert_eq!(pending(h.state()), 1, "{}", dump(&h));
+    (h, f, body)
+}
+
+#[test]
+fn the_title_dot_shows_unsaved_changes_and_goes_with_them() {
+    let f = fixture("dot.json", r#"{"a": 1, "b": 2}"#);
+    let mut h = harness(Some(f));
+    settle(&mut h, "index finished", indexed);
+    assert_eq!(h.state().title_text(), "dot.json — jsonviewer");
+    edit_value(&mut h, 1, "5");
+    assert_eq!(h.state().title_text(), "● dot.json — jsonviewer");
+    assert!(shows(&h, "Unsaved changes"), "{}", dump(&h));
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    settle(&mut h, "undone", |a| pending(a) == 0);
+    assert_eq!(h.state().title_text(), "dot.json — jsonviewer");
+}
+
+#[test]
+fn closing_with_unsaved_changes_and_cancel_keeps_everything() {
+    let (mut h, f, body) = dirty("close-cancel.json");
+    request_close(&mut h);
+    assert_eq!(h.state().unsaved_prompt, Some(After::Close));
+    assert!(
+        shows(&h, "Save changes to close-cancel.json?"),
+        "{}",
+        dump(&h)
+    );
+    h.get_by_label("Cancel").click();
+    h.run_steps(3);
+    assert!(h.state().unsaved_prompt.is_none());
+    assert!(!h.state().closing);
+    assert_eq!(pending(h.state()), 1);
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), body);
+}
+
+#[test]
+fn closing_with_unsaved_changes_and_dont_save_drops_them() {
+    let (mut h, f, body) = dirty("close-drop.json");
+    request_close(&mut h);
+    h.get_by_label("Don't save").click();
+    h.run_steps(3);
+    assert!(h.state().closing, "the window closes");
+    assert_eq!(pending(h.state()), 0);
+    assert!(!sidecar_of(&f).exists(), "no crash-recovery journal left");
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), body);
+}
+
+#[test]
+fn closing_with_unsaved_changes_and_save_writes_then_closes() {
+    let (mut h, f, _) = dirty("close-save.json");
+    request_close(&mut h);
+    // The prompt's button, not the one on the unsaved-changes bar at the top.
+    h.query_all_by_label("Save")
+        .max_by(|a, b| {
+            let y = |n: &egui_kittest::Node<'_>| {
+                n.accesskit_node().bounding_box().map_or(0.0, |r| r.y0)
+            };
+            y(a).total_cmp(&y(b))
+        })
+        .unwrap()
+        .click();
+    settle(&mut h, "saved and closing", |a| a.closing);
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), r#"{"a": 5, "b": 2}"#);
+    assert!(!sidecar_of(&f).exists());
+}
+
+/// A file dropped on the window.
+#[derive(Debug)]
+struct Dropped(PathBuf);
+
+impl egui::DroppedFile for Dropped {
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        std::fs::read(&self.0).map_err(|e| e.to_string())
+    }
+}
+
+/// Drag and drop and F5 ask too: Cancel stays, "Don't save" goes on with the new file.
+#[test]
+fn dropping_another_file_or_reloading_asks_first() {
+    let (mut h, f, body) = dirty("drop-a.json");
+    let other = fixture("drop-b.json", "[1, 2]");
+    h.key_press(Key::F5);
+    h.run_steps(3);
+    assert_eq!(h.state().unsaved_prompt, Some(After::Reload));
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    assert!(h.state().unsaved_prompt.is_none());
+    assert_eq!(pending(h.state()), 1, "Esc cancels");
+
+    h.input_mut()
+        .dropped_files
+        .push(Arc::new(Dropped(other.clone())));
+    h.run_steps(3);
+    assert_eq!(h.state().unsaved_prompt, Some(After::Open(other.clone())));
+    h.get_by_label("Don't save").click();
+    settle(&mut h, "the other file is open", |a| {
+        a.doc.as_ref().is_some_and(|d| d.path == other)
+    });
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), body);
+    assert!(!sidecar_of(&f).exists());
+}
+
+/// A crash leaves the sidecar behind: reopening restores the changes and asks.
+fn crashed(name: &str) -> (Harness<'static, App>, PathBuf, &'static str) {
+    let (h, f, body) = dirty(name);
+    // Dropping the app without the close prompt is what a crash leaves behind.
+    drop(h);
+    assert!(sidecar_of(&f).exists());
+    let mut h = harness(Some(f.clone()));
+    settle(&mut h, "reopened", indexed);
+    assert!(h.state().restored.is_some(), "restore bar\n{}", dump(&h));
+    assert!(shows(&h, "Unsaved changes restored"), "{}", dump(&h));
+    assert_eq!(pending(h.state()), 1);
+    (h, f, body)
+}
+
+#[test]
+fn restored_changes_can_be_kept() {
+    let (mut h, f, body) = crashed("restore-keep.json");
+    h.get_by_label("Keep").click();
+    h.run_steps(3);
+    assert!(h.state().restored.is_none());
+    assert_eq!(pending(h.state()), 1, "still unsaved");
+    assert_eq!(h.state().title_text(), "● restore-keep.json — jsonviewer");
+    assert_eq!(
+        std::fs::read_to_string(&f).unwrap(),
+        body,
+        ".json untouched"
+    );
+}
+
+#[test]
+fn restored_changes_can_be_discarded() {
+    let (mut h, f, body) = crashed("restore-drop.json");
+    h.get_by_label("Discard").click();
+    settle(&mut h, "reloaded clean", |a| {
+        a.restored.is_none() && pending(a) == 0 && indexed(a)
+    });
+    assert!(!sidecar_of(&f).exists());
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), body);
+    assert_eq!(h.state().title_text(), "restore-drop.json — jsonviewer");
+}
+
+#[test]
+fn a_one_line_file_opens_formatted_and_typing_there_offers_the_real_bytes() {
+    let f = fixture("minified.json", r#"{"a":[1,2,3],"b":{"c":"d"}}"#);
+    let mut h = harness(Some(f));
+    settle(&mut h, "index finished", indexed);
+    assert!(h.state().text_view);
+    assert!(h.state().formatted.is_none(), "automatic");
+    assert!(h.state().formatted_on(), "one line: formatted");
+    h.get_by_label("Formatted");
+
+    h.event(egui::Event::Text("x".into()));
+    h.run_steps(3);
+    assert!(h.state().formatted_hint, "{}", dump(&h));
+    assert!(shows(&h, "The formatted view is read-only"), "{}", dump(&h));
+    h.get_by_label("Show real bytes").click();
+    h.run_steps(3);
+    assert_eq!(h.state().formatted, Some(false));
+    assert!(!h.state().formatted_hint);
+
+    let g = fixture("pretty.json", "{\n  \"a\": 1\n}\n");
+    let mut h = harness(Some(g));
+    settle(&mut h, "index finished", indexed);
+    assert!(!h.state().formatted_on(), "several lines: the real bytes");
+}
+
+/// No action is bound to Ctrl+E any more.
+fn ctrl_e_is_unbound() -> bool {
+    crate::actions::ACTIONS
+        .iter()
+        .flat_map(|a| a.keys.iter())
+        .all(|k| !(k.logical_key == Key::E && k.modifiers.command))
+}
+
+/// The editor-mode switch is gone: Ctrl+E does nothing, and F2 edits right away.
+#[test]
+fn ctrl_e_no_longer_toggles_anything() {
+    assert!(ctrl_e_is_unbound());
+    let f = fixture("ctrl-e.json", "{\n  \"a\": 1\n}\n");
+    let mut h = harness(Some(f));
+    settle(&mut h, "index finished", indexed);
+    let (view, formatted) = (h.state().text_view, h.state().formatted);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::E);
+    h.run_steps(3);
+    assert!(h.state().status.is_none(), "{}", status(h.state()));
+    assert_eq!(h.state().text_view, view);
+    assert_eq!(h.state().formatted, formatted);
+    assert!(h.state().dialog.is_none());
+    assert!(h.state().edit_refusal().is_none(), "editing needs no mode");
+    edit_value(&mut h, 1, "2");
+    assert_eq!(pending(h.state()), 1);
+}
+
+/// The status bar's Cancel button.
+fn cancel_button<'a>(h: &'a Harness<'_, App>) -> egui_kittest::Node<'a> {
+    h.get_by(|n| {
+        n.label().as_deref() == Some("Cancel") && n.role() == egui::accesskit::Role::Button
+    })
+}
+
+/// A save driven by hand: Cancel is enabled only while the engine says so, editing is off
+/// meanwhile, and a cancel reopens the file unchanged.
+#[test]
+fn the_save_progress_offers_cancel_only_while_the_engine_allows_it() {
+    use crate::save_ui::engine::{Progress, SaveError, SaveOutcome};
+    let f = fixture("progress.json", r#"{"a": 1}"#);
+    let mut h = harness(Some(f.clone()));
+    settle(&mut h, "index finished", indexed);
+    let (tx, rx) = std::sync::mpsc::channel::<Progress>();
+    let ctx = h.ctx.clone();
+    let job = SaveJob::spawn_with(
+        f.clone(),
+        1000,
+        After::Nothing,
+        None,
+        None,
+        ctx,
+        move |progress, cancel, _release| {
+            for p in rx {
+                progress(p);
+            }
+            if cancel.load(Ordering::Relaxed) {
+                Err(SaveError::Cancelled)
+            } else {
+                Ok(SaveOutcome {
+                    new_len: 8,
+                    route: jv_core::edit::save::SaveRoute::FullCopy,
+                    undo_stash: None,
+                    undo_error: None,
+                })
+            }
+        },
+    )
+    .unwrap();
+    // As `run_save` leaves it: the document open and read-only (this test engine never asks
+    // for the file).
+    if let Some(d) = h.state_mut().doc.as_mut() {
+        d.edit.saving = true;
+    }
+    h.state_mut().save = Some(job);
+    let at = |a: &App, n: u64| {
+        a.save
+            .as_ref()
+            .is_some_and(|j| j.done.load(Ordering::Relaxed) == n)
+    };
+    tx.send(Progress {
+        done: 100,
+        total: 1000,
+        cancellable: true,
+    })
+    .unwrap();
+    settle(&mut h, "10%", |a| at(a, 100));
+    assert!(shows(&h, "Saving 10%"), "{}", dump(&h));
+    assert!(
+        !cancel_button(&h).accesskit_node().is_disabled(),
+        "{}",
+        dump(&h)
+    );
+    assert_eq!(h.state().title_text(), "● progress.json — jsonviewer");
+    assert!(
+        h.state().edit_refusal().is_some(),
+        "no editing while saving"
+    );
+
+    tx.send(Progress {
+        done: 500,
+        total: 1000,
+        cancellable: false,
+    })
+    .unwrap();
+    settle(&mut h, "50%", |a| {
+        at(a, 500)
+            && a.save
+                .as_ref()
+                .is_some_and(|j| !j.cancellable.load(Ordering::Relaxed))
+    });
+    assert!(
+        cancel_button(&h).accesskit_node().is_disabled(),
+        "past the point of no return\n{}",
+        dump(&h)
+    );
+
+    // Cancellable again (only a test engine does that), and the user cancels.
+    tx.send(Progress {
+        done: 600,
+        total: 1000,
+        cancellable: true,
+    })
+    .unwrap();
+    settle(&mut h, "60%", |a| at(a, 600));
+    cancel_button(&h).click();
+    h.run_steps(2);
+    assert!(
+        h.state()
+            .save
+            .as_ref()
+            .is_some_and(|j| j.cancel.load(Ordering::Relaxed))
+    );
+    drop(tx);
+    settle(&mut h, "reopened after the cancel", |a| {
+        a.save.is_none() && a.doc.is_some()
+    });
+    assert!(
+        status(h.state()).starts_with("Save cancelled"),
+        "{}",
+        status(h.state())
+    );
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), r#"{"a": 1}"#);
+}
+
+/// A save that would drop the undo history asks first; "Save anyway" saves.
+#[test]
+fn a_save_that_drops_the_undo_history_asks_first() {
+    let (mut h, f, body) = dirty("undo-drop.json");
+    let input = crate::editing::save_input(h.state().doc.as_ref().unwrap());
+    let mut plan = crate::save_ui::engine::plan(&input, false).unwrap();
+    plan.undo_dropped = true;
+    h.state_mut().undo_warning = Some((input, plan, After::Nothing));
+    h.run_steps(3);
+    assert!(shows(&h, "Save and drop the undo history?"), "{}", dump(&h));
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), body, "nothing yet");
+    h.get_by_label("Save anyway").click();
+    settle(&mut h, "saved", saved);
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), r#"{"a": 5, "b": 2}"#);
+}
+
+/// While a save prepares, the document stays on screen (read-only); it closes only when the
+/// engine asks for the file, and opens again afterwards.
+#[test]
+fn the_document_stays_visible_until_the_save_needs_the_file() {
+    use crate::save_ui::engine::{SaveOutcome, SaveRoute};
+    let f = fixture("visible.json", r#"{"a": 1}"#);
+    let mut h = harness(Some(f.clone()));
+    settle(&mut h, "index finished", indexed);
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let ctx = h.ctx.clone();
+    let job = SaveJob::spawn_with(
+        f.clone(),
+        8,
+        After::Nothing,
+        None,
+        None,
+        ctx,
+        move |_progress, _cancel, release| {
+            let _ = go_rx.recv();
+            release();
+            Ok(SaveOutcome {
+                new_len: 8,
+                route: SaveRoute::InPlace,
+                undo_stash: None,
+                undo_error: None,
+            })
+        },
+    )
+    .unwrap();
+    if let Some(d) = h.state_mut().doc.as_mut() {
+        d.edit.saving = true;
+    }
+    h.state_mut().save = Some(job);
+    h.run_steps(3);
+    assert!(
+        h.state().doc.is_some(),
+        "still visible while the save prepares"
+    );
+    assert!(h.state().edit_refusal().is_some(), "read-only meanwhile");
+    go_tx.send(()).unwrap();
+    settle(&mut h, "reopened after the save", |a| {
+        a.save.is_none() && a.doc.as_ref().is_some_and(|d| !d.edit.saving)
+    });
+    assert!(
+        status(h.state()).starts_with("Saved"),
+        "{}",
+        status(h.state())
+    );
+}
+
+fn format_done(a: &App) -> bool {
+    a.format_job.is_none() && a.doc.as_ref().is_some_and(|d| !d.edit.formatting)
+}
+
+fn press_format(h: &mut Harness<'_, App>) {
+    h.state_mut().status = None;
+    h.key_press_modifiers(Modifiers::SHIFT | Modifiers::ALT, Key::F);
+    settle(h, "Format Document finished", |a| {
+        format_done(a) && a.status.is_some()
+    });
+}
+
+/// Shift+Alt+F pretty-prints a minified file as one edit: the file stays as it was until
+/// Ctrl+S, Ctrl+Z restores the original text, and saving writes the formatted bytes.
+#[test]
+fn format_document_is_one_edit_saved_by_ctrl_s() {
+    let original = r#"{"a":[1,2,{}],"b":{"c":"x y"}}"#;
+    let f = fixture("format.json", original);
+    let mut h = harness(Some(f.clone()));
+    settle(&mut h, "index finished", indexed);
+
+    press_format(&mut h);
+    assert!(
+        status(h.state()).starts_with("Formatted"),
+        "{}",
+        status(h.state())
+    );
+    let pretty =
+        "{NL  \"a\": [NL    1,NL    2,NL    {}NL  ],NL  \"b\": {NL    \"c\": \"x y\"NL  }NL}"
+            .replace("NL", "\n");
+    let d = h.state().doc.as_ref().unwrap();
+    assert_eq!(d.src.read_range(0, d.src.len()), pretty.as_bytes());
+    assert_eq!(
+        h.state().formatted,
+        Some(false),
+        "the real bytes are shown, editable"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&f).unwrap(),
+        original,
+        "not written before Ctrl+S"
+    );
+    assert_eq!(h.state().title_text(), "● format.json — jsonviewer");
+
+    // Formatting again changes nothing.
+    press_format(&mut h);
+    assert!(
+        status(h.state()).starts_with("Already formatted"),
+        "{}",
+        status(h.state())
+    );
+
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    settle(&mut h, "undone", |a| {
+        a.doc.as_ref().is_some_and(|d| !d.src.map.is_dirty())
+    });
+    let d = h.state().doc.as_ref().unwrap();
+    assert_eq!(
+        d.src.read_range(0, d.src.len()),
+        original.as_bytes(),
+        "one Ctrl+Z"
+    );
+
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Y);
+    settle(&mut h, "redone", |a| {
+        a.doc.as_ref().is_some_and(|d| d.src.map.is_dirty())
+    });
+    h.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    settle(&mut h, "save finished", saved);
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), pretty, "byte-exact");
+}
+
+/// A CRLF file keeps its line ends; an invalid document is refused and left alone.
+#[test]
+fn format_document_keeps_crlf_and_refuses_invalid_json() {
+    let f = fixture("format-crlf.json", "{\r\n\"a\":1,\"b\":[]}\r\n");
+    let mut h = harness(Some(f.clone()));
+    settle(&mut h, "index finished", indexed);
+    press_format(&mut h);
+    let d = h.state().doc.as_ref().unwrap();
+    assert_eq!(
+        &*d.src.read_range(0, d.src.len()),
+        &b"{\r\n  \"a\": 1,\r\n  \"b\": []\r\n}\r\n"[..]
+    );
+
+    let bad = r#"{"a": [1, 2}"#;
+    let g = fixture("format-bad.json", bad);
+    let mut h = harness(Some(g.clone()));
+    settle(&mut h, "index finished", indexed);
+    press_format(&mut h);
+    assert!(
+        status(h.state()).starts_with("Not formatted"),
+        "{}",
+        status(h.state())
+    );
+    let d = h.state().doc.as_ref().unwrap();
+    assert!(!d.src.map.is_dirty());
+}
+
+/// Minified JSON of about `bytes` bytes: an array of small objects.
+fn minified(bytes: u64, out: &mut impl std::io::Write) {
+    out.write_all(b"[").unwrap();
+    let mut n = 1u64;
+    let mut i = 0u64;
+    while n < bytes {
+        let item = format!(
+            r#"{}{{"id":{i},"name":"user {i}","tags":["a","b"],"v":{}}}"#,
+            if i > 0 { "," } else { "" },
+            i * 7
+        );
+        out.write_all(item.as_bytes()).unwrap();
+        n += item.len() as u64;
+        i += 1;
+    }
+    out.write_all(b"]").unwrap();
+}
+
+fn spill_of(p: &std::path::Path) -> PathBuf {
+    PathBuf::from(format!("{}.jvspill", p.display()))
+}
+
+/// A document over the in-memory limit is formatted into the spill file beside it: one undo
+/// step, saved byte-exact by Ctrl+S, and the spill file goes away when the document closes.
+#[test]
+fn format_document_of_a_big_file_goes_through_the_spill() {
+    let mut body = Vec::new();
+    minified(FORMAT_IN_MEMORY + (1 << 20), &mut body);
+    let pretty = jv_core::edit::format::format_bytes(&body, FormatOptions::default()).unwrap();
+    let f = fixture("format-big.json", std::str::from_utf8(&body).unwrap());
+    let spill = spill_of(&f);
+    let _ = std::fs::remove_file(&spill);
+    let mut h = harness(Some(f.clone()));
+    settle(&mut h, "index finished", indexed);
+
+    press_format(&mut h);
+    assert!(
+        status(h.state()).starts_with("Formatted"),
+        "{}",
+        status(h.state())
+    );
+    assert!(spill.exists(), "the result is in the spill file");
+    let d = h.state().doc.as_ref().unwrap();
+    assert!(d.src.read_range(0, d.src.len()) == pretty.as_slice());
+    assert_eq!(
+        std::fs::read(&f).unwrap(),
+        body,
+        "not written before Ctrl+S"
+    );
+
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    settle(&mut h, "undone", |a| {
+        a.doc.as_ref().is_some_and(|d| !d.src.map.is_dirty())
+    });
+    let d = h.state().doc.as_ref().unwrap();
+    assert!(
+        d.src.read_range(0, d.src.len()) == body.as_slice(),
+        "one Ctrl+Z"
+    );
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Y);
+    settle(&mut h, "redone", |a| {
+        a.doc.as_ref().is_some_and(|d| d.src.map.is_dirty())
+    });
+
+    h.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    settle(&mut h, "save finished", saved);
+    assert!(std::fs::read(&f).unwrap() == pretty, "byte-exact");
+    // Undo across the save still reaches the spilled bytes' original.
+    settle(&mut h, "reindexed", indexed);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    settle(&mut h, "undone past the save", |a| {
+        a.doc.as_ref().is_some_and(|d| d.src.map.is_dirty())
+    });
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Y);
+    settle(&mut h, "redone after the save", |a| {
+        a.doc.as_ref().is_some_and(|d| !d.src.map.is_dirty())
+    });
+    let d = h.state().doc.as_ref().unwrap();
+    assert!(d.src.read_range(0, d.src.len()) == pretty.as_slice());
+    // Undo past the save and redo again opened a sidecar (it may refer to the spill file): the
+    // spill file stays exactly as long as a sidecar is there.
+    drop(h);
+    let sidecar = PathBuf::from(format!("{}.jvedit", f.display()));
+    assert_eq!(spill.exists(), sidecar.exists());
+    let _ = std::fs::remove_file(&sidecar);
+    let _ = std::fs::remove_file(&spill);
+    let _ = std::fs::remove_file(&f);
+}
+
+/// A crash during Format Document leaves bytes in the spill file that no edit refers to; the
+/// next run formats after them. An aborted run cuts its own bytes off again and changes
+/// nothing.
+#[test]
+fn format_document_after_a_crash_and_after_an_abort() {
+    let mut body = Vec::new();
+    minified(FORMAT_IN_MEMORY + (2 << 20), &mut body);
+    let pretty = jv_core::edit::format::format_bytes(&body, FormatOptions::default()).unwrap();
+    let f = fixture("format-crash.json", std::str::from_utf8(&body).unwrap());
+    let spill = spill_of(&f);
+    // What a killed format run leaves behind: half a result, nothing refers to it.
+    std::fs::write(&spill, &pretty[..100_000]).unwrap();
+    let mut h = harness(Some(f.clone()));
+    settle(&mut h, "index finished", indexed);
+    assert!(!h.state().doc.as_ref().unwrap().src.map.is_dirty());
+
+    // Abort right away: the thread sees the flag before its first read.
+    h.state_mut().start_format();
+    h.state()
+        .format_job
+        .as_ref()
+        .unwrap()
+        .cancel
+        .store(true, Ordering::Relaxed);
+    settle(&mut h, "aborted", |a| format_done(a) && a.status.is_some());
+    assert!(
+        status(h.state()).contains("aborted"),
+        "{}",
+        status(h.state())
+    );
+    assert!(!h.state().doc.as_ref().unwrap().src.map.is_dirty());
+    let block = jv_core::edit::map::SPILL_BLOCK;
+    assert!(
+        std::fs::metadata(&spill).unwrap().len() <= 100_000u64.next_multiple_of(block),
+        "the aborted run's bytes were cut off"
+    );
+
+    press_format(&mut h);
+    assert!(
+        status(h.state()).starts_with("Formatted"),
+        "{}",
+        status(h.state())
+    );
+    let d = h.state().doc.as_ref().unwrap();
+    assert!(d.src.read_range(0, d.src.len()) == pretty.as_slice());
+    h.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    settle(&mut h, "save finished", saved);
+    assert!(std::fs::read(&f).unwrap() == pretty, "byte-exact");
+    drop(h);
+    assert!(
+        !spill.exists(),
+        "saved and closed: nothing refers to the spill file"
+    );
+    let _ = std::fs::remove_file(&f);
+}
+
+/// `JV_BIG_GB=3 JV_SAVE_TEST_DIR=<dir> cargo test --release -- --ignored big_format`: formats a
+/// multi-GB minified file through the spill, saves it, and checks the file against a second,
+/// independent formatting of the same input (by hash).
+#[test]
+#[ignore = "multi-GB; set JV_BIG_GB and JV_SAVE_TEST_DIR"]
+fn big_format_document_and_save() {
+    use std::io::Write;
+    let gb: f64 = std::env::var("JV_BIG_GB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1.0);
+    let dir = PathBuf::from(
+        std::env::var("JV_SAVE_TEST_DIR")
+            .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned()),
+    );
+    let f = dir.join("jv-big-format.json");
+    let bytes = (gb * (1u64 << 30) as f64) as u64;
+    let t = Instant::now();
+    {
+        let mut w = std::io::BufWriter::with_capacity(8 << 20, std::fs::File::create(&f).unwrap());
+        minified(bytes, &mut w);
+        w.flush().unwrap();
+    }
+    let len = std::fs::metadata(&f).unwrap().len();
+    eprintln!(
+        "generated {} in {:.1} s",
+        human_bytes(len),
+        t.elapsed().as_secs_f64()
+    );
+    // The expected result: formatted once more, independently, into a hash.
+    struct Crc(std::hash::DefaultHasher, u64);
+    impl Write for Crc {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            std::hash::Hasher::write(&mut self.0, b);
+            self.1 += b.len() as u64;
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut want = Crc(std::hash::DefaultHasher::new(), 0);
+    let t = Instant::now();
+    jv_core::edit::format::format(
+        std::io::BufReader::with_capacity(8 << 20, std::fs::File::open(&f).unwrap()),
+        &mut want,
+        FormatOptions::default(),
+        u64::MAX,
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .unwrap();
+    eprintln!("reference format: {:.1} s", t.elapsed().as_secs_f64());
+
+    let wait = |h: &mut Harness<'_, App>, what: &str, done: &dyn Fn(&App) -> bool| {
+        let t = Instant::now();
+        while !done(h.state()) {
+            assert!(t.elapsed() < Duration::from_secs(3600), "timed out: {what}");
+            h.step();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        eprintln!("{what}: {:.1} s", t.elapsed().as_secs_f64());
+    };
+    let mut h = harness(Some(f.clone()));
+    wait(&mut h, "opened and indexed", &indexed);
+    h.state_mut().status = None;
+    h.key_press_modifiers(Modifiers::SHIFT | Modifiers::ALT, Key::F);
+    wait(&mut h, "Format Document", &|a| {
+        format_done(a) && a.status.is_some()
+    });
+    assert!(
+        status(h.state()).starts_with("Formatted"),
+        "{}",
+        status(h.state())
+    );
+    h.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    wait(&mut h, "save", &saved);
+    eprintln!("{}", status(h.state()));
+    drop(h);
+
+    let mut got = Crc(std::hash::DefaultHasher::new(), 0);
+    std::io::copy(
+        &mut std::io::BufReader::with_capacity(8 << 20, std::fs::File::open(&f).unwrap()),
+        &mut got,
+    )
+    .unwrap();
+    assert_eq!(got.1, want.1, "length");
+    assert_eq!(
+        std::hash::Hasher::finish(&got.0),
+        std::hash::Hasher::finish(&want.0),
+        "content"
+    );
+    assert!(
+        !spill_of(&f).exists(),
+        "the spill file went with the document"
+    );
+    let _ = std::fs::remove_file(&f);
+}
+
+/// Typing into the search field of the editable text view (and its Enter) goes into the field
+/// only.
+#[test]
+fn typing_in_the_search_field_does_not_edit_the_text_view() {
+    let f = fixture("search-raw.json", "{\n  \"status\": \"ok\"\n}\n");
+    let mut h = harness(Some(f));
+    settle(&mut h, "index finished", indexed);
+    h.state_mut().text_view = true;
+    h.state_mut().formatted = Some(false);
+    h.run_steps(3);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::F);
+    h.run_steps(3);
+    // As a window delivers them: the key, then its text, then the release.
+    for (c, k) in "error"
+        .chars()
+        .zip([Key::E, Key::R, Key::R, Key::O, Key::R])
+    {
+        let key = |pressed| egui::Event::Key {
+            key: k,
+            physical_key: Some(k),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        h.event(key(true));
+        h.event(egui::Event::Text(c.to_string()));
+        h.step();
+        h.event(key(false));
+        h.step();
+    }
+    h.run_steps(3);
+    // Enter runs the search; the field lets go of the focus on that frame, the key is still its.
+    h.key_press(Key::Enter);
+    settle(&mut h, "search finished", |a| {
+        a.search.query.is_some() && a.search.done
+    });
+    let d = h.state().doc.as_ref().unwrap();
+    assert!(!d.src.map.is_dirty(), "the keys went into the document");
+    assert_eq!(h.state().search.text, "error");
+    // Preview 2: Esc closed the bar but its field kept "the focus", so the text view took no
+    // more keys.
+    h.key_press_modifiers(egui::Modifiers::COMMAND, Key::F);
+    h.run_steps(3);
+    assert!(h.state().search.has_focus);
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    assert!(!h.state().search.open);
+    assert!(!h.state().search.has_focus);
+    h.event(egui::Event::Text("x".into()));
+    h.run_steps(3);
+    let d = h.state().doc.as_ref().unwrap();
+    assert!(
+        d.src.map.is_dirty(),
+        "typing after Esc edits the text again"
+    );
+}
+
+/// The formatted view keeps its caret (clicks, arrows, selection); the status bar's
+/// "Read-only" switches to the editable bytes.
+#[test]
+fn the_read_only_button_switches_to_the_editable_text() {
+    let f = fixture("click-formatted.json", r#"{"a":[1,2,3],"b":{"c":"d"}}"#);
+    let mut h = harness(Some(f));
+    settle(&mut h, "index finished", indexed);
+    assert!(h.state().formatted_on());
+    h.key_press(Key::ArrowDown);
+    h.run_steps(3);
+    assert!(!h.state().formatted_hint, "moving the caret is no typing");
+    h.get_by_label("Read-only").click();
+    h.run_steps(3);
+    assert_eq!(h.state().formatted, Some(false));
+    assert!(
+        !shows(&h, "Read-only"),
+        "the editable view is not read-only"
+    );
+}
+
+/// Preview 4: after Ctrl+A, Up went to the bottom. As in VS Code it leaves a selection from its
+/// start (and Down from its end).
+#[test]
+fn ctrl_a_then_up_goes_to_the_top_in_the_formatted_view() {
+    let f = fixture("ctrl-a-up.json", r#"{"a":[1,2,3],"b":{"c":"d"}}"#);
+    let mut h = harness(Some(f));
+    settle(&mut h, "index finished", indexed);
+    assert!(h.state().formatted_on());
+    h.key_press_modifiers(egui::Modifiers::COMMAND, Key::A);
+    h.run_steps(2);
+    assert!(h.state().doc.as_ref().unwrap().text.cursor.line > 0);
+    h.key_press(Key::ArrowUp);
+    h.run_steps(2);
+    assert_eq!(h.state().doc.as_ref().unwrap().text.cursor.line, 0);
+}
+
+// Independent retest of the save (same-length external change, typing during the undo
+// warning).
+
+/// Another program replaces the file (same length, temp + rename) while it has an unsaved edit;
+/// Ctrl+S must not write a mix of both versions silently.
+#[test]
+fn save_refuses_a_same_length_external_replacement() {
+    let body = r#"{"a": 1, "b": 2}"#;
+    let f = fixture("qa_ext.json", body);
+    let mut h = harness_with(Some(f.clone()), true);
+    settle(&mut h, "index finished", indexed);
+    edit_value(&mut h, 1, "5");
+    settle(&mut h, "the edit is applied", |a| {
+        a.doc.as_ref().is_some_and(crate::editing::is_dirty)
+    });
+    let tmp = f.with_extension("tmp");
+    std::fs::write(&tmp, r#"{"a": 1, "b": 9}"#).unwrap();
+    let renamed = std::fs::rename(&tmp, &f);
+    eprintln!("QA rename over the open file: {renamed:?}");
+    h.run_steps(5);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    settle(&mut h, "save ends", |a| {
+        a.save_error.is_some()
+            || (a.save.is_none() && a.doc.as_ref().is_some_and(|d| !crate::editing::is_dirty(d)))
+    });
+    let disk = std::fs::read_to_string(&f).unwrap();
+    eprintln!(
+        "QA disk after save: {disk} | save_error: {:?}",
+        h.state().save_error
+    );
+    assert!(
+        disk == r#"{"a": 5, "b": 2}"# || h.state().save_error.is_some(),
+        "silent mix of the user's document and the external version: {disk}"
+    );
+}
+
+#[test]
+fn save_refuses_a_same_length_external_replacement_mmap() {
+    let body = r#"{"a": 1, "b": 2}"#;
+    let f = fixture("qa_ext_mm.json", body);
+    let mut h = harness(Some(f.clone()));
+    settle(&mut h, "index finished", indexed);
+    edit_value(&mut h, 1, "5");
+    settle(&mut h, "the edit is applied", |a| {
+        a.doc.as_ref().is_some_and(crate::editing::is_dirty)
+    });
+    let tmp = f.with_extension("tmp");
+    std::fs::write(&tmp, r#"{"a": 1, "b": 9}"#).unwrap();
+    let renamed = std::fs::rename(&tmp, &f);
+    eprintln!("QA mmap rename over the open file: {renamed:?}");
+    h.run_steps(5);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    settle(&mut h, "save ends", |a| {
+        a.save_error.is_some()
+            || (a.save.is_none() && a.doc.as_ref().is_some_and(|d| !crate::editing::is_dirty(d)))
+    });
+    let disk = std::fs::read_to_string(&f).unwrap();
+    eprintln!(
+        "QA mmap disk after save: {disk} | save_error: {:?}",
+        h.state().save_error
+    );
+    assert!(
+        disk == r#"{"a": 5, "b": 2}"# || h.state().save_error.is_some(),
+        "silent mix (mmap): {disk}"
+    );
+}
+
+/// Typing while the "Save and drop the undo history?" window is up, then "Save anyway".
+#[test]
+fn typing_during_the_undo_warning_then_save_anyway() {
+    let f = fixture("qa-undo-warn.json", "{\n  \"a\": 1\n}\n");
+    let mut h = harness(Some(f.clone()));
+    settle(&mut h, "index finished", indexed);
+    h.state_mut().text_view = true;
+    h.state_mut().formatted = Some(false);
+    h.run_steps(3);
+    h.event(egui::Event::Text("x".into()));
+    h.run_steps(3);
+    assert!(h.state().doc.as_ref().unwrap().src.map.is_dirty());
+    let input = crate::editing::save_input(h.state().doc.as_ref().unwrap());
+    let mut plan = crate::save_ui::engine::plan(&input, false).unwrap();
+    plan.undo_dropped = true;
+    h.state_mut().undo_warning = Some((input, plan, After::Nothing));
+    h.run_steps(3);
+    assert!(shows(&h, "Save and drop the undo history?"));
+    h.event(egui::Event::Text("y".into()));
+    h.run_steps(3);
+    let d = h.state().doc.as_ref().unwrap();
+    let shown = String::from_utf8_lossy(&d.src.read_range(0, d.src.len())).into_owned();
+    eprintln!("QA doc while the warning is up: {shown:?}");
+    h.get_by_label("Save anyway").click();
+    settle(&mut h, "saved", |a| a.save.is_none() && a.doc.is_some());
+    h.run_steps(5);
+    let disk = std::fs::read_to_string(&f).unwrap();
+    let d = h.state().doc.as_ref().unwrap();
+    let after = String::from_utf8_lossy(&d.src.read_range(0, d.src.len())).into_owned();
+    eprintln!(
+        "QA disk {disk:?} | doc after save {after:?} | dirty {}",
+        d.src.map.is_dirty()
+    );
+    assert!(
+        disk == shown || d.src.map.is_dirty(),
+        "the edit typed during the warning is lost silently: disk {disk:?}, typed {shown:?}"
+    );
+}
+
+/// A save of `f` (its bytes + `tail`) that dies right after its point of no return: the journal
+/// is durable, the file not yet written.
+fn crash_a_save(f: &std::path::Path, tail: &[u8]) {
+    use crate::save_ui::engine;
+    use jv_core::edit::pieces::{Buf, Piece};
+    let len = std::fs::metadata(f).unwrap().len();
+    let input = engine::SaveInput {
+        path: f.to_path_buf(),
+        base_len: len,
+        pieces: vec![
+            Piece {
+                buf: Buf::Orig,
+                start: 0,
+                len,
+            },
+            Piece {
+                buf: Buf::Add,
+                start: 0,
+                len: tail.len() as u64,
+            },
+        ],
+        add: tail.into(),
+        preserve: Vec::new(),
+        spill: None,
+        base_id: None,
+    };
+    let plan = engine::plan(&input, false).unwrap();
+    let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = engine::execute(
+            &input,
+            &plan,
+            &|p| assert!(p.cancellable, "power loss"),
+            &std::sync::atomic::AtomicBool::new(false),
+        );
+    }));
+    assert!(died.is_err(), "the save got past its commit point");
+    assert!(engine::journal_path(f).exists());
+}
+
+/// Independent retest: after an interrupted save is rolled forward, the session's sidecar and
+/// spill describe edits the file already holds; they go (no false "file changed", no double
+/// replay).
+#[test]
+fn a_rolled_forward_save_drops_the_sidecar_and_the_spill() {
+    let f = fixture("rolled.json", "[1, 2, 3]");
+    crash_a_save(&f, b" ");
+    std::fs::write(sidecar_of(&f), b"stale session").unwrap();
+    let spill = crate::save_ui::engine::spill_path(&f);
+    std::fs::write(&spill, b"stale spill").unwrap();
+    let mut h = harness(Some(f.clone()));
+    settle(&mut h, "index finished", indexed);
+    assert_eq!(std::fs::read(&f).unwrap(), b"[1, 2, 3] ");
+    assert!(!sidecar_of(&f).exists());
+    assert!(!spill.exists());
+    assert!(h.state().error.is_none(), "{:?}", h.state().error);
+    assert!(h.state().doc.as_ref().unwrap().edit.conflict.is_none());
+}
+
+/// Independent retest: an interrupted save that cannot be finished leaves the file closed (it
+/// may be half rewritten) and its journal in place.
+#[test]
+fn an_unfinished_save_does_not_open_the_file() {
+    let f = fixture("unfinished.json", "[1, 2, 3]");
+    crash_a_save(&f, b" ");
+    // The part the journal relies on changed: it cannot finish the save.
+    std::fs::write(&f, b"[9, 2, 3]").unwrap();
+    let mut h = harness(Some(f.clone()));
+    h.run_steps(5);
+    assert!(h.state().doc.is_none(), "the file must not open");
+    let e = h.state().error.clone().unwrap_or_default();
+    assert!(e.contains("could not be finished"), "{e}");
+    assert!(
+        crate::save_ui::engine::journal_path(&f).exists(),
+        "the journal is kept"
     );
 }

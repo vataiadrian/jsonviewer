@@ -2464,3 +2464,165 @@ fn insert_many_equals_inserts() {
     }
     let _ = std::fs::remove_file(&c.path);
 }
+
+#[test]
+fn text_edits_replay_from_the_sidecar() {
+    text_edits_replay(false);
+}
+
+/// The same with the journal written on its own thread: same records, same replay.
+#[test]
+fn text_edits_replay_from_a_background_sidecar() {
+    text_edits_replay(true);
+}
+
+fn text_edits_replay(background: bool) {
+    let base = br#"{"a": [1, 2, 3]}"#;
+    let path = tmp(
+        if background {
+            "text-bg.json"
+        } else {
+            "text.json"
+        },
+        base,
+    );
+    let side = path.with_extension("jvedit");
+    let mut w = SidecarWriter::create(&side, &header_for(&path, Format::Json)).unwrap();
+    if background {
+        w.background().unwrap();
+    }
+    let mut map = EditMap::new(base.len());
+    // A tree-free mix: a typing run (folded), an unrelated insert, a delete, undo and redo.
+    let edit = |map: &mut EditMap, w: &mut SidecarWriter, at, rem, b: &[u8], g| {
+        let ch = map.splice_text(at, rem, b, g).unwrap();
+        w.log_text(&map.add, at, rem, ch.inserted, g).unwrap();
+    };
+    for (i, c) in b"xyz".iter().enumerate() {
+        edit(&mut map, &mut w, 7 + i as u64, 0, &[*c], Group::Typing(1));
+    }
+    edit(&mut map, &mut w, 0, 0, b" ", Group::New);
+    edit(&mut map, &mut w, 3, 2, b"", Group::Typing(2));
+    let seq = map.undo().unwrap().seq;
+    w.log_undo(seq).unwrap();
+    let seq = map.redo().unwrap().seq;
+    w.log_redo(seq).unwrap();
+    let seq = map.undo().unwrap().seq;
+    w.log_undo(seq).unwrap();
+    drop(w);
+    let l = sidecar::read(&side).unwrap().unwrap();
+    assert!(sidecar::has_history(&l.records));
+    let mut fresh = EditMap::new(base.len());
+    let (n, err) = sidecar::replay(&mut fresh, &l.records);
+    assert_eq!((n, err), (l.records.len(), None));
+    assert_eq!(fresh.pieces.pieces(), map.pieces.pieces());
+    assert_eq!(fresh.add, map.add);
+    assert_eq!(fresh.applied(), map.applied());
+    assert_eq!(fresh.structure(), map.structure());
+    // The redo stack came back too.
+    assert_eq!(fresh.redo().map(|t| t.seq), map.redo().map(|t| t.seq));
+    assert_eq!(fresh.pieces.pieces(), map.pieces.pieces());
+}
+
+/// A text insert bigger than one record (a huge paste) is split over several and replays whole;
+/// a journal cut inside the split drops the whole insert, never half of it.
+#[test]
+fn a_huge_text_insert_survives_the_sidecar() {
+    let base = br#"{"a": [1, 2, 3]}"#;
+    let path = tmp("text-huge.json", base);
+    let side = path.with_extension("jvedit");
+    let mut w = SidecarWriter::create(&side, &header_for(&path, Format::Json)).unwrap();
+    let mut map = EditMap::new(base.len());
+    let small = map.splice_text(1, 0, b" ", Group::New).unwrap();
+    w.log_text(&map.add, 1, 0, small.inserted, Group::New)
+        .unwrap();
+    let big: Vec<u8> = (0..70u32 << 20).map(|i| b'a' + (i % 26) as u8).collect();
+    let ch = map.splice_text(7, 0, &big, Group::New).unwrap();
+    w.log_text(&map.add, 7, 0, ch.inserted, Group::New).unwrap();
+    drop(w);
+    let l = sidecar::read(&side).unwrap().unwrap();
+    assert_eq!(l.records.len(), 4, "one small, two parts and the rest");
+    let mut fresh = EditMap::new(base.len());
+    assert_eq!(sidecar::replay(&mut fresh, &l.records), (4, None));
+    assert_eq!(fresh.pieces.pieces(), map.pieces.pieces());
+    assert_eq!(fresh.add, map.add);
+    // Cut after the first part: only the small edit replays.
+    let mut cut = EditMap::new(base.len());
+    let (n, err) = sidecar::replay(&mut cut, &l.records[..2]);
+    assert_eq!(n, 1);
+    assert!(err.is_some());
+    let _ = std::fs::remove_file(&side);
+    let _ = std::fs::remove_file(&path);
+}
+
+fn spilled_bytes(map: &EditMap, base: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for p in map.pieces.pieces() {
+        match p.buf {
+            Buf::Orig => out.extend_from_slice(&base[p.start as usize..p.end() as usize]),
+            b => out.extend_from_slice(&map.buf_bytes(b, p.start, p.end())),
+        }
+    }
+    out
+}
+
+/// A spilled insert (Format Document's output) is journaled by reference and replays from the
+/// spill file; a spill file that lost its bytes makes the record torn, never wrong text.
+#[test]
+fn a_spilled_edit_replays_from_the_sidecar() {
+    let base = br#"{"a": [1, 2, 3]}"#;
+    let path = tmp("spill.json", base);
+    let side = path.with_extension("jvedit");
+    let spill = path.with_extension("jvspill");
+    let mut w = SidecarWriter::create(&side, &header_for(&path, Format::Json)).unwrap();
+    let mut map = EditMap::new(base.len());
+    map.keep_spill(true);
+    map.attach_spill(&spill).unwrap();
+    let pretty: Vec<u8> = (0..200_000u32)
+        .flat_map(|i| format!("  {i},\n").into_bytes())
+        .collect();
+    let mut a = map.spill_appender().unwrap();
+    a.write(&pretty).unwrap();
+    let span = a.finish();
+    map.splice_spill(0, base.len(), &span).unwrap();
+    w.log_spill(&spill, 0, base.len(), &span).unwrap();
+    // Typing inside the spilled text, then an undo of it.
+    let ch = map.splice_text(5, 2, b"xy", Group::Typing(1)).unwrap();
+    w.log_text(&map.add, 5, 2, ch.inserted, Group::Typing(1))
+        .unwrap();
+    let ch = map.splice_text(9, 0, b"z", Group::New).unwrap();
+    w.log_text(&map.add, 9, 0, ch.inserted, Group::New).unwrap();
+    let seq = map.undo().unwrap().seq;
+    w.log_undo(seq).unwrap();
+    drop(w);
+    let want = spilled_bytes(&map, base);
+    drop(map);
+    assert!(spill.exists(), "kept for crash recovery");
+    let l = sidecar::read(&side).unwrap().unwrap();
+    let mut fresh = EditMap::new(base.len());
+    fresh.keep_spill(true);
+    assert_eq!(
+        sidecar::replay(&mut fresh, &l.records),
+        (l.records.len(), None)
+    );
+    assert_eq!(spilled_bytes(&fresh, base), want);
+    drop(fresh);
+    // The spill file lost its tail: replay stops before the spilled edit.
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&spill)
+        .unwrap();
+    f.set_len(span.start + span.len / 2).unwrap();
+    drop(f);
+    let mut torn = EditMap::new(base.len());
+    let (n, err) = sidecar::replay(&mut torn, &l.records);
+    assert_eq!(n, 0);
+    assert!(err.is_some());
+    torn.keep_spill(false);
+    drop(torn);
+    assert!(
+        !spill.exists(),
+        "deleted with the last map that does not keep it"
+    );
+    let _ = std::fs::remove_file(&side);
+    let _ = std::fs::remove_file(&path);
+}

@@ -157,6 +157,8 @@ pub struct Job {
     /// `Document`: the scratch file with the logical index ([`super::lazy::snapshot`]); the
     /// worker removes it after reading, [`super::client::spawn`] when the run ends.
     pub index: Option<PathBuf>,
+    /// The spill file `Buf::Spill` pieces read from.
+    pub spill: Option<PathBuf>,
     pub pieces: Vec<Piece>,
     pub add: Vec<u8>,
 }
@@ -431,6 +433,10 @@ pub fn write_job(w: &mut impl Write, job: &Job) -> io::Result<()> {
         Some(p) => e.u8(1).bytes(&path_bytes(p)),
         None => e.u8(0),
     };
+    match &job.spill {
+        Some(p) => e.u8(1).bytes(&path_bytes(p)),
+        None => e.u8(0),
+    };
     e.u64(job.pieces.len() as u64).u64(job.add.len() as u64);
     frame(w, K_JOB, &e.0)?;
     const PIECE: usize = 17;
@@ -440,6 +446,7 @@ pub fn write_job(w: &mut impl Write, job: &Job) -> io::Result<()> {
             e.u8(match p.buf {
                 Buf::Orig => 0,
                 Buf::Add => 1,
+                Buf::Spill => 2,
             })
             .u64(p.start)
             .u64(p.len);
@@ -542,6 +549,10 @@ pub fn read_job(r: &mut impl Read) -> io::Result<Job> {
         0 => None,
         _ => Some(path_from(d.bytes()?)),
     };
+    let spill = match d.u8()? {
+        0 => None,
+        _ => Some(path_from(d.bytes()?)),
+    };
     let n_pieces = usize::try_from(d.u64()?).map_err(|_| bad("piece count"))?;
     let n_add = usize::try_from(d.u64()?).map_err(|_| bad("add length"))?;
     // Never trust a count for an allocation: grow as data arrives.
@@ -557,6 +568,7 @@ pub fn read_job(r: &mut impl Read) -> io::Result<Job> {
                     let buf = match d.u8()? {
                         0 => Buf::Orig,
                         1 => Buf::Add,
+                        2 => Buf::Spill,
                         _ => return Err(bad("piece buffer")),
                     };
                     pieces.push(Piece {
@@ -610,6 +622,7 @@ pub fn read_job(r: &mut impl Read) -> io::Result<Job> {
         prefilter,
         sink,
         index,
+        spill,
         pieces,
         add,
     })

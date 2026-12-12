@@ -88,6 +88,7 @@ details in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)):
 | Ctrl+Enter (edit dialog) | Save the draft to the sidecar |
 | Ctrl+Z / Ctrl+Y (or Ctrl+Shift+Z) | Undo / redo |
 | Ctrl+S | Flush the sidecar and write what fits in place into the .json |
+| Shift+Alt+F | Format Document: pretty-print the whole document as one edit (Ctrl+Z undoes it; Ctrl+S writes it) |
 | Ctrl+← / → (text view) | Move by word (Option+← / → on macOS); add Shift to select |
 | Double / triple click (text view) | Select the token / the line; Esc clears the selection |
 

@@ -2,8 +2,8 @@
 //! (typically 6–10× fewer items), and also records grammar errors with recovery.
 
 use super::skeleton::{
-    BigContainer, Checkpoint, ContainerKind, ContainerUpdate, INLINE_MAX_SPAN, LineCkpt, LineMark,
-    OPEN_END, PrettyLines, Skeleton, SkeletonDelta,
+    BigContainer, Checkpoint, ContainerKind, ContainerUpdate, INLINE_MAX_SPAN, LONG_LINE, LineCkpt,
+    LineMark, LongLine, OPEN_END, PrettyLines, Skeleton, SkeletonDelta,
 };
 use crate::config::{Format, IndexConfig};
 use crate::error::{ErrorKind, ParseError};
@@ -61,11 +61,18 @@ impl Frame {
     }
 }
 
-/// Line table data for a chunk: `\n` count from the chunk start to every stride boundary.
+/// Line table data for a chunk: `\n` count from the chunk start to every stride boundary, and
+/// where its lines longer than [`LONG_LINE`] are (the raw text view wraps them).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LineCounts {
     pub at_boundaries: Vec<u64>,
     pub total: u64,
+    /// Chunk-relative offsets of the first and the last `\n`.
+    pub first_lf: Option<u32>,
+    pub last_lf: Option<u32>,
+    /// Lines between two `\n`s of the chunk longer than [`LONG_LINE`]: (relative start,
+    /// length without the `\n`, newlines in the chunk before it).
+    pub long: Vec<(u32, u32, u64)>,
 }
 
 impl LineCounts {
@@ -74,27 +81,41 @@ impl LineCounts {
     pub fn compute(chunk: &[u8], base: u64, stride: u64, out: &mut LineCounts) {
         out.at_boundaries.clear();
         out.total = 0;
+        out.first_lf = None;
+        out.last_lf = None;
+        out.long.clear();
         if stride == 0 {
             return;
         }
         let end = base + chunk.len() as u64;
         let mut boundary = (base / stride + 1) * stride;
-        let mut from = 0usize;
         let mut count = 0u64;
+        let mut prev: Option<usize> = None;
+        for p in memchr::memchr_iter(b'\n', chunk) {
+            // A boundary at or before this newline does not count it.
+            while boundary <= base + p as u64 {
+                out.at_boundaries.push(count);
+                boundary += stride;
+            }
+            match prev {
+                Some(q) => {
+                    let len = p - q - 1;
+                    if len as u64 > LONG_LINE
+                        && let (Ok(s), Ok(n)) = (u32::try_from(q + 1), u32::try_from(len))
+                    {
+                        out.long.push((s, n, count));
+                    }
+                }
+                None => out.first_lf = u32::try_from(p).ok(),
+            }
+            prev = Some(p);
+            count += 1;
+        }
         while boundary <= end {
-            let to = usize::try_from(boundary - base)
-                .unwrap_or(chunk.len())
-                .min(chunk.len());
-            count += chunk
-                .get(from..to)
-                .map_or(0, |s| memchr::memchr_iter(b'\n', s).count()) as u64;
             out.at_boundaries.push(count);
-            from = to;
             boundary += stride;
         }
-        count += chunk
-            .get(from..)
-            .map_or(0, |s| memchr::memchr_iter(b'\n', s).count()) as u64;
+        out.last_lf = prev.and_then(|p| u32::try_from(p).ok());
         out.total = count;
     }
 }
@@ -124,11 +145,15 @@ pub struct Builder {
     pub(super) promoted: usize,
     pub(super) last_string_start: Option<u64>,
     newlines_before: u64,
+    /// Start and number of the line still open at the end of the bytes fed so far.
+    line_start: u64,
+    line_no: u64,
     // publication watermarks for deltas
     pub_containers: usize,
     pub_ckpts: Vec<usize>,
     pub_errors: usize,
     pub_lines: usize,
+    pub_long: usize,
     dirty: Vec<u32>,
 }
 
@@ -163,10 +188,13 @@ impl Builder {
             promoted: 1,
             last_string_start: None,
             newlines_before: 0,
+            line_start: 0,
+            line_no: 0,
             pub_containers: 0,
             pub_ckpts: Vec::new(),
             pub_errors: 0,
             pub_lines: 0,
+            pub_long: 0,
             dirty: Vec::new(),
         }
     }
@@ -187,11 +215,11 @@ impl Builder {
             let b = bytes.get(p as usize).copied().unwrap_or(b' ');
             self.token(base + u64::from(p), b, reset);
         }
-        self.add_lines(lines);
+        self.add_lines(base, lines);
         self.skel.indexed_until = base + bytes.len() as u64;
     }
 
-    pub(crate) fn add_lines(&mut self, lines: &LineCounts) {
+    pub(crate) fn add_lines(&mut self, base: u64, lines: &LineCounts) {
         for &c in &lines.at_boundaries {
             let offset = self.skel.line_table.len() as u64 * self.skel.line_stride;
             self.skel.line_table.push(LineMark {
@@ -199,7 +227,33 @@ impl Builder {
                 newlines_before: self.newlines_before + c,
             });
         }
+        let before = self.newlines_before;
         self.newlines_before += lines.total;
+        if let (Some(first), Some(last)) = (lines.first_lf, lines.last_lf) {
+            self.long_line(self.line_start, base + u64::from(first));
+            self.skel
+                .long_lines
+                .extend(lines.long.iter().map(|&(s, n, c)| LongLine {
+                    start: base + u64::from(s),
+                    len: u64::from(n),
+                    line: before + c,
+                }));
+            self.line_start = base + u64::from(last) + 1;
+            self.line_no = self.newlines_before;
+        }
+    }
+
+    /// Records the line `[start, end)` (`end`: its newline or the end of the file) if it is
+    /// long.
+    fn long_line(&mut self, start: u64, end: u64) {
+        let len = end.saturating_sub(start);
+        if len > LONG_LINE {
+            self.skel.long_lines.push(LongLine {
+                start,
+                len,
+                line: self.line_no,
+            });
+        }
     }
 
     /// A single token (absolute position, byte, NDJSON string-reset flag).
@@ -504,6 +558,7 @@ impl Builder {
                 c.pretty.saved = saved;
             }
         }
+        self.long_line(self.line_start, len);
         self.dirty.push(0);
         self.skel.indexed_until = len;
         self.skel.complete = true;
@@ -561,6 +616,13 @@ impl Builder {
             .unwrap_or(&[])
             .to_vec();
         self.pub_lines = self.skel.line_table.len();
+        let new_long_lines = self
+            .skel
+            .long_lines
+            .get(self.pub_long..)
+            .unwrap_or(&[])
+            .to_vec();
+        self.pub_long = self.skel.long_lines.len();
 
         SkeletonDelta {
             new_containers,
@@ -568,6 +630,7 @@ impl Builder {
             new_errors,
             error_count: self.skel.error_count,
             new_lines,
+            new_long_lines,
             indexed_until: self.skel.indexed_until,
             complete: self.skel.complete,
         }

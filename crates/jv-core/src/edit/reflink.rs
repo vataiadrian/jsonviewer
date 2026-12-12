@@ -451,10 +451,7 @@ pub fn install(base: &Path, side: &Path, new_len: u64, fail_after_log: bool) -> 
     let add: u64 = loaded
         .records
         .iter()
-        .map(|r| match r {
-            super::sidecar::Record::Add { bytes, .. } => bytes.len() as u64,
-            _ => 0,
-        })
+        .map(|r| r.add_bytes().map_or(0, |b| b.len() as u64))
         .sum();
     let mut w = super::sidecar::SidecarWriter::resume(side, loaded.valid_end, add)?;
     w.log_replace(new_len)?;

@@ -71,12 +71,17 @@ pub struct OpenDoc {
     /// Taken beforehand so a concurrent write can cause at most a spurious alert, never a missed
     /// one.
     pub stamp: FileStamp,
+    /// The file's id, length and time as this document read it: a save refuses a file another
+    /// program changed or replaced since (same length included).
+    pub base_id: Option<jv_core::edit::save::BaseId>,
     /// View restore in progress after a reload (F5).
     pub(crate) restore: Option<Restore>,
     /// Editing session (sidecar journal + the lock on the base file), see `editing.rs`.
     pub(crate) edit: crate::editing::EditState,
     /// Text view state (position, folds, cursor).
     pub text: crate::textview::TextState,
+    /// Raw (editable) text view state: caret, selection, line index cache.
+    pub raw: crate::rawview::RawState,
 }
 
 /// On open, wait at most this long for the first index delta.
@@ -100,6 +105,9 @@ impl OpenDoc {
         // E2: roll back an interrupted in-place write BEFORE mapping the file.
         let recovered = crate::editing::recover_before_open(path);
         let stamp = FileStamp::of(path)?;
+        // Before opening, like the stamp: a replacement in between makes a save refuse (safe),
+        // never pass.
+        let base_id = jv_core::edit::save::BaseId::of_path(path).ok();
         let src = Source::open(path, mode)?;
         // Look only at the first 8 KiB (UTF-16 BOM, NUL bytes) — open time does not grow.
         let head = src.window(0, 8192);
@@ -133,9 +141,11 @@ impl OpenDoc {
             content,
             notify,
             stamp,
+            base_id,
             restore: None,
             edit: crate::editing::EditState::default(),
             text: crate::textview::TextState::default(),
+            raw: crate::rawview::RawState::default(),
         };
         doc.edit.recovered = recovered;
         doc.edit.read_only = crate::editing::read_only(path);

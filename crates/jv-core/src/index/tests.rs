@@ -503,3 +503,73 @@ proptest! {
         assert_stage2_equal(&bytes, &small_cfg(Format::Json, chunk));
     }
 }
+
+/// Lines longer than `LONG_LINE`, by a direct scan.
+fn naive_long_lines(bytes: &[u8]) -> Vec<LongLine> {
+    let mut out = Vec::new();
+    let (mut start, mut line) = (0usize, 0u64);
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            if (i - start) as u64 > LONG_LINE {
+                out.push(LongLine {
+                    start: start as u64,
+                    len: (i - start) as u64,
+                    line,
+                });
+            }
+            start = i + 1;
+            line += 1;
+        }
+    }
+    if (bytes.len() - start) as u64 > LONG_LINE {
+        out.push(LongLine {
+            start: start as u64,
+            len: (bytes.len() - start) as u64,
+            line,
+        });
+    }
+    out
+}
+
+#[test]
+fn long_lines_are_listed_whatever_the_chunking() {
+    let long = |n: usize| {
+        let mut s = String::from("[");
+        while s.len() < n {
+            s.push_str("1234567,");
+        }
+        s.push_str("0]");
+        s
+    };
+    let l = LONG_LINE as usize;
+    // At the start, in the middle (between short lines), exactly at the limit, at the end.
+    let cases = [
+        format!("{}\n[1]\n", long(l + 10)),
+        format!("[1]\n{}\n{}\n[2]", long(3 * l), long(l + 1)),
+        format!("[{}]\n", "1,".repeat(l / 2 - 1)),
+        format!("[1]\n[2]\n{}", long(2 * l + 5)),
+        long(l + 1),
+    ];
+    for (i, doc) in cases.iter().enumerate() {
+        let bytes = doc.as_bytes();
+        let want = naive_long_lines(bytes);
+        for chunk in [4096, 65_536, 1 << 20] {
+            let mut cfg = small_cfg(Format::Ndjson, chunk);
+            cfg.first_chunk_size = chunk;
+            cfg.line_stride = 1024;
+            cfg.big_threshold = 1 << 20;
+            cfg.checkpoint_gap = 1 << 16;
+            let seq = index_slice(bytes, &cfg).unwrap();
+            assert_eq!(seq.long_lines, want, "case {i}, chunk={chunk}");
+            let (par, applied) = stream(bytes, &cfg);
+            assert_eq!(par.long_lines, want, "case {i}, chunk={chunk}");
+            assert_eq!(applied.long_lines, want, "case {i}, chunk={chunk} (deltas)");
+        }
+        let cfg = small_cfg(Format::Ndjson, 4096);
+        assert_eq!(
+            index_reference(bytes, &cfg).long_lines,
+            want,
+            "case {i}, reference"
+        );
+    }
+}
