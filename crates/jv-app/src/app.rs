@@ -756,6 +756,10 @@ impl App {
             s.stale = true;
             s.stale_since = Some(Instant::now());
         }
+        // A hit not yet shown in the editable view points at the old bytes.
+        if let Some(d) = &mut self.doc {
+            d.raw.hit = None;
+        }
     }
 
     /// Like an editor's find, a search whose content changed (an edit, a reload, a discard)
@@ -924,6 +928,9 @@ impl App {
             return;
         };
         self.search.current = Some(i);
+        // Only the view on screen takes the hit: one left pending would win over the selection
+        // made later, at offsets edits may have moved.
+        let raw_shown = self.text_view && !self.formatted_on();
         if let Some(d) = &mut self.doc {
             self.search.message = d.jump_to_offset(off).err();
             // Hit context — shows what matched even inside a 50 MB string.
@@ -934,6 +941,7 @@ impl App {
             self.search.context = Some(d.context_at(off, len, 40));
             // The text view selects the matched text (an editor's find), not just the line.
             d.text.hit = Some((off, len));
+            d.raw.hit = raw_shown.then_some((off, len));
         }
     }
 
@@ -3221,6 +3229,7 @@ impl eframe::App for App {
         let formatted = self.formatted_on();
         let mut actions = Vec::new();
         let mut welcome_cmd = None;
+        let mut raw_edited = false;
         egui::CentralPanel::default()
             // Without a fill, eframe's fixed dark clear color would show through even in the light
             // theme.
@@ -3281,7 +3290,13 @@ impl eframe::App for App {
                             self.minimap_off = d.text.minimap.off;
                             a
                         } else {
-                            d.show_raw(ui, &pal, keyboard, hits)
+                            d.raw.minimap.off = self.minimap_off;
+                            let before = (d.src.map.version, d.src.map.add.len());
+                            let a = d.show_raw(ui, &pal, keyboard, hits);
+                            self.minimap_off = d.raw.minimap.off;
+                            // Typed here: the search hits and jq results are of the old bytes.
+                            raw_edited = before != (d.src.map.version, d.src.map.add.len());
+                            a
                         };
                     }
                     Some(d) => {
@@ -3310,6 +3325,9 @@ impl eframe::App for App {
                     }
                 }
             });
+        if raw_edited {
+            self.mark_search_stale();
+        }
         // Typing into the formatted (read-only) view: offer the real bytes.
         if self.text_view
             && formatted

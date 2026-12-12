@@ -424,11 +424,23 @@ impl<'a, S: ByteSource + ?Sized> Doc<'a, S> {
     /// The deepest value containing the offset, with its path from the root.
     /// Only READS — expanding is the caller's decision (see [`crate::rows::RowModel::reveal`]).
     pub fn locate(&self, offset: u64) -> Vec<ChildInfo> {
-        let mut path = Vec::new();
+        self.locate_from(offset, &[])
+    }
+
+    /// [`Self::locate`], continuing from `hint`: the path of an offset located before (at or
+    /// below `offset`). In a big container the scan starts at the hint's child instead of the
+    /// checkpoint before it when that is closer, so sorted offsets (search hits) are found
+    /// without rescanning the same siblings.
+    pub fn locate_from(&self, offset: u64, hint: &[ChildInfo]) -> Vec<ChildInfo> {
+        let mut path: Vec<ChildInfo> = Vec::new();
         let mut node = self.root();
         loop {
+            // The hint's child at this depth, while the path so far is the hint's own.
+            let same = path.len() < hint.len()
+                && path.iter().zip(hint).all(|(a, b)| a.ordinal == b.ordinal);
+            let h = hint.get(path.len()).filter(|_| same);
             let next = match node {
-                NodeRef::Big(idx) => self.locate_in_big(idx, offset),
+                NodeRef::Big(idx) => self.locate_in_big(idx, offset, h),
                 NodeRef::Small(s) => {
                     self.locate_in_small(s, offset, &mut path);
                     return path;
@@ -447,16 +459,29 @@ impl<'a, S: ByteSource + ?Sized> Doc<'a, S> {
         }
     }
 
-    fn locate_in_big(&self, idx: u32, offset: u64) -> Option<ChildInfo> {
+    fn locate_in_big(&self, idx: u32, offset: u64, hint: Option<&ChildInfo>) -> Option<ChildInfo> {
         let c = self.ix.container(idx)?;
         if c.kind != ContainerKind::Root && (offset < c.start || offset >= c.end) {
             return None;
         }
         let (mut pos, mut ord) = self.ix.ck_for_offset(idx, offset)?;
+        if let Some(h) = hint
+            && h.start > pos
+            && h.start <= offset
+        {
+            (pos, ord) = (h.start, h.ordinal);
+        }
         let ctx = self.context(c.kind);
         let mut best: Option<ChildInfo> = None;
+        // The target is usually near the scan's start (a checkpoint, or the hint's child): a
+        // short run first, longer ones while it is not reached, instead of a full batch.
+        let mut want = SMALL_WANT;
         loop {
-            let (w, tape) = self.siblings_adaptive(pos, ctx, SCAN_BATCH);
+            let (w, tape) = match self.siblings_small(pos, ctx, want) {
+                Some(small) => small,
+                None => self.siblings_adaptive(pos, ctx, want),
+            };
+            want = (want * 4).min(SCAN_BATCH);
             for i in tape.top_level() {
                 let start = tape.start(i)?;
                 if start > offset {

@@ -145,6 +145,14 @@ fn value_start(b: Bytes<'_>, tape: &Tape, i: usize) -> Option<u64> {
     }
 }
 
+/// Where [`Doc::text_line_at`] found an offset: its path, and for each level the lines before
+/// it in its parent.
+#[derive(Clone, Debug, Default)]
+pub struct LineHint {
+    path: Vec<ChildInfo>,
+    before: Vec<u64>,
+}
+
 impl<S: ByteSource + ?Sized> Doc<'_, S> {
     /// Whether the text view can show this document.
     pub fn text_supported(&self) -> bool {
@@ -285,6 +293,18 @@ impl<S: ByteSource + ?Sized> Doc<'_, S> {
 
     /// Lines of `node`'s children before ordinal `ord`.
     fn lines_before(&self, node: NodeRef, ord: u64, l: Layout) -> Option<u64> {
+        self.lines_before_from(node, ord, l, None)
+    }
+
+    /// [`Self::lines_before`], continuing from `start` = (an ordinal at or below `ord`, the
+    /// lines before it) when that is past the checkpoint before `ord`.
+    fn lines_before_from(
+        &self,
+        node: NodeRef,
+        ord: u64,
+        l: Layout,
+        start: Option<(u64, u64)>,
+    ) -> Option<u64> {
         let (mut from, mut acc) = (0u64, 0u64);
         if let NodeRef::Big(idx) = node {
             let c = self.ix.indexed(idx)?;
@@ -296,6 +316,12 @@ impl<S: ByteSource + ?Sized> Doc<'_, S> {
                 from = ck.ordinal;
                 acc = m.lines_before - if l.inline { m.saved_before } else { 0 };
             }
+        }
+        if let Some((o, a)) = start
+            && o > from
+            && o <= ord
+        {
+            (from, acc) = (o, a);
         }
         while from < ord {
             let want = usize::try_from(ord - from)
@@ -336,6 +362,51 @@ impl<S: ByteSource + ?Sized> Doc<'_, S> {
             line += 1; // the container's opening line
         }
         Some(line)
+    }
+
+    /// The first line of the value at byte `offset` (as [`Self::locate`] then
+    /// [`Self::text_line_of`]), continuing from `hint`, the result for an offset at or below
+    /// this one: sorted offsets (search hits) do not rescan what the previous one read.
+    pub fn text_line_at(
+        &self,
+        offset: u64,
+        l: Layout,
+        hint: Option<&LineHint>,
+    ) -> Option<(u64, LineHint)> {
+        if !self.text_supported() {
+            return None;
+        }
+        let path = self.locate_from(offset, hint.map_or(&[][..], |h| &h.path));
+        if path.is_empty() {
+            return None;
+        }
+        let mut before = Vec::with_capacity(path.len());
+        let mut node = self.root();
+        let mut line = 0u64;
+        for (d, info) in path.iter().enumerate() {
+            let ord = info.ordinal;
+            // The hint's count at this depth, while the path so far is the hint's own.
+            let start = hint.and_then(|h| {
+                let same = h.path.len() > d
+                    && h.path
+                        .iter()
+                        .zip(&path)
+                        .take(d)
+                        .all(|(a, b)| a.ordinal == b.ordinal);
+                let o = h.path.get(d)?.ordinal;
+                same.then_some((o, *h.before.get(d)?))
+            });
+            let b = self.lines_before_from(node, ord, l, start)?;
+            before.push(b);
+            line += b;
+            let kid = self.kids(node, ord, 1, l).into_iter().next()?;
+            if d + 1 == path.len() || kid.lines == 1 {
+                break; // the value's line, or a one-line container its members are on
+            }
+            node = kid.info.node_ref()?;
+            line += 1; // the container's opening line
+        }
+        Some((line, LineHint { path, before }))
     }
 
     /// Lines from `first` on, in order (take as many as needed).

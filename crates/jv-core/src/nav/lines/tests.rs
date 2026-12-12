@@ -56,6 +56,42 @@ fn check_seek(doc: &Doc<'_>, lines: &[Line], l: Layout) {
     assert_eq!(doc.text_lines(lines.len() as u64, l).next(), None);
 }
 
+/// `text_line_at` over every offset in order, each continuing from the previous one (and,
+/// every third offset, from one further back), gives what `locate` + `text_line_of` give.
+fn check_line_at(doc: &Doc<'_>, len: u64, l: Layout) {
+    let plain = |o: u64| {
+        let p: Vec<u64> = doc.locate(o).iter().map(|c| c.ordinal).collect();
+        if p.is_empty() {
+            None
+        } else {
+            doc.text_line_of(&p, false, l)
+        }
+    };
+    let mut prev: Option<LineHint> = None;
+    let mut older: Option<LineHint> = None;
+    for o in 0..len {
+        let want = plain(o);
+        let hint = if o % 3 == 0 {
+            older.as_ref()
+        } else {
+            prev.as_ref()
+        };
+        let got = doc.text_line_at(o, l, hint);
+        assert_eq!(got.as_ref().map(|g| g.0), want, "offset {o}");
+        assert_eq!(
+            doc.text_line_at(o, l, None).map(|g| g.0),
+            want,
+            "offset {o}, no hint"
+        );
+        if let Some((_, h)) = got {
+            if o % 7 == 0 {
+                older = Some(h.clone());
+            }
+            prev = Some(h);
+        }
+    }
+}
+
 fn check_doc(bytes: &[u8], format: Format, chunk: usize, want_pretty: &str, want_compact: &str) {
     let cfg = small_cfg(format, chunk);
     let skel = index_slice(bytes, &cfg).unwrap();
@@ -64,10 +100,12 @@ fn check_doc(bytes: &[u8], format: Format, chunk: usize, want_pretty: &str, want
     let lines = all_lines(&doc, full);
     assert_eq!(text(&doc, &lines), want_pretty);
     check_seek(&doc, &lines, full);
+    check_line_at(&doc, bytes.len() as u64, full);
     let short = Layout { inline: true };
     let lines = all_lines(&doc, short);
     assert_eq!(squeeze(&text(&doc, &lines)), want_compact);
     check_seek(&doc, &lines, short);
+    check_line_at(&doc, bytes.len() as u64, short);
 }
 
 #[test]
