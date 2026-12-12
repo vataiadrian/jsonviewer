@@ -728,6 +728,11 @@ impl EditMap {
         self.next_seq = self.next_seq.max(n);
     }
 
+    /// Whether a piece refers to the spill file (a sidecar transaction cannot name it).
+    pub fn has_spill_pieces(&self) -> bool {
+        self.pieces.pieces().iter().any(|p| p.buf == Buf::Spill)
+    }
+
     /// The latest sequence number handed out (0: none yet).
     pub fn last_seq(&self) -> u64 {
         self.next_seq.saturating_sub(1)

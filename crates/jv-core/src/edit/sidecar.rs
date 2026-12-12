@@ -1648,7 +1648,15 @@ impl SidecarWriter {
     /// Atomic replace: new sidecar (header + full add buffer + snapshot) into `.tmp`, flush, then
     /// rename over the old one. This is the commit point of an in-place write: if we crash before
     /// it, the old journal (containing the intent) stays in effect.
-    pub fn replace(path: &Path, header: &Header, add: &[u8], snap: &Snapshot) -> io::Result<Self> {
+    /// `next_seq`: the sequence number the document gives its next step (text edits journaled
+    /// after the snapshot are numbered as the document's).
+    pub fn replace(
+        path: &Path,
+        header: &Header,
+        add: &[u8],
+        snap: &Snapshot,
+        next_seq: u64,
+    ) -> io::Result<Self> {
         let mut tmp = path.as_os_str().to_owned();
         tmp.push(".tmp");
         let tmp = PathBuf::from(tmp);
@@ -1665,6 +1673,7 @@ impl SidecarWriter {
         s.snapshot(snap);
         w.put(K_SNAPSHOT, &s.0)?;
         w.mark()?;
+        w.log_seq(next_seq)?;
         w.drain()?;
         w.file.sync_all()?;
         let end = w.end;

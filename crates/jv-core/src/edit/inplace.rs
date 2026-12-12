@@ -805,9 +805,15 @@ pub fn commit(
                 content: sidecar::content_crc(&rw),
                 records: None,
             };
-            SidecarWriter::replace(w.path(), &h, &next.add, &next.snapshot())
-                .map(|neww| *w = neww)
-                .map_err(|e| CommitError::Interrupted(e.to_string()))
+            SidecarWriter::replace(
+                w.path(),
+                &h,
+                &next.add,
+                &next.snapshot(),
+                next.last_seq() + 1,
+            )
+            .map(|neww| *w = neww)
+            .map_err(|e| CommitError::Interrupted(e.to_string()))
         } else {
             Ok(())
         }

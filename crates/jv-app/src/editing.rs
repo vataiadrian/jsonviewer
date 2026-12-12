@@ -496,12 +496,21 @@ impl OpenDoc {
     }
 
     /// New sidecar with the current state (first commit, or a redo after everything was undone).
-    /// Starts the sidecar if there is none; `first`: the sequence number of the first step it
-    /// will hold.
-    fn open_session(&mut self, first: u64) -> Result<(), String> {
-        if self.edit.writer.is_some() || self.edit.unjournalable {
+    /// Starts the sidecar if there is none, before an edit (`text`: one journaled as a text
+    /// record, numbered by the replay). A document that is not the plain file any more (steps
+    /// undone past a save, or kept after the last sidecar went) is journaled first as one step
+    /// from the file: a step logged on its own could not be replayed on the file.
+    fn open_session(&mut self, text: bool) -> Result<(), String> {
+        if self.edit.writer.is_some() {
             return Ok(());
         }
+        if self.edit.unjournalable {
+            if self.src.map.has_spill_pieces() {
+                return Ok(());
+            }
+            self.edit.unjournalable = false;
+        }
+        let base = self.src.map.journal_base();
         let fp = self
             .fingerprint()
             .map_err(|e| format!("the base file cannot be read: {e}"))?;
@@ -526,11 +535,23 @@ impl OpenDoc {
             }
         })?;
         let mut w = w;
-        // Its text edits are numbered as the document's (a replay starts at 1).
-        if let Err(e) = w.log_seq(first) {
+        let logged = match &base {
+            Some(b) => w.log_txn(&self.src.map.add, b),
+            // Its text edits are numbered as the document's (a replay starts at 1).
+            None if text => w.log_seq(self.src.map.last_seq() + 1),
+            None => Ok(()),
+        };
+        if let Err(e) = logged {
             let _ = w.delete();
+            if base.is_some() {
+                // Spilled bytes (or a full disk): no recovery for these changes, rather than
+                // a wrong one.
+                self.edit.unjournalable = true;
+                return Ok(());
+            }
             return Err(format!("the sidecar cannot be written: {e}"));
         }
+        self.edit.floor = self.src.map.last_seq();
         // Logging must never wait for the disk on the UI thread.
         let _ = w.background();
         // The sidecar may refer to the spill file: it survives a close now.
@@ -621,12 +642,8 @@ impl OpenDoc {
         if self.edit.conflict.is_some() {
             return Err("decide about the inapplicable sidecar first".into());
         }
+        self.open_session(false)?;
         let out = self.src.edit(&self.skel, &self.cfg, op)?;
-        if let Err(e) = self.open_session(self.src.map.last_seq()) {
-            self.src.map.undo();
-            self.src.map.forget_redo();
-            return Err(e);
-        }
         let logged = match (self.edit.writer.as_mut(), self.src.map.applied().last()) {
             (Some(w), Some(t)) => w.log_txn(&self.src.map.add, t),
             _ => Ok(()),
@@ -653,7 +670,7 @@ impl OpenDoc {
         if let Some(b) = self.edit_blocker() {
             return Err(b.into());
         }
-        self.open_session(self.src.map.last_seq() + 1)?;
+        self.open_session(true)?;
         let ch = self
             .src
             .splice_text(at, remove, bytes, group)
@@ -700,7 +717,7 @@ impl OpenDoc {
         if let Some(b) = self.edit_blocker() {
             return Err(b.into());
         }
-        self.open_session(self.src.map.last_seq() + 1)?;
+        self.open_session(true)?;
         let ch = self
             .src
             .map
@@ -825,12 +842,8 @@ impl OpenDoc {
         if self.edit.conflict.is_some() {
             return Err("decide about the inapplicable sidecar first".into());
         }
+        self.open_session(false)?;
         let out = self.src.apply_planned(&self.cfg, planned)?;
-        if let Err(e) = self.open_session(self.src.map.last_seq()) {
-            self.src.map.undo();
-            self.src.map.forget_redo();
-            return Err(e);
-        }
         let logged = match (self.edit.writer.as_mut(), self.src.map.applied().last()) {
             (Some(w), Some(t)) => w.log_txn(&self.src.map.add, t),
             _ => Ok(()),
@@ -880,26 +893,12 @@ impl OpenDoc {
     fn restart_journal(&mut self) {
         self.close_session();
         if !is_dirty(self) {
+            // The next edit's sidecar starts from the document as it is (`open_session`).
             return;
         }
-        let Some(base) = self.src.map.journal_base() else {
-            return;
-        };
-        if self.open_session(base.seq).is_err() {
-            self.edit.unjournalable = true;
-            return;
-        }
-        let logged = match self.edit.writer.as_mut() {
-            Some(w) => w.log_txn(&self.src.map.add, &base),
-            None => return,
-        };
-        if logged.is_err() {
-            // Spilled bytes (or a full disk): no recovery for these changes (until a later
-            // restart succeeds), rather than a wrong one.
-            self.close_session();
+        if self.open_session(false).is_err() {
             self.edit.unjournalable = true;
         }
-        self.edit.floor = self.src.map.last_seq();
     }
 
     /// Redo. `Some(label)` if there was anything to redo.
@@ -3023,6 +3022,503 @@ mod qa_restart_tests {
             "QA {n} toggles: {:?}, ~{} MB of sidecar rewritten",
             t.elapsed(),
             written >> 20
+        );
+    }
+}
+
+#[cfg(test)]
+mod qa2_tests {
+    use super::*;
+    use jv_core::edit::map::Group;
+    use jv_core::edit::ops::Op;
+    use jv_core::source::Mode;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    fn dir() -> PathBuf {
+        let d = std::env::temp_dir().join(format!("jv-app-qa2-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn open(p: &std::path::Path) -> OpenDoc {
+        let mut d = OpenDoc::open(p, Mode::Pread, Arc::new(|| {})).unwrap();
+        let t = Instant::now();
+        while d.indexing() && t.elapsed() < Duration::from_secs(10) {
+            d.pump();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        d
+    }
+
+    fn all(d: &OpenDoc) -> String {
+        String::from_utf8_lossy(&d.src.read_range(0, d.src.len())).into_owned()
+    }
+
+    fn version_of(side: &std::path::Path) -> u16 {
+        let b = std::fs::read(side).unwrap();
+        // Both header slots; the newer one counts, the max is a fair proxy.
+        let v0 = u16::from_le_bytes([b[8], b[9]]);
+        let slot = (sidecar_records_at() / 2) as usize;
+        let v1 = b
+            .get(slot + 8..slot + 10)
+            .map_or(0, |x| u16::from_le_bytes([x[0], x[1]]));
+        v0.max(v1)
+    }
+
+    fn sidecar_records_at() -> u64 {
+        // RECORDS_AT = 2 * SLOT; find SLOT from a fresh sidecar's length.
+        let p = dir().join("qa2-slot.json");
+        std::fs::write(&p, "[1]").unwrap();
+        let _ = std::fs::remove_file(sidecar::beside(&p));
+        let mut d = open(&p);
+        d.commit(&Op::Replace {
+            path: vec![0, 0],
+            value: "2".into(),
+        })
+        .unwrap();
+        d.flush_sidecar().unwrap();
+        let w = d.edit.writer.as_ref().unwrap();
+        let _ = w.settle();
+        let len = std::fs::metadata(sidecar::beside(&p)).unwrap().len();
+        drop(d);
+        let _ = std::fs::remove_file(sidecar::beside(&p));
+        // Records are small: round down to a power of two.
+        let mut s = 1u64;
+        while s * 2 <= len {
+            s *= 2;
+        }
+        s
+    }
+
+    /// In-place commit leaving pending changes rewrites the sidecar as add + snapshot, with no
+    /// K_SEQ, while the document keeps numbering its steps. A text edit after it is replayed
+    /// as step 1; its undo record carries the document's number: the replay stops there and the
+    /// undone edit comes back.
+    #[test]
+    fn qa2_text_undo_after_partial_in_place_commit() {
+        let p = dir().join("qa2-inplace-text.json");
+        let body = "{\"a\":\"u\",\"b\":\"v\"}";
+        std::fs::write(&p, body).unwrap();
+        let _ = std::fs::remove_file(sidecar::beside(&p));
+        let mut d = open(&p);
+        // Grows: stays in the sidecar.
+        d.commit(&Op::Replace {
+            path: vec![0, 0],
+            value: "\"much-longer-value\"".into(),
+        })
+        .unwrap();
+        // Same length: written in place.
+        d.commit(&Op::Replace {
+            path: vec![0, 1],
+            value: "\"w\"".into(),
+        })
+        .unwrap();
+        let s = d.commit_in_place().unwrap();
+        eprintln!(
+            "QA2 commit: written {} remaining {} pending {} last_seq {}",
+            s.written,
+            s.remaining.len(),
+            d.src.map.pending(),
+            d.src.map.last_seq()
+        );
+        assert!(d.src.map.pending() > 0, "the grown value stays pending");
+        d.commit_text(0, 0, b" ", Group::New).unwrap();
+        assert!(d.undo_edit().is_some());
+        let want = all(&d);
+        d.flush_sidecar().unwrap();
+        drop(d);
+        let d = open(&p);
+        let got = all(&d);
+        assert_eq!(
+            got,
+            want,
+            "conflict {:?} recovered {:?}",
+            d.edit.conflict.as_ref().map(|c| c.reason.clone()),
+            d.edit.recovered
+        );
+    }
+
+    /// Same, with a redo: the redo record does not match either.
+    #[test]
+    fn qa2_text_undo_redo_after_partial_in_place_commit() {
+        let p = dir().join("qa2-inplace-text-redo.json");
+        let body = "{\"a\":\"u\",\"b\":\"v\"}";
+        std::fs::write(&p, body).unwrap();
+        let _ = std::fs::remove_file(sidecar::beside(&p));
+        let mut d = open(&p);
+        d.commit(&Op::Replace {
+            path: vec![0, 0],
+            value: "\"much-longer-value\"".into(),
+        })
+        .unwrap();
+        d.commit(&Op::Replace {
+            path: vec![0, 1],
+            value: "\"w\"".into(),
+        })
+        .unwrap();
+        d.commit_in_place().unwrap();
+        d.commit_text(0, 0, b" ", Group::New).unwrap();
+        d.commit_text(0, 0, b"\n", Group::New).unwrap();
+        assert!(d.undo_edit().is_some());
+        assert!(d.undo_edit().is_some());
+        assert!(d.redo_edit().is_some());
+        let want = all(&d);
+        d.flush_sidecar().unwrap();
+        drop(d);
+        let d = open(&p);
+        assert_eq!(
+            all(&d),
+            want,
+            "conflict {:?} recovered {:?}",
+            d.edit.conflict.as_ref().map(|c| c.reason.clone()),
+            d.edit.recovered
+        );
+    }
+
+    /// Format compatibility: a first sidecar of plain text edits stays below v6; one started
+    /// after earlier steps is v6. A value edit (its Txn carries its own seq) after earlier
+    /// steps is written as v6 although it needs no K_SEQ.
+    #[test]
+    fn qa2_sidecar_versions() {
+        let p = dir().join("qa2-version.json");
+        std::fs::write(&p, "[1, 2]").unwrap();
+        let side = sidecar::beside(&p);
+        let _ = std::fs::remove_file(&side);
+        let mut d = open(&p);
+        d.commit_text(0, 0, b" ", Group::New).unwrap();
+        d.flush_sidecar().unwrap();
+        let v_text = version_of(&side);
+        // Everything undone (sidecar goes), a value edit after it.
+        assert!(d.undo_edit().is_some());
+        assert!(!side.exists());
+        d.commit(&Op::Replace {
+            path: vec![0, 0],
+            value: "7".into(),
+        })
+        .unwrap();
+        d.flush_sidecar().unwrap();
+        let v_value = version_of(&side);
+        eprintln!("QA2 versions: first text {v_text}, value edit after an undone step {v_value}");
+        drop(d);
+        let d = open(&p);
+        assert_eq!(all(&d), "[7, 2]");
+        assert!(
+            v_text < 6,
+            "a first plain text sidecar stays readable by v5 builds"
+        );
+    }
+
+    fn lcg(s: &mut u64) -> usize {
+        *s = s
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (*s >> 33) as usize
+    }
+
+    /// Random text edits (typing groups and new steps), value edits, batches, undo / redo and
+    /// partial in-place commits, then a crash: the reopened document equals the one before.
+    #[test]
+    fn qa2_fuzz_value_and_text() {
+        let n: u64 = std::env::var("QA_N")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(60);
+        let seed0: u64 = std::env::var("QA_SEED")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1);
+        let inplace = std::env::var("QA_INPLACE").map_or(true, |v| v != "0");
+        let mut fails = Vec::new();
+        for case in 0..n {
+            let mut s = seed0.wrapping_add(case).wrapping_mul(0x9E3779B97F4A7C15) | 1;
+            let p = dir().join(format!("qa2-fuzz-{seed0}-{case}.json"));
+            let body = "{\"a\": \"u\", \"b\": [1, 2, 3], \"c\": \"xy\"}";
+            std::fs::write(&p, body).unwrap();
+            let _ = std::fs::remove_file(sidecar::beside(&p));
+            let mut d = open(&p);
+            let len = 3 + lcg(&mut s) % 16;
+            let mut log = Vec::new();
+            for _ in 0..len {
+                let k = lcg(&mut s) % 11;
+                let r = match k {
+                    0..=2 => {
+                        let l = d.src.len();
+                        let at = lcg(&mut s) as u64 % (l + 1);
+                        let rm = (lcg(&mut s) as u64 % 3).min(l - at);
+                        let ins: &[u8] = [&b"x"[..], b" ", b"", b"7"][lcg(&mut s) % 4];
+                        let g = if lcg(&mut s).is_multiple_of(2) {
+                            Group::Typing(1)
+                        } else {
+                            Group::New
+                        };
+                        log.push(format!("text({at},{rm},{:?},{g:?})", ins));
+                        d.commit_text(at, rm, ins, g).map(|_| ())
+                    }
+                    3 | 4 => {
+                        let path = match lcg(&mut s) % 3 {
+                            0 => vec![0, 0],
+                            1 => vec![0, 1, (lcg(&mut s) % 3) as u64],
+                            _ => vec![0, 2],
+                        };
+                        let v =
+                            ["\"u\"", "9", "\"longer-text\"", "12345", "\"q\""][lcg(&mut s) % 5];
+                        log.push(format!("value({path:?},{v})"));
+                        d.commit(&Op::Replace {
+                            path,
+                            value: v.into(),
+                        })
+                        .map(|_| ())
+                    }
+                    5 => {
+                        log.push("batch".into());
+                        d.commit_batch(
+                            &[
+                                Op::Replace {
+                                    path: vec![0, 1, 0],
+                                    value: "5".into(),
+                                },
+                                Op::Replace {
+                                    path: vec![0, 1, 2],
+                                    value: "66".into(),
+                                },
+                            ],
+                            "batch",
+                        )
+                        .map(|_| ())
+                    }
+                    6 | 7 => {
+                        log.push("undo".into());
+                        d.undo_edit();
+                        Ok(())
+                    }
+                    8 | 9 => {
+                        log.push("redo".into());
+                        d.redo_edit();
+                        Ok(())
+                    }
+                    _ => {
+                        if inplace && d.commit_blocker().is_none() {
+                            log.push("inplace".into());
+                            d.commit_in_place().map(|_| ())
+                        } else {
+                            Ok(())
+                        }
+                    }
+                };
+                if let Err(e) = r {
+                    log.push(format!("  err {e}"));
+                }
+            }
+            let want = all(&d);
+            let dirty = is_dirty(&d);
+            let side = sidecar::beside(&p).exists();
+            let _ = d.flush_sidecar();
+            drop(d);
+            let file = String::from_utf8_lossy(&std::fs::read(&p).unwrap()).into_owned();
+            let mut d = open(&p);
+            let got = all(&d);
+            let mut err = None;
+            if got != want {
+                err = Some(format!(
+                    "restored {got:?} want {want:?} file {file:?} conflict {:?} recovered {:?}",
+                    d.edit.conflict.as_ref().map(|c| c.reason.clone()),
+                    d.edit.recovered
+                ));
+            } else if dirty && !side {
+                err = Some(format!("dirty but no sidecar (restored ok?) {want:?}"));
+            } else if d.edit.recovered.is_some() {
+                err = Some(format!("restored with a note: {:?}", d.edit.recovered));
+            } else {
+                let mut k = 0;
+                while k < 200 && d.undo_edit().is_some() {
+                    k += 1;
+                }
+                for _ in 0..k {
+                    d.redo_edit();
+                }
+                if all(&d) != want {
+                    err = Some(format!(
+                        "undo {k} + redo {k} after reopen gives {:?} want {want:?}",
+                        all(&d)
+                    ));
+                }
+            }
+            drop(d);
+            let _ = std::fs::remove_file(sidecar::beside(&p));
+            let _ = std::fs::remove_file(&p);
+            if let Some(e) = err {
+                eprintln!("QA2 FAIL case {case}: {e}\n  {}", log.join("\n  "));
+                fails.push(case);
+            }
+        }
+        assert!(fails.is_empty(), "{} of {n} failed: {fails:?}", fails.len());
+    }
+}
+
+#[cfg(test)]
+mod qa2_min {
+    use super::*;
+    use jv_core::edit::map::Group;
+    use jv_core::edit::ops::Op;
+    use jv_core::source::Mode;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    fn open(p: &std::path::Path) -> OpenDoc {
+        let mut d = OpenDoc::open(p, Mode::Pread, Arc::new(|| {})).unwrap();
+        let t = Instant::now();
+        while d.indexing() && t.elapsed() < Duration::from_secs(10) {
+            d.pump();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        d
+    }
+
+    fn all(d: &OpenDoc) -> String {
+        String::from_utf8_lossy(&d.src.read_range(0, d.src.len())).into_owned()
+    }
+
+    fn fresh(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("jv-app-qa2m-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join(name);
+        std::fs::write(&p, "{\"a\": \"u\", \"b\": [1, 2, 3], \"c\": \"xy\"}").unwrap();
+        let _ = std::fs::remove_file(sidecar::beside(&p));
+        p
+    }
+
+    fn crash_check(d: OpenDoc, p: &std::path::Path) {
+        let want = all(&d);
+        d.flush_sidecar().unwrap();
+        eprintln!("QA2 before crash: sidecar {}", sidecar::beside(p).exists());
+        drop(d);
+        let d = open(p);
+        assert_eq!(
+            all(&d),
+            want,
+            "conflict {:?} recovered {:?}",
+            d.edit.conflict.as_ref().map(|c| c.reason.clone()),
+            d.edit.recovered
+        );
+    }
+
+    /// A step that leaves the bytes as they were (a value replaced by itself), undone and
+    /// redone: the redo's restart finds the document clean and starts no sidecar, but its pieces
+    /// now hold that step's add-buffer bytes. A later value edit's Txn removes those pieces; the
+    /// fresh sidecar holds only that Txn, which the replay refuses: nothing is restored.
+    #[test]
+    fn qa2m_noop_value_undo_redo_then_value_edit() {
+        let p = fresh("qa2m-noop.json");
+        let mut d = open(&p);
+        d.commit(&Op::Replace {
+            path: vec![0, 0],
+            value: "\"u\"".into(),
+        })
+        .unwrap();
+        assert!(d.undo_edit().is_some());
+        assert!(d.redo_edit().is_some());
+        d.commit(&Op::Replace {
+            path: vec![0, 0],
+            value: "\"q\"".into(),
+        })
+        .unwrap();
+        crash_check(d, &p);
+    }
+
+    /// The same without undo / redo: text typed over itself (clean, pending > 0), then the
+    /// sidecar is dropped as clean (leaving the document for another file, perform()).
+    #[test]
+    fn qa2m_same_bytes_text_then_drop_clean_then_value_edit() {
+        let p = fresh("qa2m-dropclean.json");
+        let mut d = open(&p);
+        // Replace the `u` by `u`.
+        d.commit_text(7, 1, b"u", Group::New).unwrap();
+        assert!(!is_dirty(&d));
+        d.drop_clean_session();
+        d.commit(&Op::Replace {
+            path: vec![0, 0],
+            value: "\"q\"".into(),
+        })
+        .unwrap();
+        crash_check(d, &p);
+    }
+
+    /// Fuzz case 410 (QA_SEED=1).
+    #[test]
+    fn qa2m_case_410() {
+        let p = fresh("qa2m-410.json");
+        let mut d = open(&p);
+        d.undo_edit();
+        d.commit_text(33, 1, b"x", Group::New).unwrap();
+        d.redo_edit();
+        d.redo_edit();
+        d.undo_edit();
+        let _ = d.commit_text(25, 0, b"", Group::New);
+        d.redo_edit();
+        eprintln!(
+            "QA2 after redo: {:?} side {}",
+            all(&d),
+            sidecar::beside(&p).exists()
+        );
+        d.commit(&Op::Replace {
+            path: vec![0, 2],
+            value: "\"longer-text\"".into(),
+        })
+        .unwrap();
+        crash_check(d, &p);
+    }
+}
+
+#[cfg(test)]
+mod qa2_unjournalable {
+    use super::*;
+    use jv_core::edit::map::Group;
+    use jv_core::source::Mode;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    fn open(p: &std::path::Path) -> OpenDoc {
+        let mut d = OpenDoc::open(p, Mode::Pread, Arc::new(|| {})).unwrap();
+        let t = Instant::now();
+        while d.indexing() && t.elapsed() < Duration::from_secs(10) {
+            d.pump();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        d
+    }
+
+    /// After a redone spilled step (unjournalable), the user replaces the whole text by hand
+    /// (no spill piece left, a restart would now succeed) and keeps typing: nothing is
+    /// journaled until an undo, redo or save, though nothing stops a sidecar any more.
+    #[test]
+    fn qa2u_unjournalable_outlives_the_spill_pieces() {
+        let d0 = std::env::temp_dir().join(format!("jv-app-qa2u-{}", std::process::id()));
+        std::fs::create_dir_all(&d0).unwrap();
+        let p = d0.join("qa2u.json");
+        let original = b"[1,2,3]";
+        std::fs::write(&p, original).unwrap();
+        let _ = std::fs::remove_file(sidecar::beside(&p));
+        let mut d = open(&p);
+        let mut a = d.spill_appender().unwrap();
+        a.write(b"[\n  1,\n  2,\n  3\n]").unwrap();
+        let span = a.finish();
+        d.commit_spill(0, original.len() as u64, &span).unwrap();
+        assert!(d.undo_edit().is_some());
+        assert!(d.redo_edit().is_some());
+        assert!(d.edit.unjournalable);
+        let l = d.src.len();
+        d.commit_text(0, l, b"[1,2,3,4]", Group::New).unwrap();
+        d.commit_text(0, 0, b" ", Group::New).unwrap();
+        eprintln!(
+            "QA2U dirty {} sidecar {} unjournalable {}",
+            is_dirty(&d),
+            sidecar::beside(&p).exists(),
+            d.edit.unjournalable
+        );
+        assert!(
+            sidecar::beside(&p).exists(),
+            "dirty, nothing spilled any more, but no sidecar"
         );
     }
 }
