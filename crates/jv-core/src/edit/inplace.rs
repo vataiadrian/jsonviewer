@@ -797,6 +797,10 @@ pub fn commit(
     // 5) Commit point.
     let committed = fp.and_then(|fp| {
         if pending_left {
+            // The snapshot may name spilled bytes: they reach the disk before it does.
+            if let Some(s) = &next.spill {
+                let _ = s.sync();
+            }
             let h = Header {
                 seq: 1,
                 flags: header.flags,

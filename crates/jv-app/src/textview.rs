@@ -2165,6 +2165,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join(name);
         std::fs::write(&p, content).unwrap();
+        // A process id can come back: an earlier run's sidecar would be restored.
+        let _ = std::fs::remove_file(jv_core::edit::sidecar::beside(&p));
         let mut d = OpenDoc::open(&p, Mode::Pread, Arc::new(|| {})).unwrap();
         let t = Instant::now();
         while d.indexing() && t.elapsed() < Duration::from_secs(10) {
@@ -2974,6 +2976,8 @@ mod copy_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join(name);
         std::fs::write(&p, json).unwrap();
+        // A process id can come back: an earlier run's sidecar would be restored.
+        let _ = std::fs::remove_file(jv_core::edit::sidecar::beside(&p));
         let mut d = OpenDoc::open(&p, Mode::Pread, Arc::new(|| {})).unwrap();
         while d.indexing() {
             d.pump();

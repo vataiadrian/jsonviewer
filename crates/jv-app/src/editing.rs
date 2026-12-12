@@ -428,7 +428,9 @@ impl OpenDoc {
             // transaction: kept either way.
             if torn || !sidecar::has_history(&loaded.records) {
                 // Nothing could be restored from a damaged journal: it is kept (to be set aside
-                // or inspected), never deleted unread.
+                // or inspected), never deleted unread, and so is the spill file it names (a
+                // read error may have been passing).
+                self.src.map.keep_spill(true);
                 self.src.map.reset();
                 self.edit.conflict = Some(SidecarConflict {
                     path,
@@ -1068,6 +1070,8 @@ impl OpenDoc {
             })
             .map(|l| l.header);
         if !rep.pending_left {
+            // No sidecar refers to the spill file any more: it goes with the history.
+            self.src.map.keep_spill(false);
             self.edit.session = None;
             self.edit.guard = None;
             self.edit.guard_error = None;
@@ -4410,5 +4414,666 @@ mod spill_journal_tests {
             !got.contains('\0'),
             "zeros from a short spill file: {got:?}"
         );
+    }
+}
+
+/// QA probe: crash recovery of edits on spilled text.
+#[cfg(test)]
+mod qa_spill_probe {
+    use super::*;
+    use jv_core::source::Mode;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    fn fresh(name: &str, body: &[u8]) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("jv-app-qasp-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join(name);
+        std::fs::write(&p, body).unwrap();
+        let _ = std::fs::remove_file(sidecar::beside(&p));
+        let _ = std::fs::remove_file(spill(&p));
+        p
+    }
+    fn spill(p: &Path) -> PathBuf {
+        p.with_extension("json.jvspill")
+    }
+    fn open(p: &Path) -> OpenDoc {
+        let mut d = OpenDoc::open(p, Mode::Pread, Arc::new(|| {})).unwrap();
+        let t = Instant::now();
+        while d.indexing() && t.elapsed() < Duration::from_secs(10) {
+            d.pump();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        d
+    }
+    fn all(d: &OpenDoc) -> String {
+        String::from_utf8_lossy(&d.src.read_range(0, d.src.len())).into_owned()
+    }
+    fn conflict(d: &OpenDoc) -> Option<String> {
+        d.edit.conflict.as_ref().map(|c| c.reason.clone())
+    }
+    fn fmt(d: &mut OpenDoc, text: &str) {
+        let l = d.src.len();
+        let mut a = d.spill_appender().unwrap();
+        a.write(text.as_bytes()).unwrap();
+        let span = a.finish();
+        d.commit_spill(0, l, &span).unwrap();
+    }
+    fn set(d: &mut OpenDoc, i: u64, v: &str) {
+        d.commit(&Op::Replace {
+            path: vec![0, i],
+            value: v.into(),
+        })
+        .unwrap();
+    }
+    fn crash(d: OpenDoc, p: &Path) -> OpenDoc {
+        let want = all(&d);
+        let _ = d.flush_sidecar();
+        drop(d);
+        let d = open(p);
+        assert_eq!(
+            all(&d),
+            want,
+            "conflict {:?} recovered {:?}",
+            conflict(&d),
+            d.edit.recovered
+        );
+        assert!(conflict(&d).is_none(), "{:?}", conflict(&d));
+        d
+    }
+    fn version(p: &Path) -> u16 {
+        sidecar::read(&sidecar::beside(p)).unwrap().unwrap().version
+    }
+
+    /// Several Format Document runs (several spans), partial undo, value edits, crash twice.
+    #[test]
+    fn p1_several_spans_partial_undo_crash_twice() {
+        let body = b"{\"a\": 1, \"b\": 2}";
+        let p = fresh("p1.json", body);
+        let mut d = open(&p);
+        fmt(&mut d, "{\n  \"a\": 1,\n  \"b\": 2\n}");
+        set(&mut d, 0, "5");
+        let t = all(&d);
+        fmt(&mut d, &format!("{t}\n"));
+        set(&mut d, 1, "7");
+        assert!(d.undo_edit().is_some());
+        assert!(d.undo_edit().is_some());
+        assert!(d.redo_edit().is_some());
+        set(&mut d, 1, "8");
+        let mut d = crash(d, &p);
+        set(&mut d, 0, "9");
+        let t = all(&d);
+        fmt(&mut d, &t.replace(": ", ":   "));
+        assert!(d.undo_edit().is_some());
+        set(&mut d, 0, "10");
+        let t = all(&d);
+        fmt(&mut d, &t.replace(",", " ,"));
+        set(&mut d, 1, "11");
+        let mut d = crash(d, &p);
+        let mut d2 = {
+            set(&mut d, 0, "12");
+            crash(d, &p)
+        };
+        while d2.undo_edit().is_some() {}
+        assert_eq!(all(&d2).as_bytes(), body);
+        assert!(spill(&p).exists() || !sidecar::beside(&p).exists());
+    }
+
+    /// Everything undone, redo (restart: K_SPILL_FILE first record), crash immediately.
+    #[test]
+    fn p2_crash_right_after_restart() {
+        let body = b"{\"a\": 1, \"b\": 2}";
+        let p = fresh("p2.json", body);
+        let mut d = open(&p);
+        fmt(&mut d, "{\n  \"a\": 1,\n  \"b\": 2\n}");
+        set(&mut d, 0, "5");
+        while d.undo_edit().is_some() {}
+        assert!(d.redo_edit().is_some());
+        assert!(d.redo_edit().is_some());
+        let mut d = crash(d, &p);
+        set(&mut d, 1, "6");
+        let d = crash(d, &p);
+        drop(d);
+    }
+
+    /// A spill file replaced by same-length different bytes: never read silently.
+    fn replaced(first_record_spill_file: bool) {
+        let body = b"{\"a\": 1, \"b\": 2}";
+        let p = fresh(&format!("p3-{first_record_spill_file}.json"), body);
+        let mut d = open(&p);
+        fmt(&mut d, "{\n  \"a\": 1,\n  \"b\": 2\n}");
+        set(&mut d, 0, "5");
+        if first_record_spill_file {
+            while d.undo_edit().is_some() {}
+            while d.redo_edit().is_some() {}
+        }
+        let want = all(&d);
+        let _ = d.flush_sidecar();
+        drop(d);
+        let mut bytes = std::fs::read(spill(&p)).unwrap();
+        let i = bytes.iter().rposition(|&b| b == b'2').unwrap();
+        bytes[i] = b'3';
+        std::fs::write(spill(&p), &bytes).unwrap();
+        let d = open(&p);
+        let got = all(&d);
+        assert_ne!(got, want.replace('2', "3"), "wrong bytes read silently");
+        assert!(
+            got.as_bytes() == body || conflict(&d).is_some() || d.edit.recovered.is_some(),
+            "{got:?}"
+        );
+        eprintln!(
+            "P3 {first_record_spill_file}: got {got:?} conflict {:?} recovered {:?} sidecar {} spill {}",
+            conflict(&d),
+            d.edit.recovered,
+            sidecar::beside(&p).exists(),
+            spill(&p).exists()
+        );
+        drop(d);
+        eprintln!(
+            "P3 after close: sidecar {} spill {}",
+            sidecar::beside(&p).exists(),
+            spill(&p).exists()
+        );
+    }
+    #[test]
+    fn p3_replaced_spill_kspill() {
+        replaced(false);
+    }
+    #[test]
+    fn p3_replaced_spill_kspillfile() {
+        replaced(true);
+    }
+
+    /// Missing spill file on reopen.
+    #[test]
+    fn p4_missing_spill_file() {
+        let body = b"{\"a\": 1, \"b\": 2}";
+        let p = fresh("p4.json", body);
+        let mut d = open(&p);
+        fmt(&mut d, "{\n  \"a\": 1,\n  \"b\": 2\n}");
+        set(&mut d, 0, "5");
+        while d.undo_edit().is_some() {}
+        while d.redo_edit().is_some() {}
+        let _ = d.flush_sidecar();
+        drop(d);
+        std::fs::remove_file(spill(&p)).unwrap();
+        let d = open(&p);
+        eprintln!(
+            "P4 got {:?} conflict {:?} sidecar {} spill {}",
+            all(&d),
+            conflict(&d),
+            sidecar::beside(&p).exists(),
+            spill(&p).exists()
+        );
+        assert!(all(&d).as_bytes() == body);
+        assert!(conflict(&d).is_some());
+    }
+
+    /// In-place commit with spilled pieces pending, crash, edit, crash.
+    #[test]
+    fn p5_inplace_commit_then_crashes() {
+        let body = b"{\"a\": 1, \"b\": 2}";
+        let p = fresh("p5.json", body);
+        let mut d = open(&p);
+        fmt(&mut d, "{\n  \"a\": 1,\n  \"b\": 2\n}");
+        set(&mut d, 0, "5");
+        let r = d.commit_in_place();
+        eprintln!(
+            "P5 inplace {:?} pending {}",
+            r.as_ref().map(|s| s.written),
+            d.src.map.pending()
+        );
+        set(&mut d, 1, "6");
+        let mut d = crash(d, &p);
+        set(&mut d, 0, "7");
+        let r = d.commit_in_place();
+        eprintln!("P5 inplace2 {:?}", r.as_ref().map(|s| s.written));
+        let mut d = crash(d, &p);
+        set(&mut d, 1, "8");
+        let d = crash(d, &p);
+        drop(d);
+    }
+
+    /// Version: text edits stay below 7; a resumed older sidecar gets upgraded by name_spill.
+    #[test]
+    fn p6_versions() {
+        let body = b"{\"a\": 1, \"b\": 2}";
+        let p = fresh("p6.json", body);
+        let mut d = open(&p);
+        d.commit_text(0, 0, b" ", Group::New).unwrap();
+        set(&mut d, 0, "3");
+        let _ = d.flush_sidecar();
+        assert!(version(&p) < 7, "{}", version(&p));
+        fmt(&mut d, "{\n  \"a\": 3,\n  \"b\": 2\n}");
+        set(&mut d, 1, "4");
+        let _ = d.flush_sidecar();
+        eprintln!("P6 after spill + value in one writer: v{}", version(&p));
+        let mut d = crash(d, &p);
+        set(&mut d, 0, "5");
+        let _ = d.flush_sidecar();
+        eprintln!(
+            "P6 resumed + value: v{} touches {:?}",
+            version(&p),
+            d.src.map.applied().last().map(|t| t.touches_spill())
+        );
+        for r in &sidecar::read(&sidecar::beside(&p))
+            .unwrap()
+            .unwrap()
+            .records
+        {
+            let s = format!("{r:?}");
+            eprintln!("P6 rec {}", &s[..s.len().min(90)]);
+        }
+        let d = crash(d, &p);
+        drop(d);
+    }
+
+    /// Two windows/paths: reopen through a differently spelled path, then format again.
+    #[test]
+    fn p7_reopen_other_spelling_then_format() {
+        let body = b"{\"a\": 1, \"b\": 2}";
+        let p = fresh("p7.json", body);
+        let mut d = open(&p);
+        fmt(&mut d, "{\n  \"a\": 1,\n  \"b\": 2\n}");
+        set(&mut d, 0, "5");
+        let _ = d.flush_sidecar();
+        drop(d);
+        let q = PathBuf::from(p.to_string_lossy().to_uppercase());
+        let mut d = open(&q);
+        assert!(conflict(&d).is_none(), "{:?}", conflict(&d));
+        let l = d.src.len();
+        let r = d.spill_appender().map(|_| ());
+        eprintln!("P7 appender via other spelling: {r:?} len {l}");
+        drop(d);
+    }
+
+    #[test]
+    fn p5b_inplace_all_written_spill_lifecycle() {
+        let body = b"{\"a\": 1, \"b\": 2}";
+        let p = fresh("p5b.json", body);
+        let mut d = open(&p);
+        fmt(&mut d, "{\n  \"a\": 1,\n  \"b\": 2\n}");
+        set(&mut d, 0, "5");
+        d.commit_in_place().unwrap();
+        eprintln!(
+            "P5B pending {} sidecar {} spill {}",
+            d.src.map.pending(),
+            sidecar::beside(&p).exists(),
+            spill(&p).exists()
+        );
+        drop(d);
+        eprintln!(
+            "P5B closed: sidecar {} spill {}",
+            sidecar::beside(&p).exists(),
+            spill(&p).exists()
+        );
+    }
+
+    fn lcg(s: &mut u64) -> usize {
+        *s = s
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (*s >> 33) as usize
+    }
+
+    /// Strict fuzz: spill-heavy, no tolerance for unjournalable, spill file present whenever a
+    /// sidecar refers to it.
+    #[test]
+    fn p8_fuzz_strict() {
+        let n: u64 = std::env::var("QA_N")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(300);
+        let seed0: u64 = std::env::var("QA_SEED")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(7);
+        let mut fails = Vec::new();
+        for case in 0..n {
+            let mut s = seed0.wrapping_add(case).wrapping_mul(0x9E3779B97F4A7C15) | 1;
+            let body = "{\"a\": \"u\", \"b\": [1, 2, 3], \"c\": \"xy\"}";
+            let p = fresh(&format!("p8-{seed0}-{case}.json"), body.as_bytes());
+            let mut d = open(&p);
+            let mut log: Vec<String> = Vec::new();
+            let mut err = None;
+            for _ in 0..(4 + lcg(&mut s) % 24) {
+                let k = lcg(&mut s) % 13;
+                let r: Result<(), String> = match k {
+                    0 => {
+                        let l = d.src.len();
+                        let at = lcg(&mut s) as u64 % (l + 1);
+                        log.push(format!("text({at})"));
+                        d.commit_text(at, 0, b" ", Group::New).map(|_| ())
+                    }
+                    1..=3 => {
+                        let path = match lcg(&mut s) % 3 {
+                            0 => vec![0, 0],
+                            1 => vec![0, 1, (lcg(&mut s) % 3) as u64],
+                            _ => vec![0, 2],
+                        };
+                        let v =
+                            ["\"u\"", "9", "\"longer-text\"", "[1, {\"z\": 2}]"][lcg(&mut s) % 4];
+                        log.push(format!("value({path:?},{v})"));
+                        d.commit(&Op::Replace {
+                            path,
+                            value: v.into(),
+                        })
+                        .map(|_| ())
+                    }
+                    4 | 5 => {
+                        log.push("undo".into());
+                        d.undo_edit();
+                        Ok(())
+                    }
+                    6 if lcg(&mut s).is_multiple_of(2) => {
+                        log.push("batch".into());
+                        d.commit_batch(
+                            &[
+                                Op::Replace {
+                                    path: vec![0, 1, 0],
+                                    value: "5".into(),
+                                },
+                                Op::Replace {
+                                    path: vec![0, 1, 2],
+                                    value: "66".into(),
+                                },
+                                Op::Replace {
+                                    path: vec![0, 0],
+                                    value: "\"bb\"".into(),
+                                },
+                            ],
+                            "batch",
+                        )
+                        .map(|_| ())
+                    }
+                    6 => {
+                        log.push("redo".into());
+                        d.redo_edit();
+                        Ok(())
+                    }
+                    7 | 8 => {
+                        let txt = all(&d);
+                        let v = match lcg(&mut s) % 3 {
+                            0 => format!("{txt}\n"),
+                            1 => txt.replace(", ", ",\n "),
+                            _ => format!(" {txt}"),
+                        };
+                        log.push("spill".into());
+                        let l = d.src.len();
+                        match d.spill_appender() {
+                            Ok(mut a) => {
+                                a.write(v.as_bytes()).unwrap();
+                                let span = a.finish();
+                                d.commit_spill(0, l, &span).map(|_| ())
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                    9 => {
+                        if d.commit_blocker().is_none() {
+                            log.push("inplace".into());
+                            d.commit_in_place().map(|_| ())
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    _ => {
+                        log.push("CRASH".into());
+                        let want = all(&d);
+                        let unj = d.edit.unjournalable;
+                        let dirty = is_dirty(&d);
+                        let side = sidecar::beside(&p).exists();
+                        let _ = d.flush_sidecar();
+                        drop(d);
+                        let sp = spill(&p).exists();
+                        let side2 = sidecar::beside(&p).exists();
+                        d = open(&p);
+                        let got = all(&d);
+                        if conflict(&d).is_some() || got != want || unj {
+                            err = Some(format!(
+                                "restored {got:?} want {want:?} dirty {dirty} side {side} spill-after-close {sp} unj {unj} conflict {:?}",
+                                conflict(&d)
+                            ));
+                            break;
+                        }
+                        if side2 && !sp && d.src.map.has_spill_pieces() {
+                            err = Some("sidecar without spill".into());
+                            break;
+                        }
+                        if dirty && !side {
+                            err = Some("dirty without sidecar".into());
+                            break;
+                        }
+                        if !log.iter().any(|l| l == "inplace") {
+                            let mut k = 0;
+                            while d.undo_edit().is_some() {
+                                k += 1;
+                            }
+                            let file =
+                                String::from_utf8_lossy(&std::fs::read(&p).unwrap()).into_owned();
+                            let u = all(&d);
+                            for _ in 0..k {
+                                d.redo_edit();
+                            }
+                            let r = all(&d);
+                            if u != file || r != want {
+                                err = Some(format!(
+                                    "undo all {u:?} file {file:?} redo all {r:?} want {want:?}"
+                                ));
+                                break;
+                            }
+                        }
+                        Ok(())
+                    }
+                };
+                if let Err(e) = r {
+                    log.push(format!("  err {e}"));
+                }
+            }
+            drop(d);
+            let _ = std::fs::remove_file(sidecar::beside(&p));
+            let _ = std::fs::remove_file(spill(&p));
+            if let Some(e) = err {
+                eprintln!("P8 FAIL case {case}: {e}\n  {}", log.join("\n  "));
+                fails.push(case);
+            }
+        }
+        assert!(fails.is_empty(), "{} of {n} failed: {fails:?}", fails.len());
+    }
+
+    #[test]
+    fn p5c_inplace_format_only_spill_lifecycle() {
+        let body = b"{\"a\": 1, \"b\": 2}";
+        let p = fresh("p5c.json", body);
+        let mut d = open(&p);
+        fmt(&mut d, "{\n  \"a\": 1,\n  \"b\": 2\n}");
+        let r = d.commit_in_place();
+        eprintln!(
+            "P5C inplace {:?} pending {} sidecar {} spill {}",
+            r.map(|s| s.written),
+            d.src.map.pending(),
+            sidecar::beside(&p).exists(),
+            spill(&p).exists()
+        );
+        drop(d);
+        let sp = spill(&p).exists();
+        eprintln!(
+            "P5C closed: sidecar {} spill {}",
+            sidecar::beside(&p).exists(),
+            sp
+        );
+        assert!(
+            !sp,
+            "orphan spill file after in-place commit left nothing pending"
+        );
+    }
+
+    /// In-place commit leaving a grown spilled section pending (snapshot with Spill pieces).
+    #[test]
+    fn p9_inplace_leaves_spilled_section() {
+        let mut body = String::from("{\"a\": 1, \"b\": 2, \"pad\": \"");
+        body.push_str(&"x".repeat(5000));
+        body.push_str("\"}");
+        let p = fresh("p9.json", body.as_bytes());
+        let mut d = open(&p);
+        let at = body.find('1').unwrap() as u64;
+        let big = format!("[{}1]", "1,".repeat(40000));
+        let mut a = d.spill_appender().unwrap();
+        a.write(big.as_bytes()).unwrap();
+        let span = a.finish();
+        d.commit_spill(at, 1, &span).unwrap();
+        set(&mut d, 1, "3");
+        let r = d.commit_in_place();
+        eprintln!(
+            "P9 inplace {:?} pending {} spill pieces {} sidecar {}",
+            r.as_ref().map(|s| (s.written, s.remaining.len())),
+            d.src.map.pending(),
+            d.src.map.has_spill_pieces(),
+            sidecar::beside(&p).exists()
+        );
+        if let Some(l) = sidecar::read(&sidecar::beside(&p)).ok().flatten() {
+            eprintln!("P9 v{} records {}", l.version, l.records.len());
+            for r in &l.records {
+                let s = format!("{r:?}");
+                eprintln!("P9 rec {}", &s[..s.len().min(100)]);
+            }
+        }
+        let mut d = crash(d, &p);
+        set(&mut d, 0, "[7]");
+        let mut d = crash(d, &p);
+        d.commit_text(0, 0, b" ", Group::New).unwrap();
+        let d = crash(d, &p);
+        drop(d);
+    }
+
+    #[test]
+    fn p9b_inplace_then_undo_redo_crash() {
+        for variant in 0..4 {
+            let mut body = String::from("{\"a\": 1, \"b\": 2, \"pad\": \"");
+            body.push_str(&"x".repeat(5000));
+            body.push_str("\"}");
+            let p = fresh(&format!("p9b-{variant}.json"), body.as_bytes());
+            let mut d = open(&p);
+            let at = body.find('1').unwrap() as u64;
+            let big = format!("[{}1]", "1,".repeat(40000));
+            let mut a = d.spill_appender().unwrap();
+            a.write(big.as_bytes()).unwrap();
+            let span = a.finish();
+            d.commit_spill(at, 1, &span).unwrap();
+            set(&mut d, 1, "3");
+            d.commit_in_place().unwrap();
+            let u1 = d.undo_edit();
+            if variant >= 1 {
+                d.undo_edit();
+            }
+            if variant >= 2 {
+                d.redo_edit();
+            }
+            if variant >= 3 {
+                d.redo_edit();
+                set(&mut d, 1, "4");
+            }
+            eprintln!(
+                "P9B {variant}: undo {u1:?} pending {} sidecar {}",
+                d.src.map.pending(),
+                sidecar::beside(&p).exists()
+            );
+            let mut d = crash(d, &p);
+            set(&mut d, 1, "5");
+            let d = crash(d, &p);
+            drop(d);
+        }
+    }
+
+    /// A transient read failure of an intact spill file during the replay: the spill file must
+    /// not be deleted (the sidecar is kept and would replay fine later).
+    #[test]
+    fn p10_transient_spill_read_error_deletes_spill() {
+        let body = b"{\"a\": 1, \"b\": 2}";
+        let p = fresh("p10.json", body);
+        let mut d = open(&p);
+        fmt(&mut d, "{\n  \"a\": 1,\n  \"b\": 2\n}");
+        set(&mut d, 0, "5");
+        while d.undo_edit().is_some() {}
+        while d.redo_edit().is_some() {}
+        let want = all(&d);
+        let _ = d.flush_sidecar();
+        drop(d);
+        let lk = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(spill(&p))
+            .unwrap();
+        lk.lock().unwrap();
+        let d = open(&p);
+        eprintln!(
+            "P10 while locked: got {:?} conflict {:?}",
+            all(&d),
+            conflict(&d)
+        );
+        drop(d);
+        lk.unlock().unwrap();
+        drop(lk);
+        let exists = spill(&p).exists();
+        eprintln!(
+            "P10 after: sidecar {} spill {}",
+            sidecar::beside(&p).exists(),
+            exists
+        );
+        let d = open(&p);
+        eprintln!(
+            "P10 reopen later: got {:?} conflict {:?}",
+            all(&d),
+            conflict(&d)
+        );
+        assert!(
+            exists,
+            "intact spill file deleted after a transient read error"
+        );
+        assert_eq!(all(&d), want);
+    }
+    /// A transient read failure of an intact spill file during the replay: the spill file must
+    /// not be deleted (the sidecar is kept and would replay fine later).
+    #[test]
+    fn p10b_format_only_transient() {
+        let body = b"{\"a\": 1, \"b\": 2}";
+        let p = fresh("p10b.json", body);
+        let mut d = open(&p);
+        fmt(&mut d, "{\n  \"a\": 1,\n  \"b\": 2\n}");
+        let want = all(&d);
+        let _ = d.flush_sidecar();
+        drop(d);
+        let lk = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(spill(&p))
+            .unwrap();
+        lk.lock().unwrap();
+        let d = open(&p);
+        eprintln!(
+            "P10 while locked: got {:?} conflict {:?}",
+            all(&d),
+            conflict(&d)
+        );
+        drop(d);
+        lk.unlock().unwrap();
+        drop(lk);
+        let exists = spill(&p).exists();
+        eprintln!(
+            "P10 after: sidecar {} spill {}",
+            sidecar::beside(&p).exists(),
+            exists
+        );
+        let d = open(&p);
+        eprintln!(
+            "P10 reopen later: got {:?} conflict {:?}",
+            all(&d),
+            conflict(&d)
+        );
+        assert!(
+            exists,
+            "intact spill file deleted after a transient read error"
+        );
+        assert_eq!(all(&d), want);
     }
 }
