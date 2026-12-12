@@ -874,6 +874,15 @@ impl Ctx<'_, '_> {
             };
             return true;
         }
+        // Like VS Code: with a selection, Up starts from its start and Down from its end
+        // (Ctrl+A then Up goes to the top).
+        let c = match self.st.selection() {
+            Some((a, b)) if !shift && (up || pgup || down || pgdn) => {
+                self.st.goal_col = None;
+                if up || pgup { a } else { b }
+            }
+            _ => c,
+        };
         let at = |line: u64, col: usize| TextPos { line, col };
         let vertical = |line: u64, this: &mut Self| {
             let goal = *this.st.goal_col.get_or_insert(c.col);
