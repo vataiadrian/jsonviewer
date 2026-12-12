@@ -538,12 +538,14 @@ impl EditedSource {
     /// Whether the logical document has the same bytes as the base file, read cheaply: the
     /// lengths must match, an original piece must sit at its own offset, and only the other
     /// pieces' bytes are compared with the file. `None`: more than `limit` such bytes (not
-    /// checked).
+    /// checked), or more than `MAX_PIECES` of them (each costs a read of the file).
     pub fn same_as_base(&self, limit: u64) -> Option<bool> {
+        const MAX_PIECES: usize = 4096;
         if self.len() != self.base.len() {
             return Some(false);
         }
         let mut other = 0u64;
+        let mut pieces = 0usize;
         let mut pos = 0u64;
         for p in self.map.pieces.pieces() {
             match p.buf {
@@ -551,7 +553,8 @@ impl EditedSource {
                 Buf::Orig => {}
                 _ => {
                     other += p.len;
-                    if other > limit {
+                    pieces += 1;
+                    if other > limit || pieces > MAX_PIECES {
                         return None;
                     }
                 }

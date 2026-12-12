@@ -2645,3 +2645,21 @@ fn same_as_base_compares_only_the_edited_bytes() {
     assert_eq!(src.read_range(0, src.len()).as_ref(), b"[2, 2, 3]");
     assert_eq!(src.same_as_base(16), Some(false));
 }
+
+#[test]
+fn same_as_base_gives_up_on_many_pieces() {
+    use super::map::Group;
+    let body: Vec<u8> = (0..20_000u32).map(|i| b'a' + (i % 26) as u8).collect();
+    let path = tmp("many.json", &body);
+    let mut src = EditedSource::new(Source::open(&path, Mode::Pread).unwrap());
+    // Every other byte rewritten with itself: the same text, 5,000 edited pieces.
+    for at in (0..10_000u64).step_by(2) {
+        let b = [body[at as usize]];
+        src.splice_text(at, 1, &b, Group::New).unwrap();
+    }
+    assert_eq!(
+        src.same_as_base(u64::MAX),
+        None,
+        "too many reads: not checked"
+    );
+}
