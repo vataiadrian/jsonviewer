@@ -23,6 +23,3 @@ flamegraph.svg
 *.swp
 .DS_Store
 Thumbs.db
-
-# Claude Code local settings
-.claude/settings.local.json

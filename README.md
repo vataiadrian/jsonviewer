@@ -165,6 +165,10 @@ lazy window parser, navigation, search, editing engine) and `jv-app` (egui UI).
 - [docs/JQ-RESEARCH.md](docs/JQ-RESEARCH.md) — background study: jq engines, process isolation,
   limits and the query plan.
 
+## Development
+
+This project is developed with the help of AI-based development tools.
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
