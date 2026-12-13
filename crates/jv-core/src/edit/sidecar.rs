@@ -1186,6 +1186,42 @@ fn spill_at(recorded: &Path, own: Option<&Path>) -> (PathBuf, bool) {
     }
 }
 
+/// Attaches (and checks, `attach`) the spill file a record names at `recorded`, first the one
+/// [`spill_at`] picks. When the right bytes turn out to be in a spill file elsewhere (the
+/// document was moved without its own, or a stale one is beside it), that file is copied
+/// beside the document and used from there: later Format Document runs append to it, and the
+/// copy does not depend on whoever owns the old place. Only if the copy fails is the file
+/// elsewhere used as it is (borrowed: never written or deleted from here).
+fn with_spill(
+    map: &mut EditMap,
+    recorded: &Path,
+    own: Option<&Path>,
+    attach: impl Fn(&mut EditMap, &Path, bool) -> Result<(), String>,
+) -> Result<(), String> {
+    let (file, borrowed) = spill_at(recorded, own);
+    if map.spill.is_some() {
+        return attach(map, &file, borrowed);
+    }
+    let r = attach(map, &file, borrowed);
+    let elsewhere =
+        borrowed || (r.is_err() && recorded.exists() && !super::map::same_file(recorded, &file));
+    let Some(own) = own else {
+        return r;
+    };
+    if !elsewhere {
+        return r;
+    }
+    map.detach_spill();
+    if std::fs::copy(recorded, own).is_ok() {
+        if attach(map, own, false).is_ok() {
+            return Ok(());
+        }
+        map.detach_spill();
+        let _ = std::fs::remove_file(own);
+    }
+    attach(map, recorded, true)
+}
+
 fn replay_with(
     map: &mut EditMap,
     records: &[Record],
@@ -1256,20 +1292,21 @@ fn replay_with(
                 start,
                 len,
                 crc,
-            } => (|| {
-                let (file, borrowed) = spill_at(path, own);
-                map.attach_existing_spill(&file, borrowed)
+            } => with_spill(map, path, own, |map, file, borrowed| {
+                map.attach_existing_spill(file, borrowed)
                     .map_err(|e| format!("the spill file cannot be opened: {e}"))?;
                 let f = map.spill.as_ref().ok_or("no spill file")?;
                 // A short or changed spill file: the record is torn, not wrong bytes.
                 match f.crc_of(*start, *len) {
-                    Ok(c) if c == *crc => {}
-                    _ => return Err("the spill file does not hold the edit's bytes".to_owned()),
+                    Ok(c) if c == *crc => Ok(()),
+                    _ => Err("the spill file does not hold the edit's bytes".to_owned()),
                 }
+            })
+            .and_then(|()| {
                 map.splice_spill(*at, *remove, &EditMap::spill_span(*start, *len, *crc))
                     .map(|_| ())
                     .map_err(|e| e.to_string())
-            })(),
+            }),
             Record::Undo(seq) => match map.applied().last() {
                 Some(t) if t.seq == *seq => {
                     map.undo();
@@ -1288,8 +1325,9 @@ fn replay_with(
                 Ok(())
             }
             Record::SpillFile { path, spans } => {
-                let (at, borrowed) = spill_at(path, own);
-                map.adopt_spill_spans(&at, borrowed, spans)
+                with_spill(map, path, own, |map, file, borrowed| {
+                    map.adopt_spill_spans(file, borrowed, spans)
+                })
             }
             Record::Snapshot(s) => map.load_snapshot(s),
             Record::Intent(_) => {

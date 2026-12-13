@@ -1076,6 +1076,14 @@ impl EditMap {
         self.attach_spill_as(path, true, false)
     }
 
+    /// Sidecar replay: lets go of a spill file that turned out to hold other bytes (before any
+    /// piece refers to it), to try another.
+    pub fn detach_spill(&mut self) {
+        self.spill = None;
+        self.spill_end = 0;
+        self.spill_spans.clear();
+    }
+
     /// Sidecar replay: attaches the spill file a journal names, which must exist (it is not
     /// created). `borrowed`: not beside this document, never deleted from here.
     pub fn attach_existing_spill(

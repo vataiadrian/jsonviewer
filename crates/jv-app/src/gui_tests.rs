@@ -3474,3 +3474,46 @@ fn qasp_save_paths() {
     }
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
+
+/// QA round 2: the 8.3 short name of `p` (None where the volume has none).
+#[cfg(windows)]
+fn qa2_short_name(p: &std::path::Path) -> Option<PathBuf> {
+    use std::os::windows::process::CommandExt;
+    let o = std::process::Command::new("cmd")
+        .raw_arg(format!("/c for %I in (\"{}\") do @echo %~sI", p.display()))
+        .output()
+        .ok()?;
+    let s = PathBuf::from(String::from_utf8_lossy(&o.stdout).trim());
+    (s.file_name() != p.file_name()).then_some(s)
+}
+
+/// QA round 2: a document opened by its short name saves under its long name (`d.path`); a
+/// save interrupted there must be finished when the file is opened by its short name again.
+#[cfg(windows)]
+#[test]
+fn qa2_short_name_interrupted_save_is_finished() {
+    let f = fixture("qa2-a-rather-long-file-name.json", "[1, 2, 3]");
+    let Some(short) = qa2_short_name(&f) else {
+        eprintln!("no 8.3 names: skipped");
+        return;
+    };
+    let mut h = harness(Some(short.clone()));
+    settle(&mut h, "index finished", indexed);
+    let saves_to = crate::editing::save_input(h.state().doc.as_ref().unwrap()).path;
+    eprintln!(
+        "opened {} , saves to {}",
+        short.display(),
+        saves_to.display()
+    );
+    drop(h);
+    crash_a_save(&saves_to, b" ");
+    let mut h = harness(Some(short));
+    h.run_steps(5);
+    settle(&mut h, "index finished", |a| a.doc.is_none() || indexed(a));
+    eprintln!("error {:?}", h.state().error);
+    assert!(
+        !crate::save_ui::engine::journal_path(&f).exists(),
+        "the interrupted save's journal was not seen; the file opened as {:?}",
+        String::from_utf8_lossy(&std::fs::read(&f).unwrap())
+    );
+}

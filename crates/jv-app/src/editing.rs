@@ -4660,6 +4660,126 @@ mod spill_journal_tests {
             "zeros from a short spill file: {got:?}"
         );
     }
+
+    // ---- QA round 2 ----
+
+    /// Moves the document and its sidecar, but not its spill file.
+    fn move_without_spill(p: &std::path::Path, q: &std::path::Path) {
+        std::fs::rename(p, q).unwrap();
+        std::fs::rename(sidecar::beside(p), sidecar::beside(q)).unwrap();
+    }
+
+    /// Borrowed spill file: Format Document again on the moved document.
+    #[test]
+    fn qa2_borrowed_spill_then_format() {
+        let p = fresh("qa2-b1.json", b"{\"a\": 1, \"b\": 2}");
+        let mut d = open(&p);
+        format(&mut d);
+        set(&mut d, 0, "5");
+        let want = all(&d);
+        drop(d);
+        let q = fresh("qa2-b1-moved.json", b"");
+        move_without_spill(&p, &q);
+        let borrowed = sidecar::spill_path_for(&p);
+        let len0 = std::fs::metadata(&borrowed).unwrap().len();
+        let mut d = reopen(&q, &want);
+        let r = d.spill_appender().map(|_| ());
+        eprintln!("format after borrow: {r:?}");
+        assert_eq!(
+            std::fs::metadata(&borrowed).unwrap().len(),
+            len0,
+            "appended to a borrowed file"
+        );
+        assert!(r.is_ok(), "Format Document refused: {r:?}");
+    }
+
+    /// The owner of the recorded spill file (a new document at the old name) deletes it while
+    /// the moved document's sidecar still needs it.
+    #[test]
+    fn qa2_owner_deletes_a_borrowed_spill_file() {
+        let p = fresh("qa2-b2.json", b"{\"a\": 1, \"b\": 2}");
+        let mut d = open(&p);
+        format(&mut d);
+        set(&mut d, 0, "5");
+        let want = all(&d);
+        drop(d);
+        let q = fresh("qa2-b2-moved.json", b"");
+        move_without_spill(&p, &q);
+        drop(reopen(&q, &want));
+        // A new document at the old name: formatted, then everything undone.
+        std::fs::write(&p, b"{\"a\": 3, \"b\": 4}").unwrap();
+        let mut d = open(&p);
+        format(&mut d);
+        while d.undo_edit().is_some() {}
+        drop(d);
+        // q took a copy of the spill file when it was reopened: it does not depend on p's.
+        assert!(sidecar::spill_path_for(&q).exists());
+        reopen(&q, &want);
+    }
+
+    /// The spill file beside the document is stale (CRC mismatch), the recorded one is right.
+    #[test]
+    fn qa2_stale_own_spill_file_hides_the_right_one() {
+        let p = fresh("qa2-b3.json", b"{\"a\": 1, \"b\": 2}");
+        let mut d = open(&p);
+        format(&mut d);
+        set(&mut d, 0, "5");
+        let want = all(&d);
+        drop(d);
+        let q = fresh("qa2-b3-moved.json", b"");
+        move_without_spill(&p, &q);
+        let len = std::fs::metadata(sidecar::spill_path_for(&p))
+            .unwrap()
+            .len();
+        std::fs::write(sidecar::spill_path_for(&q), vec![b'x'; len as usize]).unwrap();
+        let d = open(&q);
+        eprintln!(
+            "conflict {:?} recovered {:?}",
+            conflict(&d),
+            d.edit.recovered
+        );
+        assert_eq!(all(&d), want, "conflict {:?}", conflict(&d));
+    }
+
+    /// Borrowed spill file, then a full in-place save: the borrowed file is not deleted and no
+    /// sidecar is left naming it.
+    #[test]
+    fn qa2_borrowed_spill_then_save() {
+        let p = fresh("qa2-b4.json", b"{\"a\": 1, \"b\": 2}");
+        let mut d = open(&p);
+        format(&mut d);
+        set(&mut d, 0, "5");
+        let want = all(&d);
+        drop(d);
+        let q = fresh("qa2-b4-moved.json", b"");
+        move_without_spill(&p, &q);
+        let mut d = reopen(&q, &want);
+        while d.undo_edit().is_some() {}
+        drop(d);
+        assert!(
+            sidecar::spill_path_for(&p).exists(),
+            "borrowed file deleted"
+        );
+        assert!(!sidecar::beside(&q).exists());
+    }
+
+    /// A file whose name ends in a dot (only reachable as a verbatim path) next to the file
+    /// without the dot: the open must read the file it was given.
+    #[cfg(windows)]
+    #[test]
+    fn qa2_trailing_dot_name_opens_the_named_file() {
+        let plain = fresh("qa2-dot.json", b"[1]");
+        let dir = std::fs::canonicalize(plain.parent().unwrap()).unwrap();
+        let dotted = dir.join("qa2-dot.json.");
+        std::fs::write(&dotted, b"[2, 2]").unwrap();
+        assert_eq!(std::fs::read(&dotted).unwrap(), b"[2, 2]");
+        let d = open(&dotted);
+        let got = all(&d);
+        let path = d.path.clone();
+        drop(d);
+        let _ = std::fs::remove_file(&dotted);
+        assert_eq!(got, "[2, 2]", "opened {} instead", path.display());
+    }
 }
 
 /// QA probe: crash recovery of edits on spilled text.
