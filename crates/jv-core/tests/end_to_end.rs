@@ -13,7 +13,7 @@ use jv_core::source::{Mode, Source, detect_format};
 use jv_core::{Format, IndexConfig};
 
 fn temp_file(name: &str, bytes: &[u8]) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("jv-core-e2e-{}", std::process::id()));
+    let dir = jv_core::scratch::root().join(format!("jv-core-e2e-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let p = dir.join(name);
     std::fs::write(&p, bytes).unwrap();

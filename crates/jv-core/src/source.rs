@@ -391,7 +391,7 @@ mod tests {
     }
 
     fn tmp(name: &str, bytes: &[u8]) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("jv-core-src-{}", std::process::id()));
+        let dir = crate::scratch::root().join(format!("jv-core-src-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join(name);
         std::fs::write(&p, bytes).unwrap();

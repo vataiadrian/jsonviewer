@@ -295,7 +295,7 @@ fn utf8_bom_equivalence_with_tiny_chunks() {
 #[test]
 fn every_case_navigates_identically_on_pread() {
     use jv_core::source::{Mode, Source};
-    let dir = std::env::temp_dir().join(format!("jv-torture-pread-{}", std::process::id()));
+    let dir = jv_core::scratch::root().join(format!("jv-torture-pread-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     for c in torture::cases(false) {
         let path = dir.join(format!("{}.{}", c.name, c.ext));

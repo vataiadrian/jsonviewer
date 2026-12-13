@@ -85,7 +85,8 @@ fn fixture(path: &PathBuf, users: u64, mode: Mode, edits: u64) -> Fixture {
 
 fn editmap_benches(c: &mut Criterion) {
     let (bytes, users) = gen_json(64 * MIB);
-    let path = std::env::temp_dir().join(format!("jv-bench-editmap-{}.json", std::process::id()));
+    let path =
+        jv_core::scratch::root().join(format!("jv-bench-editmap-{}.json", std::process::id()));
     std::fs::write(&path, &bytes).unwrap();
     drop(bytes);
 

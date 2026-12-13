@@ -268,7 +268,7 @@ mod tests {
     use std::io::Write;
 
     fn tmp(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("jv-app-watch-{}", std::process::id()));
+        let dir = jv_core::scratch::root().join(format!("jv-app-watch-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir.join(name)
     }

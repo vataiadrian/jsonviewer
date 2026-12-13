@@ -12,7 +12,7 @@ use std::process::{Command, Stdio};
 
 #[test]
 fn export_to_stdout_tolerates_an_early_closed_pipe() {
-    let dir = std::env::temp_dir().join(format!("jv-export-pipe-{}", std::process::id()));
+    let dir = jv_core::scratch::root().join(format!("jv-export-pipe-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("big.jsonl");
     // ~8 MiB: far more than any pipe buffer, so the writer is still busy when we hang up.

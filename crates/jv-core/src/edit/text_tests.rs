@@ -56,7 +56,7 @@ fn write(
     keep: bool,
 ) -> (Rebased, Option<std::path::PathBuf>) {
     let stash = keep.then(|| {
-        let path = std::env::temp_dir().join(format!(
+        let path = crate::scratch::root().join(format!(
             "jv-stash-test-{}-{}.bin",
             std::process::id(),
             STASH_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -117,7 +117,7 @@ fn run(base: &[u8], acts: &[Act]) {
                 let at = (u64::from(*frac) * cur.len() as u64 / 65536) as usize;
                 let rem = usize::from(*rem).min(cur.len() - at);
                 if map.spill.is_none() {
-                    let path = std::env::temp_dir().join(format!(
+                    let path = crate::scratch::root().join(format!(
                         "jv-spill-test-{}-{}.bin",
                         std::process::id(),
                         STASH_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)

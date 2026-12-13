@@ -391,7 +391,7 @@ mod tests {
     #[test]
     fn the_stub_engine_saves_byte_exact_and_cancels_cleanly() {
         use jv_core::edit::{Buf, Piece};
-        let dir = std::env::temp_dir().join(format!("jv-save-ui-{}", std::process::id()));
+        let dir = jv_core::scratch::root().join(format!("jv-save-ui-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("s.json");
         std::fs::write(&p, b"[1,2,3]").unwrap();
