@@ -16,7 +16,7 @@ use egui_kittest::kittest::{AccessKitNode, NodeT, Queryable};
 fn fixture_dir() -> &'static std::path::Path {
     static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     DIR.get_or_init(|| {
-        let dir = std::env::temp_dir().join(format!("jv-gui-tests-{}", std::process::id()));
+        let dir = jv_core::scratch::root().join(format!("jv-gui-tests-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -193,7 +193,7 @@ fn ctrl_f_typing_and_enter_finds_the_hit() {
 
 #[test]
 fn a_missing_file_shows_an_error_not_a_panic() {
-    let f = std::env::temp_dir().join("jv-gui-tests-does-not-exist.json");
+    let f = jv_core::scratch::root().join("jv-gui-tests-does-not-exist.json");
     let mut h = harness(Some(f));
     h.run_steps(5);
     assert!(h.state().doc.is_none());

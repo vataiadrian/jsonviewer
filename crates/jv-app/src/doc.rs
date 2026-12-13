@@ -671,7 +671,8 @@ mod tests {
     }
 
     fn open_mode(content: &str, name: &str, mode: Mode) -> OpenDoc {
-        let dir = std::env::temp_dir().join(format!("jv-app-doc-{}-{name}", std::process::id()));
+        let dir =
+            jv_core::scratch::root().join(format!("jv-app-doc-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join(name);
         std::fs::write(&p, content).unwrap();
@@ -777,7 +778,7 @@ mod tests {
 
     #[test]
     fn binary_file_does_not_start_indexing() {
-        let dir = std::env::temp_dir().join(format!("jv-app-doc-{}-bin", std::process::id()));
+        let dir = jv_core::scratch::root().join(format!("jv-app-doc-{}-bin", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("x.bin");
         let bytes: Vec<u8> = (0..20_000u32)
@@ -815,7 +816,7 @@ mod tests {
     }
 
     fn tmp_path(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("jv-app-reload-{}", std::process::id()));
+        let dir = jv_core::scratch::root().join(format!("jv-app-reload-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir.join(name)
     }

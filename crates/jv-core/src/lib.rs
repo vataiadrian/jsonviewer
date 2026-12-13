@@ -28,6 +28,8 @@ pub mod nav;
 pub mod pool;
 pub mod rows;
 pub mod scan;
+#[doc(hidden)]
+pub mod scratch;
 pub mod search;
 pub mod source;
 pub mod text;

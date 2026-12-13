@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 fn fixture(name: &str, body: &[u8]) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("jv-raw-tests-{}", std::process::id()));
+    let dir = jv_core::scratch::root().join(format!("jv-raw-tests-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let p = dir.join(name);
     std::fs::write(&p, body).unwrap();

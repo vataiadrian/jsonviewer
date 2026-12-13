@@ -1745,7 +1745,7 @@ mod tests {
     use std::sync::Arc;
 
     fn open(name: &str, content: &str) -> OpenDoc {
-        let dir = std::env::temp_dir().join(format!("jv-app-query-{}", std::process::id()));
+        let dir = jv_core::scratch::root().join(format!("jv-app-query-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join(name);
         std::fs::write(&p, content).unwrap();
@@ -1903,7 +1903,7 @@ mod tests {
     /// (in an NDJSON line) line breaks are handled before the preview.
     #[test]
     fn a_replacement_result_is_checked_before_the_preview() {
-        let dir = std::env::temp_dir().join(format!("jv-app-query-{}", std::process::id()));
+        let dir = jv_core::scratch::root().join(format!("jv-app-query-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("result.json");
         std::fs::write(&f, "{\"a\": [1,\n 2]}").unwrap();

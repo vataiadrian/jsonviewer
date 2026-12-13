@@ -1381,7 +1381,7 @@ mod tests {
     }
 
     fn dir() -> PathBuf {
-        let d = std::env::temp_dir().join(format!("jv-app-edit-{}", std::process::id()));
+        let d = jv_core::scratch::root().join(format!("jv-app-edit-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         d
     }
@@ -1698,7 +1698,7 @@ mod e2_tests {
     use std::time::{Duration, Instant};
 
     fn dir() -> PathBuf {
-        let d = std::env::temp_dir().join(format!("jv-app-e2-{}", std::process::id()));
+        let d = jv_core::scratch::root().join(format!("jv-app-e2-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         d
     }
@@ -2876,7 +2876,7 @@ mod qa_restart_tests {
     use std::time::{Duration, Instant};
 
     fn dir() -> PathBuf {
-        let d = std::env::temp_dir().join(format!("jv-app-qa-restart-{}", std::process::id()));
+        let d = jv_core::scratch::root().join(format!("jv-app-qa-restart-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         d
     }
@@ -3082,7 +3082,7 @@ mod qa2_tests {
     use std::time::{Duration, Instant};
 
     fn dir() -> PathBuf {
-        let d = std::env::temp_dir().join(format!("jv-app-qa2-{}", std::process::id()));
+        let d = jv_core::scratch::root().join(format!("jv-app-qa2-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         d
     }
@@ -3426,7 +3426,7 @@ mod qa2_min {
     }
 
     fn fresh(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("jv-app-qa2m-{}", std::process::id()));
+        let d = jv_core::scratch::root().join(format!("jv-app-qa2m-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         let p = d.join(name);
         std::fs::write(&p, "{\"a\": \"u\", \"b\": [1, 2, 3], \"c\": \"xy\"}").unwrap();
@@ -3538,7 +3538,7 @@ mod qa2_unjournalable {
     /// the sidecar stays.
     #[test]
     fn qa2u_unjournalable_outlives_the_spill_pieces() {
-        let d0 = std::env::temp_dir().join(format!("jv-app-qa2u-{}", std::process::id()));
+        let d0 = jv_core::scratch::root().join(format!("jv-app-qa2u-{}", std::process::id()));
         std::fs::create_dir_all(&d0).unwrap();
         let p = d0.join("qa2u.json");
         let original = b"[1,2,3]";
@@ -3579,7 +3579,7 @@ mod qa3_tests {
     use std::time::{Duration, Instant};
 
     fn dir() -> PathBuf {
-        let d = std::env::temp_dir().join(format!("jv-app-qa3-{}", std::process::id()));
+        let d = jv_core::scratch::root().join(format!("jv-app-qa3-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         d
     }
@@ -4284,7 +4284,8 @@ mod spill_journal_tests {
     use std::time::{Duration, Instant};
 
     fn fresh(name: &str, body: &[u8]) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("jv-app-spilljournal-{}", std::process::id()));
+        let d =
+            jv_core::scratch::root().join(format!("jv-app-spilljournal-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         let p = d.join(name);
         std::fs::write(&p, body).unwrap();
@@ -5022,7 +5023,7 @@ mod qa_spill_probe {
     use std::time::{Duration, Instant};
 
     fn fresh(name: &str, body: &[u8]) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("jv-app-qasp-{}", std::process::id()));
+        let d = jv_core::scratch::root().join(format!("jv-app-qasp-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         let p = d.join(name);
         std::fs::write(&p, body).unwrap();

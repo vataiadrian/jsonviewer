@@ -31,7 +31,7 @@ fn exe() -> &'static Path {
 }
 
 fn tmp(name: &str, bytes: &[u8]) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("jv-jq-{}", std::process::id()));
+    let dir = jv_core::scratch::root().join(format!("jv-jq-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let p = dir.join(name);
     std::fs::write(&p, bytes).unwrap();
@@ -1510,7 +1510,7 @@ fn a_lazy_walk_stops_at_the_edit_limit() {
 #[test]
 fn cancelling_a_lazy_mutation_leaves_nothing() {
     let text = items(20_000, |i| i);
-    let dir = std::env::temp_dir().join(format!("jv-jq-cancel-{}", std::process::id()));
+    let dir = jv_core::scratch::root().join(format!("jv-jq-cancel-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("cancel.json");

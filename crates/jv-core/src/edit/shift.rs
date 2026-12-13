@@ -728,7 +728,7 @@ mod linux {
         /// A fake `/sys/class/block`-like tree: disks with `queue/rotational`, partitions as
         /// subdirectories without their own `queue/`.
         fn fake_sysfs(tag: &str) -> std::path::PathBuf {
-            let root = std::env::temp_dir()
+            let root = crate::scratch::root()
                 .join(format!("jv-sysfs-{tag}-{}", std::process::id()))
                 .join("block");
             let _ = std::fs::remove_dir_all(&root);

@@ -497,7 +497,7 @@ mod tests {
     use jv_core::source::{Mode as SrcMode, Source};
 
     fn open(name: &str, text: &str, format: Format) -> (EditedSource, Skeleton, IndexConfig) {
-        let dir = std::env::temp_dir().join(format!("jv-app-mutate-{}", std::process::id()));
+        let dir = jv_core::scratch::root().join(format!("jv-app-mutate-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join(name);
         std::fs::write(&p, text).unwrap();
@@ -627,7 +627,7 @@ mod tests {
         let mut after = src
             .planning_copy()
             .open(
-                &std::env::temp_dir()
+                &jv_core::scratch::root()
                     .join(format!("jv-app-mutate-{}", std::process::id()))
                     .join("preview.json"),
             )
@@ -639,7 +639,7 @@ mod tests {
                 .starts_with("4 edits (2 replace, 1 delete, 1 insert) · +")
         );
         // Saving: the grown document needs more than in-place writes; the same length fits.
-        let dir = std::env::temp_dir();
+        let dir = jv_core::scratch::root();
         let same = vec![Op::Replace {
             path: vec![0, 0, 0],
             value: "7".into(),
@@ -648,13 +648,13 @@ mod tests {
         let copy = src
             .planning_copy()
             .open(
-                &std::env::temp_dir()
+                &jv_core::scratch::root()
                     .join(format!("jv-app-mutate-{}", std::process::id()))
                     .join("preview.json"),
             )
             .unwrap();
         assert_eq!(
-            save_cost(copy, &cfg, planned, &dir),
+            save_cost(copy, &cfg, planned, dir),
             "save: in place (1 section written)"
         );
         assert_eq!(label("  .a  |=\n 1 "), "jq: .a |= 1");

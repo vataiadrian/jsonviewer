@@ -89,7 +89,7 @@ mod tests {
 
     #[test]
     fn foreign_writer_is_blocked_while_readers_work() {
-        let p = std::env::temp_dir().join(format!("jv-guard-{}.json", std::process::id()));
+        let p = crate::scratch::root().join(format!("jv-guard-{}.json", std::process::id()));
         std::fs::write(&p, b"{\"a\":1}").unwrap();
         let g = BaseGuard::acquire(&p).unwrap();
         // Our own reader (Source, indexer): works.

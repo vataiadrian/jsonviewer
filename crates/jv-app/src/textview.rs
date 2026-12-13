@@ -2161,7 +2161,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     fn open(content: &str, name: &str) -> OpenDoc {
-        let dir = std::env::temp_dir().join(format!("jv-app-text-{}-{name}", std::process::id()));
+        let dir =
+            jv_core::scratch::root().join(format!("jv-app-text-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join(name);
         std::fs::write(&p, content).unwrap();
@@ -2972,7 +2973,7 @@ mod copy_tests {
 
     /// Opens `json` from a file the way the app does by default (pread, not mmap).
     fn open(name: &str, json: &str) -> OpenDoc {
-        let dir = std::env::temp_dir().join(format!("jv-app-copy-{}", std::process::id()));
+        let dir = jv_core::scratch::root().join(format!("jv-app-copy-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join(name);
         std::fs::write(&p, json).unwrap();
