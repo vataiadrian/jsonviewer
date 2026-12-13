@@ -4450,6 +4450,186 @@ mod spill_journal_tests {
         reopen(&p, &want);
     }
 
+    // ---- QA probes ----
+
+    /// Formats any document through the spill file with other bytes than [`format`].
+    fn format_other(d: &mut OpenDoc) {
+        let l = d.src.len();
+        let mut a = d.spill_appender().unwrap();
+        a.write(
+            br#"{
+    "a": 3,
+    "b": 4
+}"#,
+        )
+        .unwrap();
+        let span = a.finish();
+        d.commit_spill(0, l, &span).unwrap();
+    }
+
+    fn move_all(p: &std::path::Path, q: &std::path::Path) {
+        std::fs::rename(p, q).unwrap();
+        std::fs::rename(sidecar::beside(p), sidecar::beside(q)).unwrap();
+        std::fs::rename(sidecar::spill_path_for(p), sidecar::spill_path_for(q)).unwrap();
+    }
+
+    /// Moved with its files, then a new document is formatted at the old name: the moved
+    /// document's recovery must read its own spill file, not the new one at the recorded path.
+    #[test]
+    fn qa_moved_then_new_doc_at_old_name() {
+        let p = fresh("qa-old1.json", b"{\"a\": 1, \"b\": 2}");
+        let mut d = open(&p);
+        format(&mut d);
+        set(&mut d, 0, "5");
+        let want_q = all(&d);
+        drop(d);
+        let q = fresh("qa-moved1.json", b"");
+        move_all(&p, &q);
+        std::fs::write(&p, b"{\"a\": 3, \"b\": 4}").unwrap();
+        let mut d = open(&p);
+        format_other(&mut d);
+        set(&mut d, 1, "9");
+        drop(d);
+        reopen(&q, &want_q);
+    }
+
+    /// Same, with a value edit before Format: the moved document resumes partially holding
+    /// the new document's spill file; undoing everything there deletes it.
+    #[test]
+    fn qa_moved_doc_deletes_new_docs_spill_file() {
+        let p = fresh("qa-old2.json", b"{\"a\": 1, \"b\": 2}");
+        let mut d = open(&p);
+        set(&mut d, 0, "5");
+        format(&mut d);
+        drop(d);
+        let q = fresh("qa-moved2.json", b"");
+        move_all(&p, &q);
+        std::fs::write(&p, b"{\"a\": 3, \"b\": 4}").unwrap();
+        let mut d = open(&p);
+        format_other(&mut d);
+        set(&mut d, 1, "9");
+        let want_p = all(&d);
+        drop(d);
+        let mut d = open(&q);
+        eprintln!(
+            "moved doc: conflict {:?} recovered {:?} pending {} spill {:?}",
+            conflict(&d),
+            d.edit.recovered,
+            d.src.map.pending(),
+            d.src.map.spill.as_ref().map(|s| s.path().to_path_buf())
+        );
+        while d.undo_edit().is_some() {}
+        drop(d);
+        assert!(
+            sidecar::spill_path_for(&p).exists(),
+            "the other document's spill file was deleted"
+        );
+        reopen(&p, &want_p);
+    }
+
+    /// The spill file is lost: neither an open nor an export should leave an empty one.
+    #[test]
+    fn qa_lost_spill_file_no_empty_file_left() {
+        let p = fresh("qa-lost.json", b"{\"a\": 1, \"b\": 2}");
+        let mut d = open(&p);
+        format(&mut d);
+        set(&mut d, 0, "5");
+        drop(d);
+        let s = sidecar::spill_path_for(&p);
+        std::fs::remove_file(&s).unwrap();
+        let out = p.with_file_name("qa-lost-out.json");
+        let r = export_cli(&p, out.as_os_str());
+        eprintln!("export: {r:?}");
+        assert!(r.is_err());
+        let after_export = s.exists();
+        let d = open(&p);
+        eprintln!("open: conflict {:?}", conflict(&d));
+        drop(d);
+        assert!(!after_export, "export left an empty spill file");
+        assert!(!s.exists(), "open left an empty spill file");
+    }
+
+    /// Reopen under `other`, Format again, value edit, crash, reopen as `p`.
+    fn spelling_roundtrip(p: &std::path::Path, other: &std::path::Path) {
+        let mut d = open(p);
+        format(&mut d);
+        set(&mut d, 0, "5");
+        let want = all(&d);
+        drop(d);
+        let mut d = reopen(other, &want);
+        format(&mut d);
+        set(&mut d, 1, "6");
+        format_other(&mut d);
+        set(&mut d, 0, "7");
+        let want = all(&d);
+        drop(d);
+        let mut d = reopen(p, &want);
+        set(&mut d, 1, "8");
+        let want = all(&d);
+        drop(d);
+        reopen(other, &want);
+    }
+
+    #[test]
+    fn qa_spelling_dotdot() {
+        let p = fresh("qa-dotdot.json", b"{\"a\": 1, \"b\": 2}");
+        let dir = p.parent().unwrap();
+        let other = dir
+            .join("..")
+            .join(dir.file_name().unwrap())
+            .join("qa-dotdot.json");
+        spelling_roundtrip(&p, &other);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn qa_spelling_verbatim() {
+        let p = fresh("qa-verbatim.json", b"{\"a\": 1, \"b\": 2}");
+        let other = std::fs::canonicalize(&p).unwrap();
+        assert!(other.as_os_str().to_string_lossy().starts_with(r"\\?\"));
+        spelling_roundtrip(&p, &other);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn qa_spelling_junction() {
+        let p = fresh("qa-junction.json", b"{\"a\": 1, \"b\": 2}");
+        let dir = p.parent().unwrap().to_path_buf();
+        let link = dir.with_file_name(format!("jv-qa-junction-{}", std::process::id()));
+        let _ = std::fs::remove_dir(&link);
+        use std::os::windows::process::CommandExt;
+        let st = std::process::Command::new("cmd")
+            .raw_arg(format!(
+                "/c mklink /J \"{}\" \"{}\"",
+                link.display(),
+                dir.display()
+            ))
+            .output()
+            .unwrap();
+        assert!(st.status.success(), "{st:?}");
+        spelling_roundtrip(&p, &link.join("qa-junction.json"));
+        let _ = std::fs::remove_dir(&link);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn qa_spelling_short_name() {
+        let p = fresh("qa-a-rather-long-file-name.json", b"{\"a\": 1, \"b\": 2}");
+        use std::os::windows::process::CommandExt;
+        let o = std::process::Command::new("cmd")
+            .raw_arg(format!("/c for %I in (\"{}\") do @echo %~sI", p.display()))
+            .output()
+            .unwrap();
+        let short = String::from_utf8_lossy(&o.stdout).trim().to_owned();
+        eprintln!("short: {short}");
+        let other = PathBuf::from(&short);
+        if other.file_name() == p.file_name() {
+            eprintln!("no 8.3 names here: skipped");
+            return;
+        }
+        spelling_roundtrip(&p, &other);
+    }
+
     /// A spill file cut short after the crash: the recovery reports it, never wrong bytes.
     #[test]
     fn a_torn_spill_file_is_not_read_as_the_document() {

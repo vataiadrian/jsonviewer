@@ -92,6 +92,28 @@ const FIRST_DELTA_WAIT_MS: u64 = 25;
 /// fragment on the clipboard is a trap, and rendering a selection runs on the UI thread.
 pub const CLIPBOARD_LIMIT: u64 = 16 * 1024 * 1024;
 
+/// `path` resolved to its one full spelling (long names, real case, no `..`), without the
+/// `\\?\` prefix where a plain path says the same; `path` itself when it cannot be resolved.
+pub fn long_path(path: &Path) -> PathBuf {
+    let Ok(p) = std::fs::canonicalize(path) else {
+        return path.to_path_buf();
+    };
+    #[cfg(windows)]
+    {
+        let s = p.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\")
+            && rest.as_bytes().get(1) == Some(&b':')
+            && rest.len() < 260
+        {
+            return PathBuf::from(rest);
+        }
+    }
+    p
+}
+
 impl OpenDoc {
     /// `mode`: mmap or pread (platform default: ARCHITECTURE.md §4). `notify`: called by the background indexer after
     /// every
@@ -102,6 +124,10 @@ impl OpenDoc {
         notify: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self, CoreError> {
         let opened_at = Instant::now();
+        // One spelling per file (an 8.3 short name, `..`, case): its sidecar and spill file
+        // are found whichever spelling opened it.
+        let long = long_path(path);
+        let path = long.as_path();
         // E2: roll back an interrupted in-place write BEFORE mapping the file.
         let recovered = crate::editing::recover_before_open(path);
         let stamp = FileStamp::of(path)?;

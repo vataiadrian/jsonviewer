@@ -1171,15 +1171,18 @@ pub fn replay_beside(
     replay_with(map, records, Some(&spill_path_for(base)))
 }
 
-/// Where a spill file the journal names at `recorded` is read from.
-fn spill_at(recorded: &Path, own: Option<&Path>) -> PathBuf {
-    let Some(own) = own else {
-        return recorded.to_path_buf();
-    };
-    if super::map::same_file(recorded, own) || (!recorded.exists() && own.exists()) {
-        own.to_path_buf()
-    } else {
-        recorded.to_path_buf()
+/// Where a spill file the journal names at `recorded` is read from, and whether it is
+/// borrowed (not beside the document: never deleted from here). The one beside the document
+/// wins when it exists (the document was moved or renamed with it; or the journal spells the
+/// path differently); otherwise the recorded one (moved without it). The span CRCs decide
+/// whether its bytes are the right ones.
+fn spill_at(recorded: &Path, own: Option<&Path>) -> (PathBuf, bool) {
+    match own {
+        Some(own) if own.exists() || super::map::same_file(recorded, own) => {
+            (own.to_path_buf(), false)
+        }
+        Some(_) => (recorded.to_path_buf(), true),
+        None => (recorded.to_path_buf(), false),
     }
 }
 
@@ -1254,7 +1257,8 @@ fn replay_with(
                 len,
                 crc,
             } => (|| {
-                map.attach_spill(&spill_at(path, own))
+                let (file, borrowed) = spill_at(path, own);
+                map.attach_existing_spill(&file, borrowed)
                     .map_err(|e| format!("the spill file cannot be opened: {e}"))?;
                 let f = map.spill.as_ref().ok_or("no spill file")?;
                 // A short or changed spill file: the record is torn, not wrong bytes.
@@ -1283,7 +1287,10 @@ fn replay_with(
                 map.start_seq_at(*n);
                 Ok(())
             }
-            Record::SpillFile { path, spans } => map.adopt_spill_spans(&spill_at(path, own), spans),
+            Record::SpillFile { path, spans } => {
+                let (at, borrowed) = spill_at(path, own);
+                map.adopt_spill_spans(&at, borrowed, spans)
+            }
             Record::Snapshot(s) => map.load_snapshot(s),
             Record::Intent(_) => {
                 Err("interrupted in-place write — it must be recovered first".into())
