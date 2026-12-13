@@ -1149,6 +1149,72 @@ fn count_records(file: &mut File, end: u64) -> io::Result<u64> {
 /// returns how many went through (the rest are to be dropped; the file is to be truncated
 /// there).
 pub fn replay(map: &mut EditMap, records: &[Record]) -> (usize, Option<String>) {
+    replay_with(map, records, None)
+}
+
+/// The spill file beside `base` (`<base>.jvspill`).
+pub fn spill_path_for(base: &Path) -> PathBuf {
+    let mut p = base.as_os_str().to_owned();
+    p.push(".jvspill");
+    PathBuf::from(p)
+}
+
+/// [`replay`] for the document at `base`: a spill file the journal names under another
+/// spelling of the same path, or at a place it is no longer at (the document was moved or
+/// renamed together with its sidecar and spill file), is read from beside `base`. The span
+/// CRCs still decide whether its bytes are the right ones.
+pub fn replay_beside(
+    map: &mut EditMap,
+    records: &[Record],
+    base: &Path,
+) -> (usize, Option<String>) {
+    replay_with(map, records, Some(&spill_path_for(base)))
+}
+
+/// Where a spill file the journal names at `recorded` is read from, and whether it is
+/// borrowed (not beside the document: never deleted from here). The one beside the document
+/// wins when it exists (the document was moved or renamed with it; or the journal spells the
+/// path differently); otherwise the recorded one (moved without it). The span CRCs decide
+/// whether its bytes are the right ones.
+fn spill_at(recorded: &Path, own: Option<&Path>) -> (PathBuf, bool) {
+    match own {
+        Some(own) if own.exists() || super::map::same_file(recorded, own) => {
+            (own.to_path_buf(), false)
+        }
+        Some(_) => (recorded.to_path_buf(), true),
+        None => (recorded.to_path_buf(), false),
+    }
+}
+
+/// Attaches (and checks, `attach`) the spill file a record names at `recorded`: the one
+/// attached already, or first the one [`spill_at`] picks. When that is the file beside the
+/// document and its bytes are not the record's (a stale one beside a document moved without
+/// its own), the recorded one is used, borrowed (never written or deleted from here).
+fn with_spill(
+    map: &mut EditMap,
+    recorded: &Path,
+    own: Option<&Path>,
+    attach: impl Fn(&mut EditMap, &Path, bool) -> Result<(), String>,
+) -> Result<(), String> {
+    if let Some(s) = &map.spill {
+        // One spill file per journal: later records read the one the first settled on.
+        let (p, borrowed) = (s.path().to_path_buf(), s.borrowed());
+        return attach(map, &p, borrowed);
+    }
+    let (file, borrowed) = spill_at(recorded, own);
+    let r = attach(map, &file, borrowed);
+    if r.is_err() && !borrowed && recorded.exists() && !super::map::same_file(recorded, &file) {
+        map.detach_spill();
+        return attach(map, recorded, true);
+    }
+    r
+}
+
+fn replay_with(
+    map: &mut EditMap,
+    records: &[Record],
+    own: Option<&Path>,
+) -> (usize, Option<String>) {
     // The parts of a big text edit, until its `Text` record (one `n` covers them all: a cut
     // inside the run drops the whole edit).
     let mut staged: Vec<u8> = Vec::new();
@@ -1214,19 +1280,21 @@ pub fn replay(map: &mut EditMap, records: &[Record]) -> (usize, Option<String>) 
                 start,
                 len,
                 crc,
-            } => (|| {
-                map.attach_spill(path)
+            } => with_spill(map, path, own, |map, file, borrowed| {
+                map.attach_existing_spill(file, borrowed)
                     .map_err(|e| format!("the spill file cannot be opened: {e}"))?;
                 let f = map.spill.as_ref().ok_or("no spill file")?;
                 // A short or changed spill file: the record is torn, not wrong bytes.
                 match f.crc_of(*start, *len) {
-                    Ok(c) if c == *crc => {}
-                    _ => return Err("the spill file does not hold the edit's bytes".to_owned()),
+                    Ok(c) if c == *crc => Ok(()),
+                    _ => Err("the spill file does not hold the edit's bytes".to_owned()),
                 }
+            })
+            .and_then(|()| {
                 map.splice_spill(*at, *remove, &EditMap::spill_span(*start, *len, *crc))
                     .map(|_| ())
                     .map_err(|e| e.to_string())
-            })(),
+            }),
             Record::Undo(seq) => match map.applied().last() {
                 Some(t) if t.seq == *seq => {
                     map.undo();
@@ -1244,7 +1312,11 @@ pub fn replay(map: &mut EditMap, records: &[Record]) -> (usize, Option<String>) 
                 map.start_seq_at(*n);
                 Ok(())
             }
-            Record::SpillFile { path, spans } => map.adopt_spill_spans(path, spans),
+            Record::SpillFile { path, spans } => {
+                with_spill(map, path, own, |map, file, borrowed| {
+                    map.adopt_spill_spans(file, borrowed, spans)
+                })
+            }
             Record::Snapshot(s) => map.load_snapshot(s),
             Record::Intent(_) => {
                 Err("interrupted in-place write — it must be recovered first".into())

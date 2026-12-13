@@ -77,6 +77,9 @@ pub struct SpillFile {
     path: PathBuf,
     file: std::fs::File,
     keep: std::sync::atomic::AtomicBool,
+    /// Not beside this document (a journal named it elsewhere): it may be another document's,
+    /// so it is never deleted from here.
+    borrowed: bool,
     /// Line feeds per [`SPILL_BLOCK`] of the file (blocks the pieces cover), and their running
     /// sum: line counts over GBs of spilled text without reading it.
     lf: std::sync::RwLock<LfIndex>,
@@ -119,15 +122,33 @@ impl LfIndex {
 
 impl Drop for SpillFile {
     fn drop(&mut self) {
-        if !self.keep.load(std::sync::atomic::Ordering::Relaxed) {
+        if self.keep.load(std::sync::atomic::Ordering::Relaxed) {
+            // A sidecar names its bytes: on disk before the document closes (power loss).
+            let _ = self.file.sync_data();
+        } else if !self.borrowed {
             let _ = std::fs::remove_file(&self.path);
         }
     }
 }
 
+/// The same file under two spellings of its path (case, `..`, a drive letter or UNC form, a
+/// link): the paths are equal, or both resolve to one file.
+pub fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    a == b
+        || matches!(
+            (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+            (Ok(x), Ok(y)) if x == y
+        )
+}
+
 impl SpillFile {
     pub fn path(&self) -> &std::path::Path {
         &self.path
+    }
+
+    /// Not beside this document: read only, never written or deleted from here.
+    pub fn borrowed(&self) -> bool {
+        self.borrowed
     }
 
     /// Fills `buf` from offset `off`.
@@ -758,9 +779,10 @@ impl EditMap {
     pub fn adopt_spill_spans(
         &mut self,
         path: &std::path::Path,
+        borrowed: bool,
         spans: &[(u64, u64, u32)],
     ) -> Result<(), String> {
-        self.attach_spill(path)
+        self.attach_existing_spill(path, borrowed)
             .map_err(|e| format!("the spill file cannot be opened: {e}"))?;
         let f = self.spill.clone().ok_or("no spill file")?;
         for &(start, len, crc) in spans {
@@ -1056,9 +1078,42 @@ impl EditMap {
     /// Opens (or creates) the spill file at `path` for `Buf::Spill` pieces; an existing one is
     /// kept as it is (sidecar replay). Only one per map: a different path is refused.
     pub fn attach_spill(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+        self.attach_spill_as(path, true, false)
+    }
+
+    /// Sidecar replay: lets go of a spill file that turned out to hold other bytes (before any
+    /// piece refers to it), to try another.
+    pub fn detach_spill(&mut self) {
+        self.spill = None;
+        self.spill_end = 0;
+        self.spill_spans.clear();
+    }
+
+    /// Sidecar replay: attaches the spill file a journal names, which must exist (it is not
+    /// created). `borrowed`: not beside this document, never deleted from here.
+    pub fn attach_existing_spill(
+        &mut self,
+        path: &std::path::Path,
+        borrowed: bool,
+    ) -> std::io::Result<()> {
+        self.attach_spill_as(path, false, borrowed)
+    }
+
+    fn attach_spill_as(
+        &mut self,
+        path: &std::path::Path,
+        create: bool,
+        borrowed: bool,
+    ) -> std::io::Result<()> {
         if let Some(s) = &self.spill {
-            return if s.path == path {
+            return if same_file(&s.path, path) {
                 Ok(())
+            } else if s.borrowed {
+                Err(std::io::Error::other(format!(
+                    "the recovered edits read the spill file at {} (the document was moved \
+                     without it) — save first",
+                    s.path.display()
+                )))
             } else {
                 Err(std::io::Error::other(
                     "this document already has another spill file",
@@ -1067,8 +1122,9 @@ impl EditMap {
         }
         let file = std::fs::OpenOptions::new()
             .read(true)
-            .write(true)
-            .create(true)
+            // A borrowed one is only read (it may be read-only).
+            .write(!borrowed)
+            .create(create)
             .truncate(false)
             .open(path)?;
         let len = file.metadata()?.len();
@@ -1076,6 +1132,7 @@ impl EditMap {
             path: path.to_path_buf(),
             file,
             keep: std::sync::atomic::AtomicBool::new(self.spill_keep),
+            borrowed,
             lf: Default::default(),
         }));
         self.spill_end = self.spill_end.max(len);

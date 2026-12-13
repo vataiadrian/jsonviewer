@@ -533,6 +533,9 @@ impl App {
     /// vs
     /// pread comes from the user setting, so it survives a reload too.
     fn open_with(&mut self, path: PathBuf, snap: Option<Snapshot>) -> bool {
+        // The spelling the document is opened under (its interrupted save's journal, sidecar
+        // and spill file sit beside it).
+        let path = crate::doc::long_path(&path);
         if self.shift_job.is_some() {
             self.flash("Tail shift in progress — wait for it to finish");
             return false;

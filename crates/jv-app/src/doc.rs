@@ -92,6 +92,76 @@ const FIRST_DELTA_WAIT_MS: u64 = 25;
 /// fragment on the clipboard is a trap, and rendering a selection runs on the UI thread.
 pub const CLIPBOARD_LIMIT: u64 = 16 * 1024 * 1024;
 
+/// Whether a plain Win32 path names what its `\\?\` form does: no part ends in a dot or a
+/// space (a plain path drops them) and none is a reserved device name.
+#[cfg(windows)]
+fn plain_means_the_same(p: &str) -> bool {
+    const DEVICES: [&str; 30] = [
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        "COM0",
+        "COM1",
+        "COM2",
+        "COM3",
+        "COM4",
+        "COM5",
+        "COM6",
+        "COM7",
+        "COM8",
+        "COM9",
+        "COM\u{b9}",
+        "COM\u{b2}",
+        "COM\u{b3}",
+        "LPT0",
+        "LPT1",
+        "LPT2",
+        "LPT3",
+        "LPT4",
+        "LPT5",
+        "LPT6",
+        "LPT7",
+        "LPT8",
+        "LPT9",
+        "LPT\u{b9}",
+        "LPT\u{b2}",
+        "LPT\u{b3}",
+    ];
+    p.split('\\').skip(1).all(|part| {
+        let stem = part.split('.').next().unwrap_or("").trim_end();
+        !part.ends_with('.')
+            && !part.ends_with(' ')
+            && !DEVICES.iter().any(|d| d.eq_ignore_ascii_case(stem))
+    })
+}
+
+/// `path` resolved to its one full spelling (long names, real case, no `..`), without the
+/// `\\?\` prefix where a plain path says the same; `path` itself when it cannot be resolved.
+pub fn long_path(path: &Path) -> PathBuf {
+    let Ok(p) = std::fs::canonicalize(path) else {
+        return path.to_path_buf();
+    };
+    #[cfg(windows)]
+    {
+        let s = p.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\")
+            && rest.len() < 258
+            && plain_means_the_same(rest)
+        {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\")
+            && rest.as_bytes().get(1) == Some(&b':')
+            && rest.len() < 260
+            && plain_means_the_same(rest)
+        {
+            return PathBuf::from(rest);
+        }
+    }
+    p
+}
+
 impl OpenDoc {
     /// `mode`: mmap or pread (platform default: ARCHITECTURE.md §4). `notify`: called by the background indexer after
     /// every
@@ -102,6 +172,10 @@ impl OpenDoc {
         notify: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self, CoreError> {
         let opened_at = Instant::now();
+        // One spelling per file (an 8.3 short name, `..`, case): its sidecar and spill file
+        // are found whichever spelling opened it.
+        let long = long_path(path);
+        let path = long.as_path();
         // E2: roll back an interrupted in-place write BEFORE mapping the file.
         let recovered = crate::editing::recover_before_open(path);
         let stamp = FileStamp::of(path)?;
