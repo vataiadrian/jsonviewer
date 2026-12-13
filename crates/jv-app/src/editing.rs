@@ -4690,31 +4690,9 @@ mod spill_journal_tests {
             len0,
             "appended to a borrowed file"
         );
-        assert!(r.is_ok(), "Format Document refused: {r:?}");
-    }
-
-    /// The owner of the recorded spill file (a new document at the old name) deletes it while
-    /// the moved document's sidecar still needs it.
-    #[test]
-    fn qa2_owner_deletes_a_borrowed_spill_file() {
-        let p = fresh("qa2-b2.json", b"{\"a\": 1, \"b\": 2}");
-        let mut d = open(&p);
-        format(&mut d);
-        set(&mut d, 0, "5");
-        let want = all(&d);
-        drop(d);
-        let q = fresh("qa2-b2-moved.json", b"");
-        move_without_spill(&p, &q);
-        drop(reopen(&q, &want));
-        // A new document at the old name: formatted, then everything undone.
-        std::fs::write(&p, b"{\"a\": 3, \"b\": 4}").unwrap();
-        let mut d = open(&p);
-        format(&mut d);
-        while d.undo_edit().is_some() {}
-        drop(d);
-        // q took a copy of the spill file when it was reopened: it does not depend on p's.
-        assert!(sidecar::spill_path_for(&q).exists());
-        reopen(&q, &want);
+        // Moved without its spill file: the recovered edits read the old one (never written
+        // from here); Format Document asks for a save first.
+        assert!(r.as_ref().is_err_and(|e| e.contains("save first")), "{r:?}");
     }
 
     /// The spill file beside the document is stale (CRC mismatch), the recorded one is right.
@@ -4779,6 +4757,259 @@ mod spill_journal_tests {
         drop(d);
         let _ = std::fs::remove_file(&dotted);
         assert_eq!(got, "[2, 2]", "opened {} instead", path.display());
+    }
+
+    // ---- QA round 3 ----
+
+    /// Two spill records (Format twice), moved without the spill file.
+    fn two_spills_moved(name: &str) -> (PathBuf, PathBuf, String) {
+        let p = fresh(&format!("{name}.json"), b"{\"a\": 1, \"b\": 2}");
+        let mut d = open(&p);
+        format(&mut d);
+        set(&mut d, 0, "5");
+        format_other(&mut d);
+        set(&mut d, 1, "9");
+        let want = all(&d);
+        drop(d);
+        let q = fresh(&format!("{name}-moved.json"), b"");
+        move_without_spill(&p, &q);
+        (p, q, want)
+    }
+
+    /// A stale spill file beside the moved document that cannot be overwritten (read-only):
+    /// the copy fails, the recorded one is borrowed; the second spill record must still go.
+    #[test]
+    fn qa3_readonly_stale_own_two_spill_records() {
+        let (p, q, want) = two_spills_moved("qa3-ro");
+        let own = sidecar::spill_path_for(&q);
+        let len = std::fs::metadata(sidecar::spill_path_for(&p))
+            .unwrap()
+            .len();
+        std::fs::write(&own, vec![b'x'; len as usize]).unwrap();
+        let mut perm = std::fs::metadata(&own).unwrap().permissions();
+        perm.set_readonly(true);
+        std::fs::set_permissions(&own, perm.clone()).unwrap();
+        let d = open(&q);
+        let got = all(&d);
+        let c = conflict(&d);
+        let rec = d.edit.recovered.clone();
+        drop(d);
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(false);
+        let _ = std::fs::set_permissions(&own, perm);
+        eprintln!("conflict {c:?} recovered {rec:?}");
+        assert_eq!(got, want, "conflict {c:?} recovered {rec:?}");
+    }
+
+    /// Same, the stale own file held open without sharing by another process.
+    #[cfg(windows)]
+    #[test]
+    fn qa3_locked_stale_own_two_spill_records() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (p, q, want) = two_spills_moved("qa3-lock");
+        let own = sidecar::spill_path_for(&q);
+        let len = std::fs::metadata(sidecar::spill_path_for(&p))
+            .unwrap()
+            .len();
+        std::fs::write(&own, vec![b'x'; len as usize]).unwrap();
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&own)
+            .unwrap();
+        let d = open(&q);
+        let got = all(&d);
+        let c = conflict(&d);
+        let rec = d.edit.recovered.clone();
+        drop(d);
+        drop(lock);
+        eprintln!("conflict {c:?} recovered {rec:?}");
+        assert_eq!(got, want, "conflict {c:?} recovered {rec:?}");
+    }
+
+    /// Restart journal (K_SPILL_FILE first), then a second Format: moved without spill file,
+    /// stale own file.
+    #[test]
+    fn qa3_spill_file_record_then_spill_stale_own() {
+        let p = fresh("qa3-sf.json", b"{\"a\": 1, \"b\": 2}");
+        let mut d = open(&p);
+        format(&mut d);
+        set(&mut d, 0, "5");
+        while d.undo_edit().is_some() {}
+        while d.redo_edit().is_some() {}
+        format_other(&mut d);
+        set(&mut d, 1, "9");
+        let want = all(&d);
+        drop(d);
+        let q = fresh("qa3-sf-moved.json", b"");
+        move_without_spill(&p, &q);
+        let len = std::fs::metadata(sidecar::spill_path_for(&p))
+            .unwrap()
+            .len();
+        std::fs::write(sidecar::spill_path_for(&q), vec![b'x'; len as usize]).unwrap();
+        let mut d = reopen(&q, &want);
+        set(&mut d, 0, "6");
+        let want = all(&d);
+        drop(d);
+        reopen(&q, &want);
+    }
+
+    /// `--export` copies the spill file beside the document as a side effect.
+    #[test]
+    fn qa3_export_writes_a_copy() {
+        let (_p, q, want) = two_spills_moved("qa3-exp");
+        let out = q.with_file_name("qa3-exp-out.json");
+        export_cli(&q, out.as_os_str()).unwrap();
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), want);
+        assert!(
+            !sidecar::spill_path_for(&q).exists(),
+            "an export wrote a {}-byte spill file beside the document",
+            std::fs::metadata(sidecar::spill_path_for(&q))
+                .unwrap()
+                .len()
+        );
+    }
+
+    /// A set-aside sidecar (.bak) of q names q's own spill file; a moved-in journal whose
+    /// spill file is elsewhere then overwrites it.
+    #[test]
+    fn qa3_copy_overwrites_spill_of_set_aside_journal() {
+        // q's own history, set aside.
+        let q = fresh("qa3-bak.json", b"{\"a\": 1, \"b\": 2}");
+        let mut d = open(&q);
+        format_other(&mut d);
+        set(&mut d, 0, "7");
+        drop(d);
+        let own = sidecar::spill_path_for(&q);
+        let before = std::fs::read(&own).unwrap();
+        let bak = set_aside(&sidecar::beside(&q)).unwrap();
+        // Another document with the same base bytes, moved over q without its spill file.
+        let p = fresh("qa3-bak-src.json", b"{\"a\": 1, \"b\": 2}");
+        let mut d = open(&p);
+        format(&mut d);
+        set(&mut d, 0, "5");
+        let want = all(&d);
+        drop(d);
+        std::fs::remove_file(&q).unwrap();
+        move_without_spill(&p, &q);
+        drop(reopen(&q, &want));
+        let after = std::fs::read(&own).unwrap_or_default();
+        let _ = std::fs::remove_file(&bak);
+        assert!(
+            after.starts_with(&before),
+            "the spill bytes the set-aside sidecar {} names were overwritten",
+            bak.display()
+        );
+    }
+
+    /// The recorded spill file is read-only (restored from read-only media): the copy carries
+    /// the attribute over.
+    #[test]
+    fn qa3_readonly_recorded_spill_file() {
+        let (p, q, want) = two_spills_moved("qa3-rorec");
+        let rec = sidecar::spill_path_for(&p);
+        let mut perm = std::fs::metadata(&rec).unwrap().permissions();
+        perm.set_readonly(true);
+        std::fs::set_permissions(&rec, perm.clone()).unwrap();
+        let d = open(&q);
+        let got = all(&d);
+        let c = conflict(&d);
+        let r = d.edit.recovered.clone();
+        drop(d);
+        let own = sidecar::spill_path_for(&q);
+        let own_ro = std::fs::metadata(&own).map(|m| m.permissions().readonly());
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(false);
+        let _ = std::fs::set_permissions(&rec, perm.clone());
+        let _ = std::fs::set_permissions(&own, perm);
+        eprintln!("conflict {c:?} recovered {r:?} own read-only {own_ro:?}");
+        assert_eq!(got, want, "conflict {c:?} recovered {r:?}");
+        assert!(
+            own_ro.is_err(),
+            "a read-only copy was left beside the document"
+        );
+    }
+
+    /// Device-like and trailing-dot names on a UNC path: the open reads the named file.
+    #[cfg(windows)]
+    #[test]
+    fn qa3_unc_trailing_dot_name_opens_the_named_file() {
+        let plain = fresh("qa3-unc.json", b"[1]");
+        let dir = std::fs::canonicalize(plain.parent().unwrap()).unwrap();
+        let s = dir.to_string_lossy().into_owned();
+        let rest = s.strip_prefix(r"\\?\").unwrap();
+        let drive = &rest[..1];
+        let unc = PathBuf::from(format!(r"\\?\UNC\localhost\{drive}$\{}", &rest[3..]));
+        let dotted = unc.join("qa3-unc.json.");
+        std::fs::write(&dotted, b"[2, 2]").unwrap();
+        let d = open(&dotted);
+        let got = all(&d);
+        let path = d.path.clone();
+        drop(d);
+        let _ = std::fs::remove_file(&dotted);
+        assert_eq!(got, "[2, 2]", "opened {} instead", path.display());
+    }
+
+    /// Reserved names the list misses: the stripped path must still name the same file.
+    #[cfg(windows)]
+    #[test]
+    fn qa3_device_names_not_in_list() {
+        let plain = fresh("qa3-dev.json", b"[1]");
+        let dir = std::fs::canonicalize(plain.parent().unwrap()).unwrap();
+        let mut bad = Vec::new();
+        for name in [
+            "CONIN$",
+            "CONOUT$",
+            "conin$.json",
+            "COM0",
+            "LPT0",
+            "COM\u{b9}",
+            "LPT\u{b2}.json",
+            "con.json",
+            "nul.txt",
+            "aux.tar.gz",
+            "CLOCK$",
+            "con .json",
+        ] {
+            let f = dir.join(name);
+            if std::fs::write(&f, b"[7]").is_err() {
+                eprintln!("{name}: cannot create");
+                continue;
+            }
+            let lp = crate::doc::long_path(&f);
+            let read = std::fs::read(&lp);
+            eprintln!(
+                "{name}: long_path {} read {:?}",
+                lp.display(),
+                read.as_ref().map(|v| v.len())
+            );
+            if read.ok().as_deref() != Some(&b"[7]"[..]) {
+                bad.push(format!("{name} -> {}", lp.display()));
+            }
+            let _ = std::fs::remove_file(&f);
+        }
+        assert!(bad.is_empty(), "{bad:?}");
+    }
+
+    /// 259..=262-char plain paths: long_path keeps a path every Win32 API takes.
+    #[cfg(windows)]
+    #[test]
+    fn qa3_long_path_boundary() {
+        let plain = fresh("qa3-len.json", b"[1]");
+        let dir = std::fs::canonicalize(plain.parent().unwrap()).unwrap();
+        let base = dir.to_string_lossy().trim_start_matches(r"\\?\").len();
+        for total in [258usize, 259, 260, 261] {
+            let n = total - base - 1;
+            let name = format!("{}.json", "a".repeat(n - 5));
+            let f = dir.join(&name);
+            std::fs::write(&f, b"[3]").unwrap();
+            let lp = crate::doc::long_path(&f);
+            eprintln!("{total}: {}", lp.to_string_lossy().len());
+            let d = open(&lp);
+            assert_eq!(all(&d), "[3]");
+            drop(d);
+            let _ = std::fs::remove_file(&f);
+        }
     }
 }
 

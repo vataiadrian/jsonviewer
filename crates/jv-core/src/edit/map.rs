@@ -146,6 +146,11 @@ impl SpillFile {
         &self.path
     }
 
+    /// Not beside this document: read only, never written or deleted from here.
+    pub fn borrowed(&self) -> bool {
+        self.borrowed
+    }
+
     /// Fills `buf` from offset `off`.
     pub fn read_exact_at(&self, buf: &mut [u8], off: u64) -> std::io::Result<()> {
         let mut done = 0usize;
@@ -1103,6 +1108,12 @@ impl EditMap {
         if let Some(s) = &self.spill {
             return if same_file(&s.path, path) {
                 Ok(())
+            } else if s.borrowed {
+                Err(std::io::Error::other(format!(
+                    "the recovered edits read the spill file at {} (the document was moved \
+                     without it) — save first",
+                    s.path.display()
+                )))
             } else {
                 Err(std::io::Error::other(
                     "this document already has another spill file",
@@ -1111,7 +1122,8 @@ impl EditMap {
         }
         let file = std::fs::OpenOptions::new()
             .read(true)
-            .write(true)
+            // A borrowed one is only read (it may be read-only).
+            .write(!borrowed)
             .create(create)
             .truncate(false)
             .open(path)?;

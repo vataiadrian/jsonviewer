@@ -96,9 +96,37 @@ pub const CLIPBOARD_LIMIT: u64 = 16 * 1024 * 1024;
 /// space (a plain path drops them) and none is a reserved device name.
 #[cfg(windows)]
 fn plain_means_the_same(p: &str) -> bool {
-    const DEVICES: [&str; 22] = [
-        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    const DEVICES: [&str; 30] = [
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        "COM0",
+        "COM1",
+        "COM2",
+        "COM3",
+        "COM4",
+        "COM5",
+        "COM6",
+        "COM7",
+        "COM8",
+        "COM9",
+        "COM\u{b9}",
+        "COM\u{b2}",
+        "COM\u{b3}",
+        "LPT0",
+        "LPT1",
+        "LPT2",
+        "LPT3",
+        "LPT4",
+        "LPT5",
+        "LPT6",
+        "LPT7",
+        "LPT8",
+        "LPT9",
+        "LPT\u{b9}",
+        "LPT\u{b2}",
+        "LPT\u{b3}",
     ];
     p.split('\\').skip(1).all(|part| {
         let stem = part.split('.').next().unwrap_or("").trim_end();
@@ -117,7 +145,10 @@ pub fn long_path(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         let s = p.to_string_lossy();
-        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\")
+            && rest.len() < 258
+            && plain_means_the_same(rest)
+        {
             return PathBuf::from(format!(r"\\{rest}"));
         }
         if let Some(rest) = s.strip_prefix(r"\\?\")

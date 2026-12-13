@@ -1186,40 +1186,28 @@ fn spill_at(recorded: &Path, own: Option<&Path>) -> (PathBuf, bool) {
     }
 }
 
-/// Attaches (and checks, `attach`) the spill file a record names at `recorded`, first the one
-/// [`spill_at`] picks. When the right bytes turn out to be in a spill file elsewhere (the
-/// document was moved without its own, or a stale one is beside it), that file is copied
-/// beside the document and used from there: later Format Document runs append to it, and the
-/// copy does not depend on whoever owns the old place. Only if the copy fails is the file
-/// elsewhere used as it is (borrowed: never written or deleted from here).
+/// Attaches (and checks, `attach`) the spill file a record names at `recorded`: the one
+/// attached already, or first the one [`spill_at`] picks. When that is the file beside the
+/// document and its bytes are not the record's (a stale one beside a document moved without
+/// its own), the recorded one is used, borrowed (never written or deleted from here).
 fn with_spill(
     map: &mut EditMap,
     recorded: &Path,
     own: Option<&Path>,
     attach: impl Fn(&mut EditMap, &Path, bool) -> Result<(), String>,
 ) -> Result<(), String> {
+    if let Some(s) = &map.spill {
+        // One spill file per journal: later records read the one the first settled on.
+        let (p, borrowed) = (s.path().to_path_buf(), s.borrowed());
+        return attach(map, &p, borrowed);
+    }
     let (file, borrowed) = spill_at(recorded, own);
-    if map.spill.is_some() {
-        return attach(map, &file, borrowed);
-    }
     let r = attach(map, &file, borrowed);
-    let elsewhere =
-        borrowed || (r.is_err() && recorded.exists() && !super::map::same_file(recorded, &file));
-    let Some(own) = own else {
-        return r;
-    };
-    if !elsewhere {
-        return r;
-    }
-    map.detach_spill();
-    if std::fs::copy(recorded, own).is_ok() {
-        if attach(map, own, false).is_ok() {
-            return Ok(());
-        }
+    if r.is_err() && !borrowed && recorded.exists() && !super::map::same_file(recorded, &file) {
         map.detach_spill();
-        let _ = std::fs::remove_file(own);
+        return attach(map, recorded, true);
     }
-    attach(map, recorded, true)
+    r
 }
 
 fn replay_with(
