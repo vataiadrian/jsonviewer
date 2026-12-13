@@ -1149,6 +1149,45 @@ fn count_records(file: &mut File, end: u64) -> io::Result<u64> {
 /// returns how many went through (the rest are to be dropped; the file is to be truncated
 /// there).
 pub fn replay(map: &mut EditMap, records: &[Record]) -> (usize, Option<String>) {
+    replay_with(map, records, None)
+}
+
+/// The spill file beside `base` (`<base>.jvspill`).
+pub fn spill_path_for(base: &Path) -> PathBuf {
+    let mut p = base.as_os_str().to_owned();
+    p.push(".jvspill");
+    PathBuf::from(p)
+}
+
+/// [`replay`] for the document at `base`: a spill file the journal names under another
+/// spelling of the same path, or at a place it is no longer at (the document was moved or
+/// renamed together with its sidecar and spill file), is read from beside `base`. The span
+/// CRCs still decide whether its bytes are the right ones.
+pub fn replay_beside(
+    map: &mut EditMap,
+    records: &[Record],
+    base: &Path,
+) -> (usize, Option<String>) {
+    replay_with(map, records, Some(&spill_path_for(base)))
+}
+
+/// Where a spill file the journal names at `recorded` is read from.
+fn spill_at(recorded: &Path, own: Option<&Path>) -> PathBuf {
+    let Some(own) = own else {
+        return recorded.to_path_buf();
+    };
+    if super::map::same_file(recorded, own) || (!recorded.exists() && own.exists()) {
+        own.to_path_buf()
+    } else {
+        recorded.to_path_buf()
+    }
+}
+
+fn replay_with(
+    map: &mut EditMap,
+    records: &[Record],
+    own: Option<&Path>,
+) -> (usize, Option<String>) {
     // The parts of a big text edit, until its `Text` record (one `n` covers them all: a cut
     // inside the run drops the whole edit).
     let mut staged: Vec<u8> = Vec::new();
@@ -1215,7 +1254,7 @@ pub fn replay(map: &mut EditMap, records: &[Record]) -> (usize, Option<String>) 
                 len,
                 crc,
             } => (|| {
-                map.attach_spill(path)
+                map.attach_spill(&spill_at(path, own))
                     .map_err(|e| format!("the spill file cannot be opened: {e}"))?;
                 let f = map.spill.as_ref().ok_or("no spill file")?;
                 // A short or changed spill file: the record is torn, not wrong bytes.
@@ -1244,7 +1283,7 @@ pub fn replay(map: &mut EditMap, records: &[Record]) -> (usize, Option<String>) 
                 map.start_seq_at(*n);
                 Ok(())
             }
-            Record::SpillFile { path, spans } => map.adopt_spill_spans(path, spans),
+            Record::SpillFile { path, spans } => map.adopt_spill_spans(&spill_at(path, own), spans),
             Record::Snapshot(s) => map.load_snapshot(s),
             Record::Intent(_) => {
                 Err("interrupted in-place write — it must be recovered first".into())

@@ -119,10 +119,23 @@ impl LfIndex {
 
 impl Drop for SpillFile {
     fn drop(&mut self) {
-        if !self.keep.load(std::sync::atomic::Ordering::Relaxed) {
+        if self.keep.load(std::sync::atomic::Ordering::Relaxed) {
+            // A sidecar names its bytes: on disk before the document closes (power loss).
+            let _ = self.file.sync_data();
+        } else {
             let _ = std::fs::remove_file(&self.path);
         }
     }
+}
+
+/// The same file under two spellings of its path (case, `..`, a drive letter or UNC form, a
+/// link): the paths are equal, or both resolve to one file.
+pub fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    a == b
+        || matches!(
+            (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+            (Ok(x), Ok(y)) if x == y
+        )
 }
 
 impl SpillFile {
@@ -1057,7 +1070,7 @@ impl EditMap {
     /// kept as it is (sidecar replay). Only one per map: a different path is refused.
     pub fn attach_spill(&mut self, path: &std::path::Path) -> std::io::Result<()> {
         if let Some(s) = &self.spill {
-            return if s.path == path {
+            return if same_file(&s.path, path) {
                 Ok(())
             } else {
                 Err(std::io::Error::other(

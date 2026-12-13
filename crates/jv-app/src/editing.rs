@@ -420,7 +420,10 @@ impl OpenDoc {
             });
             return;
         }
-        let (n, err) = sidecar::replay(&mut self.src.map, &loaded.records);
+        // The spill file the journal names stays on disk whatever comes of the replay (a
+        // conflict keeps the sidecar for inspection, a resumed one refers to it).
+        self.src.map.keep_spill(true);
+        let (n, err) = sidecar::replay_beside(&mut self.src.map, &loaded.records, &self.path);
         let torn = loaded.torn || err.is_some();
         if self.src.map.pending() == 0 {
             // Only a journal that held a transaction can have had all its edits undone. One
@@ -430,7 +433,6 @@ impl OpenDoc {
                 // Nothing could be restored from a damaged journal: it is kept (to be set aside
                 // or inspected), never deleted unread, and so is the spill file it names (a
                 // read error may have been passing).
-                self.src.map.keep_spill(true);
                 self.src.map.reset();
                 self.edit.conflict = Some(SidecarConflict {
                     path,
@@ -450,6 +452,7 @@ impl OpenDoc {
             }
             // Everything undone: nothing to keep.
             let _ = std::fs::remove_file(&path);
+            self.src.map.keep_spill(false);
             return;
         }
         let add_logged = self.src.map.add.len() as u64;
@@ -736,11 +739,10 @@ impl OpenDoc {
         if let Some(b) = self.edit_blocker() {
             return Err(b.into());
         }
-        let mut p = self.path.as_os_str().to_owned();
-        p.push(".jvspill");
+        let p = sidecar::spill_path_for(&self.path);
         self.src
             .map
-            .attach_spill(std::path::Path::new(&p))
+            .attach_spill(&p)
             .and_then(|()| self.src.map.spill_appender())
             .map_err(|e| format!("the spill file cannot be written: {e}"))
     }
@@ -1287,7 +1289,9 @@ pub fn export_cli(file: &std::path::Path, out: &std::ffi::OsStr) -> Result<u64, 
         if l.missing > 0 {
             return Err(format!("{}: {}", path.display(), incomplete(&l)));
         }
-        if let (_, Some(e)) = sidecar::replay(&mut src.map, &l.records) {
+        // An export reads the spill file; it stays for the sidecar that names it.
+        src.map.keep_spill(true);
+        if let (_, Some(e)) = sidecar::replay_beside(&mut src.map, &l.records, file) {
             return Err(format!("the sidecar cannot be replayed: {e}"));
         }
         if src.map.pending() == 0 && (l.torn || !sidecar::has_history(&l.records)) {
@@ -4382,6 +4386,67 @@ mod spill_journal_tests {
         set(&mut d, 1, "6");
         let want = all(&d);
         drop(d);
+        reopen(&p, &want);
+    }
+
+    /// Reopened under another spelling of its path (Windows: case): Format Document works
+    /// again, and the recovery reads the spill file the journal names.
+    #[cfg(windows)]
+    #[test]
+    fn another_spelling_of_the_path_keeps_the_spill_file() {
+        let p = fresh("spelling.json", b"{\"a\": 1, \"b\": 2}");
+        let mut d = open(&p);
+        format(&mut d);
+        set(&mut d, 0, "5");
+        let want = all(&d);
+        drop(d);
+        let upper = p.with_file_name("SPELLING.JSON");
+        let mut d = reopen(&upper, &want);
+        format(&mut d);
+        set(&mut d, 1, "6");
+        let want = all(&d);
+        drop(d);
+        reopen(&p, &want);
+    }
+
+    /// The document, its sidecar and spill file moved together: the recovery reads the spill
+    /// file beside the document.
+    #[test]
+    fn moved_with_its_sidecar_and_spill_file() {
+        let p = fresh("before-move.json", b"{\"a\": 1, \"b\": 2}");
+        let mut d = open(&p);
+        format(&mut d);
+        set(&mut d, 0, "5");
+        let want = all(&d);
+        drop(d);
+        let q = fresh("after-move.json", b"");
+        std::fs::rename(&p, &q).unwrap();
+        std::fs::rename(sidecar::beside(&p), sidecar::beside(&q)).unwrap();
+        std::fs::rename(sidecar::spill_path_for(&p), sidecar::spill_path_for(&q)).unwrap();
+        let mut d = reopen(&q, &want);
+        set(&mut d, 1, "6");
+        let want = all(&d);
+        drop(d);
+        reopen(&q, &want);
+        assert!(
+            !sidecar::spill_path_for(&p).exists(),
+            "no empty file at the old place"
+        );
+    }
+
+    /// `--export` of a document with spilled edits leaves the spill file for its sidecar.
+    #[test]
+    fn an_export_keeps_the_spill_file() {
+        let p = fresh("export.json", b"{\"a\": 1, \"b\": 2}");
+        let mut d = open(&p);
+        format(&mut d);
+        set(&mut d, 0, "5");
+        let want = all(&d);
+        drop(d);
+        let out = p.with_file_name("export-out.json");
+        export_cli(&p, out.as_os_str()).unwrap();
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), want);
+        assert!(sidecar::spill_path_for(&p).exists());
         reopen(&p, &want);
     }
 
